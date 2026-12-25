@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visual Atlas</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <nav id="nav" hidden>
+    <div class="brand">◉ Visual Atlas</div>
+    <a href="#dashboard" data-view="dashboard">Dashboard</a>
+    <a href="#sources" data-view="sources">Bildquellen</a>
+    <a href="#images" data-view="images">Bilder</a>
+    <a href="#settings" data-view="settings">Einstellungen</a>
+    <div class="spacer"></div>
+    <div class="privacy">🔒 Alles läuft lokal.<br>Bilder verlassen diesen Rechner nie.</div>
+  </nav>
+  <main id="view"></main>
+</div>
+<div id="toast" role="status"></div>
+<div id="lightbox" hidden>
+  <button id="lb-close" aria-label="Schließen">✕</button>
+  <button id="lb-prev" aria-label="Vorheriges">‹</button>
+  <img id="lb-img" alt="">
+  <button id="lb-next" aria-label="Nächstes">›</button>
+  <div id="lb-info"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,395 @@
+"""SQLite-Datenhaltung: Schema, Verbindungen und Repository-Methoden."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Iterator, Sequence
+
+import numpy as np
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    path         TEXT NOT NULL UNIQUE,
+    added_at     TEXT NOT NULL,
+    last_sync_at TEXT
+);
+CREATE TABLE IF NOT EXISTS images (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id    INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    path         TEXT NOT NULL UNIQUE,
+    filename     TEXT NOT NULL,
+    size         INTEGER NOT NULL,
+    mtime_ns     INTEGER NOT NULL,
+    width        INTEGER,
+    height       INTEGER,
+    format       TEXT,
+    sha256       TEXT,
+    taken_at     TEXT,      -- ISO-8601 aus EXIF; NULL = unbekannt (nie aus mtime abgeleitet)
+    taken_year   INTEGER,   -- NULL = unbekannt
+    imported_at  TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'available',  -- available | missing | error
+    error        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_images_sha ON images(sha256);
+CREATE INDEX IF NOT EXISTS idx_images_year ON images(taken_year);
+CREATE INDEX IF NOT EXISTS idx_images_taken ON images(taken_at);
+CREATE INDEX IF NOT EXISTS idx_images_source ON images(source_id, status);
+CREATE TABLE IF NOT EXISTS models (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    version    TEXT NOT NULL,
+    backend    TEXT NOT NULL,
+    dim        INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS embeddings (
+    image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    model_id   TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+    dim        INTEGER NOT NULL,
+    vector     BLOB NOT NULL,   -- float32, L2-normalisiert
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (image_id, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_emb_model ON embeddings(model_id);
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    state       TEXT NOT NULL,   -- running | completed | cancelled | failed | interrupted
+    stats_json  TEXT
+);
+"""
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+
+@dataclass(frozen=True)
+class ImageRow:
+    id: int
+    source_id: int
+    path: str
+    size: int
+    mtime_ns: int
+    sha256: str | None
+    status: str
+
+
+class Database:
+    """Thread-lokale Verbindungen (WAL). Schreibzugriffe laufen über `tx()`."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._lock = threading.Lock()
+        self.conn().executescript(SCHEMA)
+        self.conn().execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(self.path, isolation_level=None, timeout=30, check_same_thread=False)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA synchronous=NORMAL")
+            self._local.conn = c
+            with self._lock:
+                self._conns.append(c)
+        return c
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        c = self.conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            yield c
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+        c.execute("COMMIT")
+
+    def close(self) -> None:
+        with self._lock:
+            for c in self._conns:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+            self._conns.clear()
+        self._local = threading.local()
+
+
+def read_schema_version(db_path: Path) -> int | None:
+    try:
+        c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            return int(row[0]) if row else None
+        finally:
+            c.close()
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+class Repository:
+    def __init__(self, db: Database):
+        self.db = db
+
+    # ---------- Quellen ----------
+    def add_source(self, path: str) -> int:
+        with self.db.tx() as c:
+            return c.execute(
+                "INSERT INTO sources(path, added_at) VALUES (?, ?)", (path, now_iso())
+            ).lastrowid
+
+    def list_sources(self) -> list[sqlite3.Row]:
+        return self.db.conn().execute(
+            """SELECT s.*,
+                 (SELECT COUNT(*) FROM images i WHERE i.source_id=s.id AND i.status='available') AS image_count,
+                 (SELECT COUNT(*) FROM images i WHERE i.source_id=s.id AND i.status='missing') AS missing_count,
+                 (SELECT COUNT(*) FROM images i WHERE i.source_id=s.id AND i.status='error') AS error_count
+               FROM sources s ORDER BY s.path"""
+        ).fetchall()
+
+    def get_source(self, source_id: int) -> sqlite3.Row | None:
+        return self.db.conn().execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+
+    def remove_source(self, source_id: int) -> list[str]:
+        """Entfernt nur DB-Einträge (Bilddateien bleiben unberührt). Gibt verwaiste SHA-256 zurück."""
+        c = self.db.conn()
+        shas = [r[0] for r in c.execute(
+            "SELECT DISTINCT sha256 FROM images WHERE source_id=? AND sha256 IS NOT NULL", (source_id,))]
+        with self.db.tx() as c:
+            c.execute("DELETE FROM sources WHERE id=?", (source_id,))
+        orphaned = []
+        for sha in shas:
+            if not c.execute("SELECT 1 FROM images WHERE sha256=? LIMIT 1", (sha,)).fetchone():
+                orphaned.append(sha)
+        return orphaned
+
+    def touch_source_synced(self, source_id: int) -> None:
+        with self.db.tx() as c:
+            c.execute("UPDATE sources SET last_sync_at=? WHERE id=?", (now_iso(), source_id))
+
+    # ---------- Bilder ----------
+    def images_of_source(self, source_id: int) -> dict[str, ImageRow]:
+        rows = self.db.conn().execute(
+            "SELECT id, source_id, path, size, mtime_ns, sha256, status FROM images WHERE source_id=?",
+            (source_id,),
+        )
+        return {r["path"]: ImageRow(**dict(r)) for r in rows}
+
+    def insert_image(self, c: sqlite3.Connection, source_id: int, path: str, filename: str,
+                     size: int, mtime_ns: int, meta: dict | None, sha256: str | None,
+                     status: str = "available", error: str | None = None) -> int:
+        m = meta or {}
+        ts = now_iso()
+        return c.execute(
+            """INSERT INTO images(source_id, path, filename, size, mtime_ns, width, height, format,
+                                  sha256, taken_at, taken_year, imported_at, updated_at, status, error)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (source_id, path, filename, size, mtime_ns, m.get("width"), m.get("height"),
+             m.get("format"), sha256, m.get("taken_at"), m.get("taken_year"), ts, ts, status, error),
+        ).lastrowid
+
+    def update_image(self, c: sqlite3.Connection, image_id: int, *, size: int, mtime_ns: int,
+                     meta: dict | None, sha256: str | None, status: str = "available",
+                     error: str | None = None, path: str | None = None,
+                     filename: str | None = None, source_id: int | None = None) -> None:
+        m = meta or {}
+        c.execute(
+            """UPDATE images SET size=?, mtime_ns=?, width=?, height=?, format=?, sha256=?,
+                      taken_at=?, taken_year=?, updated_at=?, status=?, error=?,
+                      path=COALESCE(?, path), filename=COALESCE(?, filename),
+                      source_id=COALESCE(?, source_id)
+               WHERE id=?""",
+            (size, mtime_ns, m.get("width"), m.get("height"), m.get("format"), sha256,
+             m.get("taken_at"), m.get("taken_year"), now_iso(), status, error,
+             path, filename, source_id, image_id),
+        )
+
+    def touch_image(self, c: sqlite3.Connection, image_id: int, size: int, mtime_ns: int) -> None:
+        c.execute("UPDATE images SET size=?, mtime_ns=?, status='available', error=NULL WHERE id=?",
+                  (size, mtime_ns, image_id))
+
+    def set_status(self, c: sqlite3.Connection, image_ids: Iterable[int], status: str,
+                   error: str | None = None) -> None:
+        c.executemany("UPDATE images SET status=?, error=?, updated_at=? WHERE id=?",
+                      [(status, error, now_iso(), i) for i in image_ids])
+
+    def find_missing_by_sha(self, sha: str) -> ImageRow | None:
+        r = self.db.conn().execute(
+            "SELECT id, source_id, path, size, mtime_ns, sha256, status FROM images "
+            "WHERE sha256=? AND status='missing' LIMIT 1", (sha,)).fetchone()
+        return ImageRow(**dict(r)) if r else None
+
+    def find_available_by_sha(self, sha: str) -> int | None:
+        r = self.db.conn().execute(
+            "SELECT id FROM images WHERE sha256=? AND status='available' LIMIT 1", (sha,)).fetchone()
+        return r[0] if r else None
+
+    def get_image(self, image_id: int) -> sqlite3.Row | None:
+        return self.db.conn().execute("SELECT * FROM images WHERE id=?", (image_id,)).fetchone()
+
+    def query_images(self, *, offset: int = 0, limit: int = 100, year: int | None = None,
+                     year_from: int | None = None, year_to: int | None = None,
+                     unknown_year: bool | None = None, source_id: int | None = None,
+                     q: str | None = None) -> tuple[list[sqlite3.Row], int]:
+        where, args = ["status='available'"], []
+        if year is not None:
+            where.append("taken_year=?"); args.append(year)
+        if year_from is not None:
+            where.append("taken_year>=?"); args.append(year_from)
+        if year_to is not None:
+            where.append("taken_year<=?"); args.append(year_to)
+        if unknown_year is True:
+            where.append("taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("taken_year IS NOT NULL")
+        if source_id is not None:
+            where.append("source_id=?"); args.append(source_id)
+        if q:
+            esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where.append("filename LIKE ? ESCAPE '\\'"); args.append(f"%{esc}%")
+        clause = " AND ".join(where)
+        c = self.db.conn()
+        total = c.execute(f"SELECT COUNT(*) FROM images WHERE {clause}", args).fetchone()[0]
+        rows = c.execute(
+            f"""SELECT id, filename, path, width, height, format, taken_at, taken_year, size
+                FROM images WHERE {clause}
+                ORDER BY taken_at IS NULL, taken_at DESC, id DESC LIMIT ? OFFSET ?""",
+            [*args, limit, offset]).fetchall()
+        return rows, total
+
+    def year_histogram(self) -> tuple[list[tuple[int, int]], int]:
+        c = self.db.conn()
+        rows = c.execute("SELECT taken_year, COUNT(*) FROM images WHERE status='available' "
+                         "AND taken_year IS NOT NULL GROUP BY taken_year ORDER BY taken_year").fetchall()
+        unknown = c.execute("SELECT COUNT(*) FROM images WHERE status='available' "
+                            "AND taken_year IS NULL").fetchone()[0]
+        return [(r[0], r[1]) for r in rows], unknown
+
+    def counts(self) -> dict:
+        c = self.db.conn()
+        r = c.execute("""SELECT
+              SUM(status='available') AS available, SUM(status='missing') AS missing,
+              SUM(status='error') AS error FROM images""").fetchone()
+        return {"available": r["available"] or 0, "missing": r["missing"] or 0, "error": r["error"] or 0,
+                "sources": c.execute("SELECT COUNT(*) FROM sources").fetchone()[0]}
+
+    # ---------- Modelle & Embeddings ----------
+    def upsert_model(self, model_id: str, name: str, version: str, backend: str, dim: int) -> None:
+        with self.db.tx() as c:
+            c.execute("""INSERT INTO models(id, name, version, backend, dim, created_at)
+                         VALUES (?,?,?,?,?,?)
+                         ON CONFLICT(id) DO UPDATE SET name=excluded.name, version=excluded.version,
+                                                       dim=excluded.dim""",
+                      (model_id, name, version, backend, dim, now_iso()))
+
+    def list_models(self) -> list[sqlite3.Row]:
+        return self.db.conn().execute(
+            """SELECT m.*, (SELECT COUNT(*) FROM embeddings e JOIN images i ON i.id=e.image_id
+                            WHERE e.model_id=m.id AND i.status='available') AS embedding_count
+               FROM models m ORDER BY m.created_at""").fetchall()
+
+    def reuse_embeddings(self, model_id: str) -> int:
+        """Kopiert vorhandene Embeddings auf inhaltsgleiche Bilder (gleicher SHA-256) ohne Neuberechnung."""
+        with self.db.tx() as c:
+            return c.execute(
+                """INSERT OR IGNORE INTO embeddings(image_id, model_id, dim, vector, created_at)
+                   SELECT i.id, e.model_id, e.dim, e.vector, e.created_at
+                   FROM images i
+                   JOIN images j ON j.sha256 = i.sha256 AND j.id != i.id
+                   JOIN embeddings e ON e.image_id = j.id AND e.model_id = ?
+                   WHERE i.status='available' AND i.sha256 IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM embeddings x WHERE x.image_id=i.id AND x.model_id=?)
+                   GROUP BY i.id""", (model_id, model_id)).rowcount
+
+    def pending_embeddings(self, model_id: str, limit: int | None = None) -> list[sqlite3.Row]:
+        sql = ("SELECT i.id, i.path, i.sha256 FROM images i WHERE i.status='available' AND NOT EXISTS "
+               "(SELECT 1 FROM embeddings e WHERE e.image_id=i.id AND e.model_id=?) ORDER BY i.id")
+        args: list = [model_id]
+        if limit:
+            sql += " LIMIT ?"; args.append(limit)
+        return self.db.conn().execute(sql, args).fetchall()
+
+    def count_pending_embeddings(self, model_id: str) -> int:
+        return self.db.conn().execute(
+            "SELECT COUNT(*) FROM images i WHERE i.status='available' AND NOT EXISTS "
+            "(SELECT 1 FROM embeddings e WHERE e.image_id=i.id AND e.model_id=?)", (model_id,)
+        ).fetchone()[0]
+
+    def store_embeddings(self, model_id: str, ids: Sequence[int], vectors: np.ndarray) -> None:
+        vecs = np.ascontiguousarray(vectors, dtype=np.float32)
+        ts = now_iso()
+        with self.db.tx() as c:
+            c.executemany(
+                "INSERT OR REPLACE INTO embeddings(image_id, model_id, dim, vector, created_at) "
+                "VALUES (?,?,?,?,?)",
+                [(i, model_id, vecs.shape[1], vecs[n].tobytes(), ts) for n, i in enumerate(ids)])
+
+    def copy_embeddings(self, c: sqlite3.Connection, from_image: int, to_image: int) -> None:
+        c.execute("""INSERT OR IGNORE INTO embeddings(image_id, model_id, dim, vector, created_at)
+                     SELECT ?, model_id, dim, vector, created_at FROM embeddings WHERE image_id=?""",
+                  (to_image, from_image))
+
+    def delete_embeddings_for_image(self, c: sqlite3.Connection, image_id: int) -> None:
+        c.execute("DELETE FROM embeddings WHERE image_id=?", (image_id,))
+
+    def delete_embeddings_for_model(self, model_id: str) -> int:
+        with self.db.tx() as c:
+            return c.execute("DELETE FROM embeddings WHERE model_id=?", (model_id,)).rowcount
+
+    def load_matrix(self, model_id: str, *, year_from: int | None = None, year_to: int | None = None,
+                    unknown_year: bool | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Lädt (image_ids, Matrix[n, dim]) – Basis für spätere Suche, Clustering und Jahresfilter."""
+        where, args = ["e.model_id=?", "i.status='available'"], [model_id]
+        if year_from is not None:
+            where.append("i.taken_year>=?"); args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?"); args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        rows = self.db.conn().execute(
+            "SELECT e.image_id, e.dim, e.vector FROM embeddings e JOIN images i ON i.id=e.image_id "
+            f"WHERE {' AND '.join(where)} ORDER BY e.image_id", args).fetchall()
+        if not rows:
+            return np.zeros(0, dtype=np.int64), np.zeros((0, 0), dtype=np.float32)
+        ids = np.array([r[0] for r in rows], dtype=np.int64)
+        mat = np.vstack([np.frombuffer(r[2], dtype=np.float32) for r in rows])
+        return ids, mat
+
+    # ---------- Sync-Läufe ----------
+    def start_run(self) -> int:
+        with self.db.tx() as c:
+            return c.execute("INSERT INTO sync_runs(started_at, state) VALUES (?, 'running')",
+                             (now_iso(),)).lastrowid
+
+    def finish_run(self, run_id: int, state: str, stats_json: str) -> None:
+        with self.db.tx() as c:
+            c.execute("UPDATE sync_runs SET finished_at=?, state=?, stats_json=? WHERE id=?",
+                      (now_iso(), state, stats_json, run_id))
+
+    def mark_interrupted_runs(self) -> int:
+        with self.db.tx() as c:
+            return c.execute("UPDATE sync_runs SET state='interrupted', finished_at=? "
+                             "WHERE state='running'", (now_iso(),)).rowcount
+
+    def last_run(self) -> sqlite3.Row | None:
+        return self.db.conn().execute(
+            "SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1").fetchone()
