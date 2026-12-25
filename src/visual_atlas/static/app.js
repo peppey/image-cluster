@@ -109,11 +109,13 @@ views.dashboard = async (el) => {
         <div class="card"><div class="label">Letzte Synchronisation</div><div class="value" style="font-size:16px">${esc(lr ? fmtTime(lr.finished_at || lr.started_at) : "noch nie")}</div>
           <div class="sub">${lr ? esc(lr.state) : ""}</div></div></div>
       ${m.semantic ? "" : `<p class="small" style="color:var(--warn)">⚠ Es ist kein semantisches Modell installiert – es wird der einfache Farb-Fallback genutzt. Siehe README (<code>pip install 'visual-atlas[clip]'</code>).</p>`}
-      <div class="row" style="margin:18px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Jetzt synchronisieren</button>
-        ${c.sources ? "" : `<span class="muted">Füge zuerst eine <a href="#sources">Bildquelle</a> hinzu.</span>`}</div>
+      ${sessionInfo.admin ? `<div class="row" style="margin:18px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Jetzt synchronisieren</button>
+        ${c.sources ? "" : `<span class="muted">Füge zuerst eine <a href="#sources">Bildquelle</a> hinzu.</span>`}</div>` : ""}
       <div id="prog">${progressHtml(d.sync)}</div>`;
     bindSyncControls($("#prog"));
-    $("#sync").onclick = guard(() => startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw()));
+    if (sessionInfo.admin) {
+      $("#sync").onclick = guard(() => startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw()));
+    }
     return d;
   };
   const d = await draw();
@@ -128,7 +130,7 @@ views.sources = async (el) => {
         <button class="secondary" id="pick">Ordner wählen …</button><button id="add">Hinzufügen</button></div>
         <p class="small muted" style="margin:8px 0 0">Unterordner werden rekursiv durchsucht. Originale werden nie verändert, verschoben oder gelöscht.</p></div>
       <div id="prog"></div>
-      <div class="panel">${list.length ? `<table><tr><th>Ordner</th><th>Bilder</th><th>Status</th><th>Letzte Sync</th><th></th></tr>
+      <div class="panel">${list.length ? `<table class="sources-table"><tr><th>Ordner</th><th>Bilder</th><th>Status</th><th>Letzte Sync</th><th></th></tr>
         ${list.map(s => `<tr><td>${esc(s.path)}</td><td>${s.image_count}${s.missing_count ? ` <span class="muted small">(+${s.missing_count} fehlend)</span>` : ""}${s.error_count ? ` <span class="err small">${s.error_count} fehlerhaft</span>` : ""}</td>
           <td>${s.reachable ? '<span class="badge ok">erreichbar</span>' : '<span class="badge err">nicht erreichbar</span>'}</td>
           <td class="muted">${esc(fmtTime(s.last_sync_at))}</td>
@@ -193,24 +195,249 @@ views.images = async (el) => {
   await load(true);
 };
 
+views.clusters = async (el) => {
+  const yrs = await api("/years");
+  const filter = { year: "" };
+  const PAGE_CLUSTERS = 100;
+  const yearsQuery = () => filter.year === "unknown" ? "unknown_year=true"
+    : filter.year ? `year=${encodeURIComponent(filter.year)}` : "";
+  let mapRequest = 0, memberRequest = 0;
+  let selected = null, memberItems = [], memberOffset = 0, memberTotal = 0, memberLoading = false;
+  let detail = null;
+  const loadMap = async (offset = 0) => {
+    const requestId = ++mapRequest;
+    memberRequest++;
+    memberLoading = false;
+    selected = null;
+    if (detail) detail.innerHTML = "";
+    const year = filter.year;
+    const params = new URLSearchParams({ offset, limit: PAGE_CLUSTERS });
+    const query = yearsQuery();
+    if (query) new URLSearchParams(query).forEach((value, key) => params.set(key, value));
+    const data = await api("/clusters?" + params);
+    if (requestId !== mapRequest || year !== filter.year) return;
+    if (!data.semantic) {
+      el.innerHTML = `<h1>Semantische Cluster</h1><div class="panel"><p class="err">${esc(data.reason)}</p>
+        <p class="small muted">Das aktive Modell ist ein Farb-Fallback. Es werden keine semantischen Inseln angezeigt.</p>
+        <a href="#settings">Auf dem Host ein lokales CLIP/SigLIP-Modell wählen</a></div>`;
+      return;
+    }
+    el.innerHTML = `<div class="row"><h1 class="grow">Semantische Cluster</h1>
+        ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
+      <div class="filters"><label>Aufnahmejahr <select id="cluster-year"><option value="">Alle</option>
+        ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
+        <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
+        </select></label>        <span class="muted">${data.cluster_total} Inseln · ${data.outlier_count} Ausreißer</span></div>
+      ${data.clusters.length || data.outlier_count ? `<div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
+        aria-label="Interaktive Karte semantischer Cluster" viewBox="0 0 10 7" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="cluster-selectors">${data.clusters.map((c, i) => `<button class="secondary"
+          data-select-cluster="${c.id}">Cluster ${offset + i + 1} · ${c.count}</button>`).join("")}
+          ${data.next_offset !== null ? `<button class="secondary" id="cluster-next">Weitere Inseln</button>` : ""}</div>
+        <div class="row" style="margin-top:10px"><button class="secondary" id="cluster-zoom-in" aria-label="Vergrößern">+</button>
+        <button class="secondary" id="cluster-zoom-out" aria-label="Verkleinern">−</button>
+        <button class="secondary" id="cluster-reset">Ansicht zurücksetzen</button>
+        <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span></div></div>`
+        : `<div class="empty">Noch keine gruppierbaren semantischen Embeddings vorhanden.</div>`}
+      <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
+      <section id="cluster-detail"></section>`;
+    $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
+    const rebuild = $("#cluster-rebuild");
+    if (rebuild) rebuild.onclick = guard(async () => {
+        await api("/clusters/recalculate", { method: "POST" });
+        toast("Cluster-Layout wurde neu berechnet."); loadMap(0);
+      });
+    const nextPage = $("#cluster-next");
+    if (nextPage) nextPage.onclick = () => loadMap(data.next_offset);
+    if (!data.clusters.length && !data.outlier_count) return;
+    const svg = $("#cluster-map");
+    const margin = 0.35;
+    const minX = Math.min(...data.clusters.map(c => c.x - c.radius),
+      ...data.outliers.map(p => p.x ?? 0), 0) - margin;
+    const maxX = Math.max(...data.clusters.map(c => c.x + c.radius),
+      ...data.outliers.map(p => p.x ?? 0), 1) + margin;
+    const minY = Math.min(...data.clusters.map(c => c.y - c.radius),
+      ...data.outliers.map(p => p.y ?? 0), 0) - margin;
+    const maxY = Math.max(...data.clusters.map(c => c.y + c.radius),
+      ...data.outliers.map(p => p.y ?? 0), 1) + margin;
+    let box = { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
+    const home = { ...box };
+    const palette = ["#5798ff", "#ab7cff", "#39b99a", "#f0a45e", "#e278a6", "#58b8ca"];
+    const islandPath = cluster => {
+      const points = Array.from({ length: 12 }, (_, i) => {
+        const angle = 2 * Math.PI * i / 12;
+        const variation = (parseInt(cluster.id[i % cluster.id.length], 16) || 0) / 16;
+        const radius = cluster.radius * (.82 + variation * .12);
+        return [cluster.x + Math.cos(angle) * radius, cluster.y + Math.sin(angle) * radius];
+      });
+      const midpoint = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      let path = `M ${midpoint(points.at(-1), points[0]).join(" ")}`;
+      points.forEach((point, i) => { path += ` Q ${point.join(" ")} ${midpoint(point, points[(i + 1) % points.length]).join(" ")}`; });
+      return path + " Z";
+    };
+    svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
+    svg.innerHTML = `<defs>${data.clusters.slice(0, 80).map(c => `<clipPath id="clip-${c.id}">
+      <circle cx="${c.x}" cy="${c.y - c.radius * .12}" r="${c.radius * .39}"/></clipPath>`).join("")}</defs>
+      <g id="cluster-layer">${data.clusters.map((c, i) => {
+        const color = palette[i % palette.length], r = c.radius, representative = c.representatives[0];
+        return `<g class="cluster-island" tabindex="0" role="button" data-cluster="${c.id}"
+          aria-label="Cluster ${offset + i + 1}, ${c.count} Bilder">
+          <path d="${islandPath(c)}" fill="${color}" fill-opacity=".17" stroke="${color}" stroke-width=".035"/>
+          <circle cx="${c.x}" cy="${c.y}" r="${r * .72}" fill="${color}" fill-opacity=".08"/>
+          ${c.map_points.map(p => `<circle class="cluster-member-point" cx="${p[0]}" cy="${p[1]}" r=".018"/>`).join("")}
+          ${representative && i < 80 ? `<image loading="lazy" href="/api/images/${representative}/thumbnail"
+          x="${c.x - r * .39}" y="${c.y - r * .51}" width="${r * .78}" height="${r * .78}"
+          preserveAspectRatio="xMidYMid slice" clip-path="url(#clip-${c.id})"/>` : ""}
+          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .57}">${c.count} Bilder</text></g>`;
+      }).join("")}${data.outliers.slice(0, 300).map(p => `<circle class="cluster-point" cx="${p.x}" cy="${p.y}" r=".025"/>`).join("")}
+      </g>`;
+
+    const setBox = next => { box = next; svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`); };
+    const zoomAt = (factor, px = .5, py = .5) => {
+      const w = box.w * factor, h = box.h * factor;
+      setBox({ x: box.x + box.w * px * (1 - factor), y: box.y + box.h * py * (1 - factor), w, h });
+    };
+    $("#cluster-zoom-in").onclick = () => zoomAt(.8);
+    $("#cluster-zoom-out").onclick = () => zoomAt(1.25);
+    $("#cluster-reset").onclick = () => setBox({ ...home });
+    svg.onwheel = e => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      zoomAt(e.deltaY < 0 ? .85 : 1.18, (e.clientX - rect.left) / rect.width,
+        (e.clientY - rect.top) / rect.height);
+    };
+    const pointers = new Map();
+    let gesture = null, dragged = false, suppressClick = false;
+    const pointerDistance = values => Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y);
+    svg.onpointerdown = e => {
+      const captureTarget = e.target.closest("[data-cluster]") || svg;
+      captureTarget.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      dragged = false;
+      const values = [...pointers.values()];
+      gesture = values.length > 1
+        ? { box: { ...box }, distance: pointerDistance(values), midpoint: { x: (values[0].x + values[1].x) / 2, y: (values[0].y + values[1].y) / 2 } }
+        : { box: { ...box }, x: e.clientX, y: e.clientY };
+    };
+    svg.onpointermove = e => {
+      if (!pointers.has(e.pointerId) || !gesture) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const values = [...pointers.values()], rect = svg.getBoundingClientRect();
+      if (values.length > 1 && gesture.distance > 0) {
+        const distance = pointerDistance(values), factor = gesture.distance / distance;
+        const cx = gesture.midpoint.x, cy = gesture.midpoint.y;
+        const px = (cx - rect.left) / rect.width, py = (cy - rect.top) / rect.height;
+        const w = gesture.box.w * factor, h = gesture.box.h * factor;
+        setBox({ x: gesture.box.x + gesture.box.w * px - w * px, y: gesture.box.y + gesture.box.h * py - h * py, w, h });
+        dragged = true;
+      } else if (values.length === 1) {
+        const dx = (e.clientX - gesture.x) * gesture.box.w / rect.width;
+        const dy = (e.clientY - gesture.y) * gesture.box.h / rect.height;
+        setBox({ ...gesture.box, x: gesture.box.x - dx, y: gesture.box.y - dy });
+        if (Math.abs(dx) + Math.abs(dy) > .02) dragged = true;
+      }
+    };
+    const endPointer = e => {
+      pointers.delete(e.pointerId);
+      if (dragged) { suppressClick = true; setTimeout(() => { suppressClick = false; }, 180); }
+      const remaining = [...pointers.values()];
+      gesture = remaining.length ? { box: { ...box }, x: remaining[0].x, y: remaining[0].y } : null;
+    };
+    svg.onpointerup = endPointer; svg.onpointercancel = endPointer;
+    detail = $("#cluster-detail");
+    const renderMembers = () => {
+      const selectedCluster = data.clusters.find(c => c.id === selected);
+      detail.innerHTML = `<div class="row"><h2 class="grow">Cluster · ${memberTotal} Bilder</h2>
+        <button class="secondary" id="cluster-close">Schließen</button></div>
+        <div class="grid" id="cluster-grid">${memberItems.map((item, i) => `<div class="tile" tabindex="0" data-member="${i}">
+          <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${item.id}/thumbnail"></div>
+          <div class="meta"><div class="name">${esc(item.filename)}</div><div class="date">${esc(fmtDate(item.taken_at))}</div></div></div>`).join("")}</div>
+        ${memberOffset < memberTotal ? `<button class="secondary" id="cluster-more">Weitere Bilder laden</button>` : ""}
+        <span class="small muted">${selectedCluster ? `${selectedCluster.count} im gewählten Jahr` : ""}</span>`;
+      $("#cluster-close").onclick = () => { selected = null; detail.innerHTML = ""; };
+      const more = $("#cluster-more");
+      if (more) more.onclick = guard(loadMembers);
+      const grid = $("#cluster-grid");
+      if (grid) grid.onclick = grid.onkeydown = e => {
+        if (e.type === "keydown" && e.key !== "Enter") return;
+        const tile = e.target.closest(".tile");
+        if (tile) openLightbox(memberItems, +tile.dataset.member, loadMembers);
+      };
+    };
+    async function loadMembers(reset = false) {
+      if ((memberLoading && !reset) || !selected) return;
+      const clusterId = selected, year = filter.year, requestId = ++memberRequest;
+      memberLoading = true;
+      try {
+        if (reset) { memberItems = []; memberOffset = 0; }
+        const offset = reset ? 0 : memberOffset;
+        const query = new URLSearchParams({ offset, limit: 100 });
+        const yearQuery = yearsQuery();
+        if (yearQuery) new URLSearchParams(yearQuery).forEach((value, key) => query.set(key, value));
+        const result = await api(`/clusters/${clusterId}/images?${query}`);
+        if (requestId !== memberRequest || clusterId !== selected || year !== filter.year) return;
+        memberItems.push(...result.items); memberOffset += result.items.length; memberTotal = result.total;
+        renderMembers();
+      } finally {
+        if (requestId === memberRequest) memberLoading = false;
+      }
+    }
+    const selectCluster = guard(async clusterId => {
+      selected = clusterId;
+      await loadMembers(true);
+    });
+    svg.onclick = async e => {
+      if (suppressClick) return;
+      const island = e.target.closest("[data-cluster]");
+      if (island) await selectCluster(island.dataset.cluster);
+    };
+    svg.onkeydown = e => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const island = e.target.closest("[data-cluster]");
+      if (island) { e.preventDefault(); selectCluster(island.dataset.cluster); }
+    };
+    svg.closest(".panel").onclick = e => {
+      const button = e.target.closest("[data-select-cluster]");
+      if (button) selectCluster(button.dataset.selectCluster);
+    };
+  };
+  await loadMap();
+};
+
 let lb = { items: [], i: 0 };
 function showLb() {
   const it = lb.items[lb.i]; if (!it) return;
   $("#lb-img").src = `/api/images/${it.id}/preview`;
+  $("#lb-img").alt = it.filename || "";
   $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.taken_at))} · ${it.width}×${it.height} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>`;
 }
 function openLightbox(items, i, more) { lb = { items, i, more }; $("#lightbox").hidden = false; showLb(); }
-const lbMove = d => { lb.i = Math.min(Math.max(lb.i + d, 0), lb.items.length - 1); showLb(); if (lb.i > lb.items.length - 10 && lb.more) lb.more(); };
+const lbMove = async d => {
+  if (d > 0 && lb.i >= lb.items.length - 1 && lb.more) await lb.more();
+  lb.i = Math.min(Math.max(lb.i + d, 0), lb.items.length - 1);
+  showLb();
+  if (lb.i > lb.items.length - 10 && lb.more) lb.more();
+};
 $("#lb-close").onclick = () => $("#lightbox").hidden = true;
 $("#lb-prev").onclick = () => lbMove(-1); $("#lb-next").onclick = () => lbMove(1);
 $("#lightbox").onclick = e => { if (e.target.id === "lightbox") $("#lightbox").hidden = true; };
+let swipeStart = null;
+$("#lightbox").onpointerdown = e => {
+  if (e.target.id === "lb-img") swipeStart = { x: e.clientX, y: e.clientY };
+};
+$("#lightbox").onpointerup = e => {
+  if (!swipeStart) return;
+  const dx = e.clientX - swipeStart.x, dy = e.clientY - swipeStart.y;
+  swipeStart = null;
+  if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy)) lbMove(dx < 0 ? 1 : -1);
+};
+$("#lightbox").onpointercancel = () => { swipeStart = null; };
 document.addEventListener("keydown", e => {
   if ($("#lightbox").hidden) return;
   if (e.key === "Escape") $("#lightbox").hidden = true; if (e.key === "ArrowLeft") lbMove(-1); if (e.key === "ArrowRight") lbMove(1);
 });
 
 views.settings = async (el) => {
-  const s = await api("/settings"), u = s.usage, ms = s.model_status;
+  const [s, lan] = await Promise.all([api("/settings"), api("/lan")]), u = s.usage, ms = s.model_status;
   const usedPct = u.total_bytes ? Math.round(100 * (u.total_bytes - u.free_bytes) / u.total_bytes) : 0;
   el.innerHTML = `<h1>Einstellungen</h1>
     <div class="panel"><h2 style="margin-top:0">Speicherort</h2>
@@ -236,6 +463,15 @@ views.settings = async (el) => {
       <p class="small muted">Bei Modellwechsel werden Embeddings des neuen Modells bei der nächsten Synchronisation erzeugt; vorhandene Embeddings anderer Modelle bleiben erhalten.</p>
       <table><tr><th>Modell</th><th>Version</th><th>Embeddings</th></tr>${ms.models.map(m => `<tr><td>${esc(m.id)}</td><td>${esc(m.version)}</td><td>${m.embedding_count}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">Noch keine.</td></tr>'}</table>
       <div class="row" style="margin-top:12px"><button class="danger" id="rebuild">Embeddings des aktiven Modells neu erstellen</button></div></div>`;
+  el.insertAdjacentHTML("beforeend", `<div class="panel"><h2 style="margin-top:0">Sicherer Heimnetz-Zugriff</h2>
+    <p>${lan.password_configured ? '<span class="badge ok">Passwort eingerichtet</span>' : '<span class="badge warn">Nicht eingerichtet</span>'}
+      · Servermodus: ${lan.enabled ? '<span class="badge ok">HTTPS-LAN aktiviert</span>' : "nur localhost"}</p>
+    ${lan.enabled && lan.hosts.length ? `<p class="small">Erlaubte URL(s): ${lan.hosts.map(h => `<code>https://${esc(h)}</code>`).join(" · ")}</p>` : ""}
+    <p class="small muted">LAN-Zugriff ist standardmäßig aus. Lege hier lokal ein starkes Passwort fest, richte ein vertrauenswürdiges TLS-Zertifikat ein und starte Visual Atlas danach ausdrücklich mit <code>--lan</code>. Ohne TLS/Passwort bleibt jeder Netzwerkzugriff gesperrt. Speicherort, Quellen, Modell und Embedding-Löschen bleiben lokal.</p>
+    <div class="row"><input type="password" id="lan-password" autocomplete="new-password" class="grow"
+      placeholder="Neues Passwort (mindestens 14 Zeichen)" minlength="14" maxlength="256">
+      <button id="lan-save">Passwort festlegen</button>
+      <button id="lan-clear" class="danger" ${lan.password_configured ? "" : "disabled"}>Passwort entfernen</button></div></div>`);
   $("#pick").onclick = async () => { const p = await pickFolder("Neuen Speicherort wählen"); if (p) $("#np").value = p; };
   const setStorage = mode => guard(async () => {
     const path = $("#np").value.trim(); if (!path) return toast("Bitte einen Ordner angeben.", true);
@@ -251,24 +487,72 @@ views.settings = async (el) => {
     if (!confirm("Alle Embeddings des aktiven Modells löschen und neu berechnen?")) return;
     await api("/embeddings/rebuild", { method: "POST", body: {} }); toast("Neuberechnung gestartet."); location.hash = "#dashboard";
   });
+  $("#lan-save").onclick = guard(async () => {
+    const password = $("#lan-password").value;
+    if (password.length < 14) return toast("Das Passwort muss mindestens 14 Zeichen lang sein.", true);
+    await api("/lan/password", { method: "POST", body: { password } });
+    $("#lan-password").value = ""; toast("Passwort sicher gespeichert. LAN-Zugriff beim Neustart ausdrücklich aktivieren.");
+    route();
+  });
+  $("#lan-clear").onclick = guard(async () => {
+    if (!confirm("LAN-Passwort entfernen? Dadurch werden alle LAN-Sitzungen ungültig.")) return;
+    await api("/lan/password", { method: "DELETE" }); toast("LAN-Passwort entfernt."); route();
+  });
 };
 
 // ---------- Router ----------
 let state = null;
+let sessionInfo = { local: true, admin: true, lan_enabled: false };
 async function route() {
   stopPolling(); views.images.cleanup?.();
   const el = $("#view");
   if (!state?.configured) { $("#nav").hidden = true; return views.setup(el); }
   $("#nav").hidden = false;
-  const name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "dashboard";
+  let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "dashboard";
+  if (!sessionInfo.admin && ["sources", "settings"].includes(name)) {
+    location.hash = "#dashboard"; name = "dashboard";
+  }
+  document.querySelectorAll("[data-admin-only]").forEach(a => { a.hidden = !sessionInfo.admin; });
+  $("#logout").hidden = !sessionInfo.lan_enabled || sessionInfo.local;
   document.querySelectorAll("nav a").forEach(a => a.classList.toggle("active", a.dataset.view === name));
+  $("#nav").classList.remove("expanded"); $("#nav-toggle").setAttribute("aria-expanded", "false");
+  $("#nav-toggle").setAttribute("aria-label", "Navigation öffnen");
   el.onclick = null;
   try { await views[name](el); } catch (e) { el.innerHTML = `<div class="panel err">${esc(e.message)}</div>`; }
 }
+function showLogin() {
+  const el = $("#view");
+  $("#nav").hidden = true;
+  el.innerHTML = `<form class="panel login" id="login-form"><h1>Visual Atlas anmelden</h1>
+    <p class="muted">Geschützter Zugriff im privaten Heimnetz. Der Host muss eingeschaltet und im selben WLAN/VPN erreichbar sein.</p>
+    <label for="login-password">Passwort</label><input type="password" id="login-password" autocomplete="current-password" required>
+    <button style="margin-top:12px">Anmelden</button></form>`;
+  $("#login-form").onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await api("/login", { method: "POST", body: { password: $("#login-password").value } });
+      await boot();
+    } catch (error) { toast(error.message, true); }
+  };
+  $("#login-password").focus();
+}
 async function boot() {
-  try { state = await api("/state"); } catch (e) { $("#view").textContent = e.message; return; }
+  try {
+    sessionInfo = await api("/session");
+    if (sessionInfo.lan_enabled && !sessionInfo.authenticated && !sessionInfo.local) {
+      state = null; showLogin(); return;
+    }
+    state = await api("/state");
+  } catch (e) { $("#view").textContent = e.message; return; }
   if (!state.configured && state.location_error) toast(state.location_error + " Bitte Speicherort neu wählen oder Laufwerk verbinden.", true);
   route();
 }
 window.addEventListener("hashchange", route);
+$("#nav-toggle").onclick = () => {
+  const expanded = $("#nav").classList.toggle("expanded");
+  $("#nav-toggle").setAttribute("aria-expanded", String(expanded));
+  $("#nav-toggle").setAttribute("aria-label", expanded ? "Navigation schließen" : "Navigation öffnen");
+};
+$("#nav-links").onclick = e => { if (e.target.closest("a")) $("#nav").classList.remove("expanded"); };
+$("#logout").onclick = guard(async () => { await api("/logout", { method: "POST", body: {} }); await boot(); });
 boot();

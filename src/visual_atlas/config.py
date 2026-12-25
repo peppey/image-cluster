@@ -23,6 +23,7 @@ class AppConfig:
     workers: int = 4
     thumbnail_size: int = 320
     min_free_mb: int = 500
+    lan_password_hash: str | None = None
 
 
 def default_config_dir() -> Path:
@@ -61,3 +62,5 @@ class ConfigStore:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(asdict(self.config), indent=2), encoding="utf-8")
             os.replace(tmp, self.path)  # atomar
+            if os.name != "nt":
+                os.chmod(self.path, 0o600)

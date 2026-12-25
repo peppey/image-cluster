@@ -1,12 +1,12 @@
 # Visual Atlas
 
 Lokale, datenschutzfreundliche Verwaltung großer Bildsammlungen: Import mit inkrementeller Synchronisation,
-lokale Bild-Embeddings, Bildübersicht mit Thumbnails. Semantische Suche, 2D-Clustering und Jahres-Slider sind
-architektonisch vorbereitet (siehe [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+lokale Bild-Embeddings, Bilderübersicht und semantische 2D-Cluster-Inseln.
 
-**Datenschutz:** Bilder und Embeddings verlassen den Rechner nie. Der Server bindet nur an `127.0.0.1`.
+**Datenschutz:** Bilder und Embeddings verlassen den Rechner nie. Der Standardstart bindet nur an `127.0.0.1`.
 Das einzige Netzwerk-Ereignis ist der einmalige Download der *Modellgewichte* (nicht Ihrer Bilder) beim ersten
-Einsatz von CLIP; danach läuft alles offline. Originalbilder werden ausschließlich gelesen.
+Einsatz von CLIP; danach läuft alles offline. Originalbilder werden ausschließlich gelesen. Es gibt keinen
+Service Worker, keine externen Skripte/CDNs und kein Internet- oder Cloud-Backend.
 
 ## Installation
 
@@ -59,8 +59,61 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
   (gefunden / neu / aktualisiert / übersprungen / fehlerhaft), Abbrechen jederzeit; erneutes Starten setzt fort.
 * **Bildquellen:** Ordner hinzufügen/entfernen (nur Index wird gelöscht), einzeln synchronisieren.
 * **Bilder:** Thumbnail-Grid (Nachladen beim Scrollen), Filter nach Jahr/„Unbekannt“ und Dateiname, Lightbox.
+* **Cluster:** semantische Inselkarte aus lokalen CLIP/SigLIP-Embeddings, Jahresfilter, Zoom/Schwenken und
+  Auswahl einer Insel mit paginierten Fotos. Die Karte lädt Inseln seitenweise und zeigt repräsentative Bilder
+  sowie lokale Bildpunkte als Level-of-Detail. Beim Farb-Fallback wird ausdrücklich keine semantische Karte gezeigt.
 * **Einstellungen:** Speicherort ändern (Kopieren mit Verifikation oder Verknüpfen), Speicherplatz, Modell,
-  Gerät, Batchgröße, gezieltes Neu-Erstellen der Embeddings.
+  Gerät, Batchgröße, gezieltes Neu-Erstellen der Embeddings und optionales LAN-Passwort.
+
+## Smartphone im selben Heimnetz (optional)
+
+Der Standardstart bleibt ausschließlich lokal. LAN-Zugriff muss ausdrücklich eingeschaltet werden und benötigt
+HTTPS sowie ein Passwort; ein ungeschützter Netzwerkmodus wird nicht angeboten. Speicherort, Ordnerauswahl,
+Quellenverwaltung, Modellwechsel und Embedding-Löschen bleiben ausschließlich auf dem Host nutzbar.
+
+1. Starten Sie Visual Atlas normal auf Windows, macOS oder Linux und öffnen Sie **Einstellungen → Sicherer
+   Heimnetz-Zugriff**. Legen Sie auf dem Host ein einzigartiges Passwort mit mindestens 14 Zeichen fest.
+   Gespeichert wird nur ein scrypt-Prüfwert, nicht das Passwort.
+2. Richten Sie für einen festen privaten Hostnamen (z. B. `atlas.home`) ein TLS-Zertifikat ein, dessen SAN genau
+   diesen Hostnamen und/oder die verwendete private IP enthält. Installieren Sie die Zertifizierungsstelle auf
+   dem iPhone bzw. Android-Gerät und bestätigen Sie deren Fingerabdruck über einen vertrauenswürdigen lokalen
+   Weg. Vertrauen Sie keinem Zertifikat, dessen Herkunft Sie nicht geprüft haben. Der private TLS-Schlüssel
+   bleibt ausschließlich auf dem Host.
+3. Erlauben Sie in der Host-Firewall den gewählten Port nur im privaten Netzwerkprofil. **Richten Sie im Router
+   keine Portweiterleitung ein und aktivieren Sie kein UPnP für diesen Dienst.**
+4. Beenden Sie den normalen Prozess und starten Sie ihn ausdrücklich mit TLS und dem genauen erlaubten Host.
+   Beispiel für Windows PowerShell, macOS oder Linux (Pfade bei Bedarf anpassen):
+
+   ```bash
+   visual-atlas --lan --host 0.0.0.0 --port 8765 \
+     --tls-cert /pfad/visual-atlas.pem --tls-key /pfad/visual-atlas-key.pem \
+     --allow-host atlas.home
+   ```
+
+   Bei einem Port ungleich `443` ergänzt Visual Atlas den Port automatisch zur erlaubten URL. Für mehrere
+   private Hostnamen kann `--allow-host` wiederholt werden. Hostnamen/Ports, die nicht ausdrücklich erlaubt
+   wurden, werden abgewiesen. Der LAN-Modus startet nicht, wenn Passwort, TLS-Dateien oder Allowlist fehlen.
+5. Verbinden Sie das Smartphone mit demselben privaten WLAN (oder einem von Ihnen kontrollierten privaten VPN),
+   öffnen Sie die angezeigte `https://...`-URL in Safari/Chrome und melden Sie sich mit dem Passwort an.
+   Installieren Sie auf iOS das geprüfte CA-Profil und aktivieren Sie dessen vollständiges Vertrauen unter
+   **Einstellungen → Allgemein → Info → Zertifikatsvertrauenseinstellungen**. Auf Android installieren Sie
+   das geprüfte CA-Zertifikat unter **Sicherheit → Verschlüsselung & Anmeldedaten**; die genaue Menübezeichnung
+   hängt vom Hersteller ab. Öffnen Sie die App erst, wenn der Browser eine gültige HTTPS-Verbindung anzeigt.
+6. Zum Abschalten den LAN-Prozess beenden und Visual Atlas wieder ohne `--lan` starten. Der Standardstart ist
+   dann wieder ausschließlich localhost. Das Passwort kann zusätzlich lokal in den Einstellungen entfernt
+   werden. Ein ausgeschalteter Host ist nicht erreichbar. Der Zugriff funktioniert nur im privaten WLAN/VPN;
+   es gibt keine Internetfreigabe, Portweiterleitung, Cloud, Originalbild-Uploads oder Übertragung von Embeddings.
+
+Jede LAN-Anfrage (einschließlich Vorschaubildern) benötigt eine gültige Sitzung. Die Sitzung ist zeitlich
+auf 12 Stunden begrenzt, `HttpOnly`, `Secure` und `SameSite=Strict`; nach fünf Fehlversuchen pro Quell-IP wird
+die Anmeldung für fünf Minuten begrenzt. Host- und Origin-Prüfungen bleiben aktiv. Verwaltungsfunktionen,
+die Quellenpfade oder lokale Einstellungen preisgeben/verändern, sind localhost-only. Auch der Zugriff auf
+Bilder erfolgt nur über registrierte Bild-IDs, niemals über Client-Pfade.
+Es gibt weder PWA-Service-Worker noch automatisches Service-Worker-Caching privater Fotos.
+
+Für Android/iOS und Desktop gelten dieselben lokalen Datenschutzgrenzen: Inhalte werden nur vom Host in das
+private Netz gestreamt. Sie können die Cluster-Karte, Suche, Jahresfilter und Lightbox nutzen; administrative
+Änderungen führen Sie weiterhin direkt am Host aus.
 
 ## Entwicklung
 
@@ -69,12 +122,25 @@ pip install -e '.[dev]' && pytest
 ```
 
 Tests decken Import, Idempotenz, Änderungs-/Lösch-/Verschiebe-/Duplikaterkennung, Abbruch/Wiederaufnahme,
-nicht erreichbare Quellen, Metadaten (EXIF), Speicherort-Migration und die HTTP-API ab. Sie nutzen einen
-Zähl-Embedder und benötigen weder torch noch Netzwerk.
+nicht erreichbare Quellen, Metadaten (EXIF), Speicherort-Migration, die HTTP-API, LAN-Authentifizierung und
+synthetische semantische Cluster ab. Sie benötigen weder torch noch Netzwerk.
 
 ## Bekannte Grenzen der ersten Version
 
-* Ohne `[clip]` wird das nicht-semantische Fallback-Modell `builtin-color` genutzt (UI warnt).
-  Das CLIP-Backend ist implementiert, wurde in dieser Umgebung aber nicht mit echten Gewichten ausgeführt.
+* Ohne `[clip]` wird das nicht-semantische Fallback-Modell `builtin-color` genutzt (UI warnt; keine semantischen
+  Cluster). Das CLIP-Backend ist implementiert, wurde in dieser Umgebung aber nicht mit echten Gewichten ausgeführt.
+* Cluster verwenden deterministisches DBSCAN auf Kosinusdistanz (Schwelle 0,72; mindestens 3 Bilder
+  einschließlich des jeweiligen Bildes, für sehr kleine Stichproben 2), PCA für Punkte innerhalb der Inseln
+  sowie MDS der Cluster-Prototypen und kollisionsfreie Kreispackung für die globalen Inselzentren. Ab mehr als
+  512 Inseln nutzt die globale Projektion PCA als skalierbareren Fallback. Nicht zugeordnete Bilder bleiben
+  einzelne Ausreißer. Die Dichte- und PCA-Heuristik kann bei stark überlappenden oder sehr ungleich dichten
+  Bildthemen anders gruppieren als HDBSCAN/UMAP; bei sehr dichten Nachbarschaften werden pro Bild höchstens 64
+  Schwellen-Nachbarn für die Graphausbreitung verwendet. Die Paarähnlichkeit bleibt quadratisch in der Anzahl
+  der Embeddings, weshalb sehr große Bestände beim ersten Layout Zeit benötigen können. Ein CLIP-Embedding ist
+  keine kuratierte Taxonomie. Die Karte wird lokal und deterministisch aus Layout-Algorithmusversion,
+  aktivem Modell, Modellversion und Embedding-Inhalten berechnet und in SQLite gecacht; Änderungen an
+  Embeddings invalidieren den Cache. Unveränderte Inselzentren werden bei Updates möglichst beibehalten. Eine
+  Neuberechnung ist explizit möglich.
 * Keine Dateisystem-Überwachung; Synchronisation wird manuell ausgelöst.
-* Nur Authentifizierung durch Localhost-Bindung (+ Host-/Origin-Prüfung); nicht für Netzwerkbetrieb gedacht.
+* LAN-Nutzung erfordert eine lokal vertrauenswürdige TLS-Zertifikatskette, ein starkes Passwort und eine
+  gezielte Allowlist. Ohne `--lan` bleibt die Anwendung localhost-only.

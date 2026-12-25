@@ -3,13 +3,16 @@
 ## Überblick
 
 ```
-static UI (HTML/JS)  ──HTTP/JSON (127.0.0.1)──►  api.py (FastAPI)
+static UI (HTML/JS)  ──HTTP/JSON (localhost; optional HTTPS LAN)──►  api.py (FastAPI)
                                                     │
                                               app.py (AppContext: Config, Speicherortwechsel, Quellen)
                     ┌───────────────┬───────────────┼────────────────┬───────────────┐
                  sync.py        scanner.py      imaging.py     embeddings/       storage.py
           (Import, Diff, Jobs)  (Dateibaum)   (Hash, EXIF)   (Modelle, Pipeline) (Prüfung, Migration)
                     └───────────────┴──────► db.py (SQLite, Repository) ◄──── thumbnails.py
+                                                                   ▲
+                                                           clustering.py
+                                                   (DBSCAN, PCA, MDS, lokaler Cache)
 ```
 
 Schichten sind über schmale Schnittstellen getrennt: UI kennt nur die API; `sync` kennt `Repository`,
@@ -25,6 +28,7 @@ Schichten sind über schmale Schnittstellen getrennt: UI kennt nur die API; `syn
 | Modell | Standard: OpenCLIP ViT-B/32 (`laion2b_s34b_b79k`, 512 Dim.); SigLIP wählbar | Gemeinsamer Bild-/Textraum → Freitextsuche und Ähnlichkeitssuche mit demselben Modell; B/32 ist auf CPU brauchbar schnell. Optionale Abhängigkeit, damit die Basisinstallation klein bleibt. Fallback `builtin-color` (nicht semantisch) hält App und Tests ohne torch lauffähig. |
 | Modellwechsel | `models`-Tabelle (id, Name, Version); Embeddings pro Modell | Wechsel erzeugt nur fehlende Embeddings des neuen Modells; alte bleiben; gezieltes Löschen/Neu-Erstellen über API/UI. |
 | Sprache der UI | Deutsch | Entspricht der Aufgabenstellung. |
+| Semantische Karte | Cosine-DBSCAN, PCA innerhalb einer Insel, MDS der Insel-Prototypen und deterministisches Circle-Packing | Keine neue Modellabhängigkeit; nutzt ausschließlich gespeicherte normalisierte CLIP/SigLIP-Bildvektoren. Der Farb-Fallback wird nicht als semantisch ausgegeben. |
 
 ## Synchronisation (`sync.py`)
 
@@ -59,17 +63,39 @@ Verifikation (Integritätsprüfung, Zeilenzahlen), DB wird zuletzt „scharf“ 
 unangetastet, bei Fehler wird nur Neu-Angelegtes entfernt und die App läuft am alten Ort weiter. **Verknüpfen**
 übernimmt vorhandene Daten (Schema-Versionsprüfung). Die App-Konfiguration liegt separat im Benutzerprofil.
 
+## Semantische Clusterkarte
+
+`Repository.load_matrix` liefert die verfügbaren, L2-normalisierten Bildvektoren eines Modells. `clustering.py`
+berechnet blockweise die Kosinus-Nachbarschaften und führt deterministisches DBSCAN aus (Ähnlichkeit ≥ 0,72;
+mindestens drei Bilder inklusive des Bildes selbst, bei höchstens vier Bildern zwei). Zur Begrenzung des
+Graphspeichers werden bei mehr als 64 Schwellen-Nachbarn pro Bild die 64 ähnlichsten Kanten behalten. Kleine
+Gruppen erhalten damit einen definierten Fallback; nicht zugeordnete Bilder bleiben Ausreißer. Innerhalb einer
+Gruppe werden die ersten beiden PCA-Achsen mit deterministischem Vorzeichen genutzt und die Punkte auf eine
+kompakte Kreisregion skaliert. Die Cluster-Prototypen (normalisierte Mittelvektoren) werden bis zu 512 Inseln
+per klassischem MDS, darüber per PCA in 2D projiziert; Inselkreise werden anschließend deterministisch und ohne
+Überlappung gepackt.
+
+`cluster_layouts` speichert Fingerprint, Modellzusammenfassung und Berechnungszeit; `cluster_points` speichert
+pro Modell und Bild Cluster-ID und Koordinate. Der Fingerprint umfasst Layout-Algorithmusversion,
+Modellschlüssel/-version, Bild-IDs und Vektorinhalt. Neue, geänderte oder entfernte Embeddings invalidieren
+damit den Cache, ohne die bestehende inkrementelle Synchronisation zu verändern. Unveränderte Gruppen behalten
+ihre gespeicherten Zentren möglichst bei. Jahresfilter fragen nur die persistierte Karte ab und berechnen
+keine neue Projektion. Die API liefert höchstens 100 Inseln je Seite, lokale Punktstichproben und wenige
+repräsentative Thumbnails; Fotos einer gewählten Insel werden separat paginiert.
+
+Diese kompakte, reine NumPy-Heuristik benötigt keine HDBSCAN/UMAP-Installation und ist reproduzierbar. Ihre
+Grenzen: die Nachbarschaftssuche ist quadratisch in der Bildanzahl und kann auf sehr großen Sammlungen beim
+ersten Layout Zeit beanspruchen. Ein einzelner Dichte-Schwellwert und die begrenzte Nachbarzahl können
+unterschiedlich dichte oder stark überlappende Themen zusammenfassen/teilen; PCA erhält nicht alle
+hochdimensionalen Nachbarschaften. Das Layout ist keine automatisch vergebene Bildtaxonomie. Ausschließlich
+semantische lokale CLIP/SigLIP-Vektoren werden verwendet; `builtin-color` wird explizit als nicht semantischer
+Fallback behandelt.
+
 ## Sicherheit
 
-Bindung an `127.0.0.1`; Host-/Origin-Prüfung gegen DNS-Rebinding/CSRF. Bild-Endpunkte arbeiten nur mit Bild-IDs,
-nie mit Client-Pfaden. Originale werden nur mit `open(..., 'rb')`/Pillow gelesen.
-
-## Vorbereitete Erweiterungen
-
-* **Semantische Suche:** `ImageEmbedder.embed_texts` (CLIP-Backend implementiert) + `Repository.load_matrix` →
-  Kosinus-Ähnlichkeit (Skalarprodukt, da normalisiert). „Ähnliche Bilder“ = Zeilenvektor gegen Matrix.
-* **Clustering/2D:** neues Modul `visualization/` (UMAP/PCA → 2D, Clustering) auf `load_matrix`; Ergebnisse als
-  weitere Tabelle (z. B. `projections(model_id, image_id, x, y, cluster)`) cachen.
-* **Jahresfilter:** `taken_year` ist indiziert; `query_images` und `load_matrix` unterstützen `year_from/year_to`
-  und `unknown_year` bereits; `/api/years` liefert das Histogramm für den Slider. „Unbekannt“ ist eine eigene Kategorie.
-* **Schema-Migrationen:** `meta.schema_version`.
+Der CLI-Standard bindet an `127.0.0.1`; Host-/Origin-Prüfungen schützen zusätzlich gegen DNS-Rebinding/CSRF.
+Optionaler LAN-Betrieb ist nur über explizite CLI-Option `--lan`, TLS-Zertifikat und Allowlist möglich. Der Hash
+des nur lokal festgelegten Passworts wird mit scrypt gespeichert; erfolgreiche Anmeldung setzt eine zeitlich
+begrenzte `Secure`, `HttpOnly`, `SameSite=Strict`-Sitzung. Login-Versuche und Origins werden geprüft. Bilder
+bleiben ID-basiert; Pfad-, Quellen-, Modell-, Speicherort- und Embedding-Löschoperationen bleiben localhost-only.
+Für Gerätezertifikat und Firewall siehe README.
