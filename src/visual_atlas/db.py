@@ -400,6 +400,12 @@ class Repository:
             "WHERE model_id=? AND fingerprint=?", (model_id, fingerprint)
         ).fetchone()
 
+    def get_latest_cluster_layout(self, model_id: str) -> sqlite3.Row | None:
+        return self.db.conn().execute(
+            "SELECT fingerprint, clusters_json, computed_at FROM cluster_layouts WHERE model_id=?",
+            (model_id,),
+        ).fetchone()
+
     def store_cluster_layout(self, model_id: str, fingerprint: str, clusters: list[dict],
                              points: dict[int, tuple[str | None, float | None, float | None]]) -> None:
         summary = [{k: v for k, v in cluster.items() if k != "member_ids"} for cluster in clusters]
@@ -448,6 +454,59 @@ class Repository:
             [*args, limit, offset],
         ).fetchall()
         return rows, total
+
+    def cluster_image_counts(self, model_id: str, *, year_from: int | None = None,
+                             year_to: int | None = None,
+                             unknown_year: bool | None = None) -> dict[str, int]:
+        where, args = ["cp.model_id=?", "cp.cluster_id IS NOT NULL", "i.status='available'"], [model_id]
+        if year_from is not None:
+            where.append("i.taken_year>=?")
+            args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?")
+            args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("i.taken_year IS NOT NULL")
+        rows = self.db.conn().execute(
+            f"""SELECT cp.cluster_id, COUNT(*) FROM cluster_points cp
+                JOIN images i ON i.id=cp.image_id WHERE {' AND '.join(where)}
+                GROUP BY cp.cluster_id""",
+            args,
+        ).fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    def cluster_preview_points(self, model_id: str, cluster_ids: list[str], *, per_cluster: int = 24,
+                               year_from: int | None = None, year_to: int | None = None,
+                               unknown_year: bool | None = None) -> dict[str, list[tuple[float, float]]]:
+        if not cluster_ids:
+            return {}
+        where = ["cp.model_id=?", "i.status='available'", f"cp.cluster_id IN ({','.join('?' for _ in cluster_ids)})"]
+        args: list = [model_id, *cluster_ids]
+        if year_from is not None:
+            where.append("i.taken_year>=?")
+            args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?")
+            args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("i.taken_year IS NOT NULL")
+        rows = self.db.conn().execute(
+            f"""SELECT cluster_id, x, y FROM (
+                   SELECT cp.cluster_id, cp.x, cp.y,
+                          ROW_NUMBER() OVER (PARTITION BY cp.cluster_id ORDER BY cp.image_id) AS rank
+                   FROM cluster_points cp JOIN images i ON i.id=cp.image_id
+                   WHERE {' AND '.join(where)}
+               ) WHERE rank<=? ORDER BY cluster_id, rank""",
+            [*args, per_cluster],
+        ).fetchall()
+        grouped: dict[str, list[tuple[float, float]]] = {}
+        for row in rows:
+            grouped.setdefault(row["cluster_id"], []).append((row["x"], row["y"]))
+        return grouped
 
     def cluster_outliers(self, model_id: str, limit: int = 100, *, year_from: int | None = None,
                          year_to: int | None = None,

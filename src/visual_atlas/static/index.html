@@ -8,12 +8,16 @@
 </head>
 <body>
 <div id="app">
-  <nav id="nav" hidden>
-    <div class="brand">◉ Visual Atlas</div>
-    <a href="#dashboard" data-view="dashboard">Dashboard</a>
-    <a href="#sources" data-view="sources">Bildquellen</a>
-    <a href="#images" data-view="images">Bilder</a>
-    <a href="#settings" data-view="settings">Einstellungen</a>
+  <nav id="nav" aria-label="Hauptnavigation" hidden>
+    <div class="brand">◉ Visual Atlas <button id="nav-toggle" class="secondary" aria-expanded="false" aria-controls="nav-links" aria-label="Navigation öffnen">☰</button></div>
+    <div id="nav-links">
+      <a href="#dashboard" data-view="dashboard">Dashboard</a>
+      <a href="#images" data-view="images">Bilder</a>
+      <a href="#clusters" data-view="clusters">Cluster</a>
+      <a href="#sources" data-view="sources" data-admin-only>Bildquellen</a>
+      <a href="#settings" data-view="settings" data-admin-only>Einstellungen</a>
+      <button id="logout" class="secondary" hidden>Abmelden</button>
+    </div>
     <div class="spacer"></div>
     <div class="privacy">🔒 Alles läuft lokal.<br>Bilder verlassen diesen Rechner nie.</div>
   </nav>

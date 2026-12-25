@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+LAYOUT_VERSION = "2"
+
 
 def _principal_coordinates(vectors: np.ndarray) -> np.ndarray:
     if len(vectors) <= 1:
@@ -31,6 +33,8 @@ def _prototype_coordinates(prototypes: np.ndarray) -> np.ndarray:
     count = len(prototypes)
     if count <= 1:
         return np.zeros((count, 2), dtype=np.float64)
+    if count > 512:
+        return _principal_coordinates(prototypes)
     similarity = np.clip(prototypes @ prototypes.T, -1.0, 1.0)
     distances = np.sqrt(np.maximum(0.0, 2.0 * (1.0 - similarity)))
     squared = distances ** 2
@@ -46,17 +50,47 @@ def _prototype_coordinates(prototypes: np.ndarray) -> np.ndarray:
     return coords
 
 
-def _pack_islands(desired: np.ndarray, radii: np.ndarray) -> np.ndarray:
+def _pack_islands(desired: np.ndarray, radii: np.ndarray, cluster_ids: list[str],
+                  previous: dict[str, tuple[float, float]] | None = None) -> np.ndarray:
     """Place circles near their prototype-MDS locations without allowing overlap."""
     if len(radii) == 0:
         return np.zeros((0, 2), dtype=np.float64)
     scale = max(float(np.max(radii)) * 2.2, 1.0)
     desired = desired * (scale / max(float(np.max(np.linalg.norm(desired, axis=1))), 1.0))
-    packed: list[np.ndarray] = []
+    positions: dict[int, np.ndarray] = {}
+    cell_size = max(float(np.max(radii)) * 2 + 0.08, 1.0)
+    buckets: dict[tuple[int, int], list[int]] = {}
+    right_edge = -float("inf")
+
+    def bucket_for(point: np.ndarray) -> tuple[int, int]:
+        return math.floor(point[0] / cell_size), math.floor(point[1] / cell_size)
+
+    def nearby(point: np.ndarray) -> list[int]:
+        x, y = bucket_for(point)
+        return [index for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                for index in buckets.get((x + dx, y + dy), [])]
+
+    def can_place(index: int, point: np.ndarray) -> bool:
+        return all(np.linalg.norm(point - positions[other]) >= radii[index] + radii[other] + 0.08
+                   for other in nearby(point))
+
+    def add(index: int, point: np.ndarray) -> None:
+        nonlocal right_edge
+        positions[index] = point
+        buckets.setdefault(bucket_for(point), []).append(index)
+        right_edge = max(right_edge, float(point[0] + radii[index]))
+
+    previous = previous or {}
+    for index, cluster_id in enumerate(cluster_ids):
+        if cluster_id in previous:
+            point = np.asarray(previous[cluster_id], dtype=np.float64)
+            if can_place(index, point):
+                add(index, point)
     for index, target in enumerate(desired):
-        if all(np.linalg.norm(target - other) >= radii[index] + radii[j] + 0.08
-               for j, other in enumerate(packed)):
-            packed.append(target.copy())
+        if index in positions:
+            continue
+        if can_place(index, target):
+            add(index, target.copy())
             continue
         candidates: list[tuple[float, np.ndarray]] = []
         for ring in range(1, 256):
@@ -64,19 +98,18 @@ def _pack_islands(desired: np.ndarray, radii: np.ndarray) -> np.ndarray:
             for spoke in range(24):
                 angle = 2 * math.pi * spoke / 24
                 candidate = target + ring_radius * np.array([math.cos(angle), math.sin(angle)])
-                if all(np.linalg.norm(candidate - other) >= radii[index] + radii[j] + 0.08
-                       for j, other in enumerate(packed)):
+                if can_place(index, candidate):
                     candidates.append((float(np.linalg.norm(candidate - target)) +
                                        0.02 * float(np.linalg.norm(candidate)), candidate))
             if candidates:
                 break
-        packed.append(min(candidates, key=lambda item: item[0])[1] if candidates else
-                      np.array([max((p[0] + radii[j] for j, p in enumerate(packed)), default=0.0)
-                                + radii[index] + 0.1, 0.0]))
-    return np.asarray(packed)
+        add(index, min(candidates, key=lambda item: item[0])[1] if candidates else
+            np.array([right_edge + radii[index] + 0.1, 0.0]))
+    return np.asarray([positions[index] for index in range(len(radii))])
 
 
-def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray) -> dict[str, Any]:
+def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
+                      previous_clusters: list[dict] | None = None) -> dict[str, Any]:
     """Return deterministic compact islands and separately positioned density outliers."""
     ids = np.asarray(image_ids, dtype=np.int64)
     vectors = np.asarray(matrix, dtype=np.float32)
@@ -91,8 +124,11 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray) -> dict[str, An
     neighbors = []
     for start in range(0, len(ids), 512):
         similarities = np.clip(normalized[start:start + 512] @ normalized.T, -1.0, 1.0)
-        neighbors.extend(np.flatnonzero(row >= 0.72).tolist()
-                         for row in similarities)
+        for row in similarities:
+            nearby = np.flatnonzero(row >= 0.72)
+            if len(nearby) > 64:
+                nearby = nearby[np.argsort(-row[nearby], kind="stable")[:64]]
+            neighbors.append(nearby.tolist())
     min_samples = 3 if len(ids) >= 5 else 2
     groups = _density_groups_from_neighbors(neighbors, min_samples=min_samples)
     groups = [g for g in groups if len(g) >= 2]
@@ -102,21 +138,25 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray) -> dict[str, An
 
     prototypes = []
     radii = []
+    cluster_ids = []
     for group in groups:
         prototype = normalized[group].mean(axis=0)
         prototype /= max(float(np.linalg.norm(prototype)), 1e-12)
         prototypes.append(prototype)
         radii.append(0.28 + 0.10 * math.sqrt(len(group)))
+        members = sorted(int(ids[i]) for i in group)
+        cluster_ids.append(f"cluster-{members[0]}")
     prototypes_matrix = (np.asarray(prototypes, dtype=np.float32).reshape((len(groups), -1))
                          if groups else np.zeros((0, vectors.shape[1]), dtype=np.float32))
     radii_array = np.asarray(radii, dtype=np.float64)
-    centers = _pack_islands(_prototype_coordinates(prototypes_matrix), radii_array)
+    previous = {c["id"]: (c["x"], c["y"]) for c in (previous_clusters or [])}
+    centers = _pack_islands(_prototype_coordinates(prototypes_matrix), radii_array, cluster_ids, previous)
 
     clusters = []
     positions: dict[int, tuple[str | None, float | None, float | None]] = {}
     for cluster_index, group in enumerate(groups):
+        cluster_id = cluster_ids[cluster_index]
         group_ids = sorted(int(ids[i]) for i in group)
-        cluster_id = hashlib.sha256(",".join(map(str, group_ids)).encode()).hexdigest()[:12]
         coords = _principal_coordinates(normalized[group])
         extent = float(np.max(np.linalg.norm(coords, axis=1))) if len(group) else 0.0
         if extent > 1e-12:
@@ -127,8 +167,8 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray) -> dict[str, An
         for offset, idx in zip(coords, group):
             positions[int(ids[idx])] = (
                 cluster_id, float(center[0] + offset[0]), float(center[1] + offset[1]))
-        ranked = sorted(group, key=lambda idx: (
-            float(1.0 - (normalized[idx] @ normalized[group].T).mean()), int(ids[idx])))
+        local_similarity = normalized[group] @ prototypes_matrix[cluster_index]
+        ranked = [group[n] for n in np.lexsort((ids[group], -local_similarity))]
         clusters.append({
             "id": cluster_id,
             "x": float(center[0]),
@@ -177,12 +217,17 @@ def _density_groups_from_neighbors(neighbors: list[np.ndarray | list[int]],
                         queue.append(neighbor)
                         queued.add(neighbor)
         group += 1
-    return [[i for i, label in enumerate(labels) if label == n] for n in range(group)]
+    groups = [[] for _ in range(group)]
+    for i, label in enumerate(labels):
+        if label >= 0:
+            groups[label].append(i)
+    return groups
 
 
 def embedding_fingerprint(model_id: str, model_version: str, image_ids: np.ndarray,
                           matrix: np.ndarray) -> str:
     digest = hashlib.sha256()
+    digest.update(LAYOUT_VERSION.encode())
     digest.update(model_id.encode())
     digest.update(model_version.encode())
     digest.update(np.asarray(image_ids, dtype="<i8").tobytes())

@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from conftest import make_image
 from visual_atlas.api import create_app
+from visual_atlas.auth import hash_password
 
 
 @pytest.fixture
@@ -36,8 +37,15 @@ def test_errors_are_readable_json(client):
     assert client.get("/api/images/999").status_code == 404
 
 
+def test_color_fallback_is_not_reported_as_semantic_clustering(client):
+    result = client.get("/api/clusters").json()
+    assert result["semantic"] is False
+    assert "keine semantische Clusterung" in result["reason"]
+
+
 def test_foreign_origin_and_host_rejected(client):
     assert client.post("/api/sync/cancel", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.get("/api/state", headers={"Origin": "https://evil.example"}).status_code == 403
     assert client.get("/api/state", headers={"Host": "evil.example"}).status_code == 403
 
 
@@ -69,6 +77,11 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    assert data["clusters"][0]["map_points"]
+    first_page = client.get("/api/clusters?limit=2").json()
+    second_page = client.get("/api/clusters?limit=2&offset=2").json()
+    assert first_page["cluster_total"] == 3 and first_page["next_offset"] == 2
+    assert len(first_page["clusters"]) == 2 and len(second_page["clusters"]) == 1
     original_fingerprint = ctx.s.db.conn().execute(
         "SELECT fingerprint FROM cluster_layouts WHERE model_id=?", (model_id,)
     ).fetchone()["fingerprint"]
@@ -85,3 +98,51 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     ).fetchone()["fingerprint"]
     assert current_fingerprint != original_fingerprint
     assert client.post("/api/clusters/recalculate").status_code == 200
+
+
+def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
+    make_image(photos / "private.jpg")
+    source_id = ctx.add_source(str(photos))
+    ctx.s.sync.start([source_id])
+    ctx.s.sync.wait(30)
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    app = create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.home:8765"])
+    remote = TestClient(app, base_url="https://atlas.home:8765")
+    headers = {"Origin": "https://atlas.home:8765"}
+
+    assert remote.get("/api/state").status_code == 401
+    assert remote.get("/api/images/1/thumbnail").status_code == 401
+    assert remote.get("/api/state", headers={"Host": "evil.home"}).status_code == 403
+    assert remote.get("/api/settings", headers=headers).status_code == 403
+    assert TestClient(app, base_url="http://atlas.home:8765").get("/api/state").status_code == 403
+    assert remote.post("/api/login", json={"password": "correct horse battery"},
+                       headers={"Origin": "https://evil.home"}).status_code == 403
+    login_response = remote.post("/api/login", json={"password": "correct horse battery"},
+                                 headers=headers)
+    assert login_response.status_code == 200
+    assert "secure" in login_response.headers["set-cookie"].lower()
+    assert "httponly" in login_response.headers["set-cookie"].lower()
+    assert "samesite=strict" in login_response.headers["set-cookie"].lower()
+    cookie = remote.cookies.get("visual_atlas_session")
+    assert cookie and remote.cookies.get("visual_atlas_session")
+    assert remote.get("/api/state").json()["storage_path"] is None
+    image = remote.get("/api/images").json()["items"][0]
+    assert "path" not in image
+    detail = remote.get(f"/api/images/{image['id']}").json()
+    assert "path" not in detail and "sha256" not in detail
+    assert remote.get("/api/sources").status_code == 403
+    assert remote.get("/api/sync/status").status_code == 403
+    assert remote.post("/api/settings", json={}, headers=headers).status_code == 403
+    assert remote.post("/api/clusters/recalculate", headers=headers).status_code == 403
+    assert remote.get("/api/dashboard").status_code == 200
+    assert remote.post("/api/logout").status_code == 403
+
+
+def test_lan_login_rate_limit(ctx):
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.home:8765"]),
+                        base_url="https://atlas.home:8765")
+    headers = {"Origin": "https://atlas.home:8765"}
+    for _ in range(5):
+        assert remote.post("/api/login", json={"password": "incorrect"}, headers=headers).status_code == 401
+    assert remote.post("/api/login", json={"password": "incorrect"}, headers=headers).status_code == 429

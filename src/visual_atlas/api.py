@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import secrets
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import __version__, storage
 from .app import AppContext
+from .auth import hash_password, verify_password
 from .clustering import embedding_fingerprint, layout_embeddings
 from .errors import AtlasError, NotFoundError
 
@@ -47,22 +52,186 @@ class RebuildBody(BaseModel):
     start: bool = True
 
 
-def create_app(ctx: AppContext | None = None) -> FastAPI:
+class LanPasswordBody(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginBody(BaseModel):
+    password: str = Field(max_length=256)
+
+
+def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
+               allowed_hosts: list[str] | None = None) -> FastAPI:
     ctx = ctx or AppContext()
+    configured_hosts = {host.strip().lower() for host in (allowed_hosts or []) if host.strip()}
+    if lan_enabled:
+        if not configured_hosts:
+            raise ValueError("Der LAN-Modus benötigt mindestens einen explizit erlaubten Host.")
+        if not ctx.config.lan_password_hash:
+            raise ValueError("Für den LAN-Modus muss zuerst lokal ein Passwort eingerichtet werden.")
+        for configured_host in configured_hosts:
+            parsed = urlparse("//" + configured_host)
+            try:
+                valid_port = parsed.port is None or 1 <= parsed.port <= 65535
+            except ValueError:
+                valid_port = False
+            if (not parsed.hostname or parsed.netloc != configured_host or parsed.path
+                    or parsed.username or parsed.password or not valid_port):
+                raise ValueError(f"Ungültiger erlaubter LAN-Host: {configured_host}")
     app = FastAPI(title="Visual Atlas", version=__version__)
     app.state.ctx = ctx
+    app.state.lan_enabled = lan_enabled
+    sessions: dict[str, float] = {}
+    login_attempts: dict[str, list[float]] = {}
+    auth_lock = threading.RLock()
+    session_lifetime = 12 * 60 * 60
+
+    def local_client(request: Request) -> bool:
+        client_host = request.client.host if request.client else ""
+        try:
+            return ipaddress.ip_address(client_host).is_loopback
+        except ValueError:
+            return not lan_enabled and client_host == "testclient" and request.headers.get("host") == "testserver"
+
+    def is_local_only(request: Request) -> bool:
+        path, method = request.url.path, request.method
+        return (
+            path in {"/api/dialog/folder", "/api/storage", "/api/storage/check", "/api/storage/set",
+                     "/api/settings", "/api/embeddings/rebuild", "/api/lan", "/api/lan/password",
+                     "/api/sources", "/api/sync", "/api/sync/status", "/api/sync/cancel",
+                     "/api/clusters/recalculate"}
+            or (path.startswith("/api/sources/") and method == "DELETE")
+        )
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
-        # Schutz gegen DNS-Rebinding und fremde Webseiten, die localhost anfragen (CSRF)
-        host = urlparse("//" + (request.headers.get("host") or "")).hostname or ""
+        # Host allowlisting prevents rebinding; strict Origins prevent cross-site writes.
+        host_header = (request.headers.get("host") or "").strip().lower()
+        parsed_host = urlparse("//" + host_header)
+        host = parsed_host.hostname or ""
+        is_local_host = host in LOCAL_HOSTS
+        is_test_host = (not lan_enabled and host_header == "testserver"
+                        and request.client and request.client.host == "testclient")
+        if not is_local_host and not is_test_host and host_header not in configured_hosts:
+            return JSONResponse({"error": {"code": "forbidden", "message": "Nicht erlaubter Host."}}, 403)
+        remote = not local_client(request)
+        if remote and (not lan_enabled or request.url.scheme != "https"):
+            return JSONResponse({"error": {"code": "forbidden", "message": "LAN-Zugriff benötigt den aktivierten HTTPS-Modus."}}, 403)
         origin = request.headers.get("origin")
-        if host not in LOCAL_HOSTS and host != "testserver":
-            return JSONResponse({"error": {"code": "forbidden", "message": "Nur lokaler Zugriff erlaubt."}}, 403)
-        if origin and request.method not in ("GET", "HEAD") and urlparse(origin).hostname not in (
-                "localhost", "127.0.0.1", "::1", "testserver"):
-            return JSONResponse({"error": {"code": "forbidden", "message": "Ungültiger Ursprung."}}, 403)
-        return await call_next(request)
+        if origin:
+            parsed_origin = urlparse(origin)
+            valid_origin = (parsed_origin.netloc.lower() == host_header and not parsed_origin.path
+                            and not parsed_origin.params and not parsed_origin.query and not parsed_origin.fragment)
+            valid_origin = valid_origin and (
+                parsed_origin.scheme == ("https" if remote else parsed_origin.scheme)
+                and parsed_origin.scheme in ("http", "https")
+            )
+            if not valid_origin:
+                return JSONResponse({"error": {"code": "forbidden", "message": "Ungültiger Ursprung."}}, 403)
+        elif remote and request.method not in ("GET", "HEAD", "OPTIONS"):
+            return JSONResponse({"error": {"code": "forbidden", "message": "Für Änderungen ist ein Origin erforderlich."}}, 403)
+        if is_local_only(request) and not local_client(request):
+            return JSONResponse({"error": {"code": "forbidden", "message": "Diese Verwaltungsfunktion ist nur lokal verfügbar."}}, 403)
+
+        request.state.is_local = not remote
+        request.state.authenticated = not remote
+        public_paths = {"/", "/index.html", "/app.js", "/style.css", "/api/session", "/api/login"}
+        if remote and request.url.path not in public_paths:
+            token = request.cookies.get("visual_atlas_session", "")
+            with auth_lock:
+                expires = sessions.get(token, 0)
+                if expires <= time.monotonic():
+                    sessions.pop(token, None)
+            if expires <= time.monotonic():
+                return JSONResponse({"error": {"code": "unauthorized", "message": "Bitte anmelden."}}, 401)
+            request.state.authenticated = True
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    @app.get("/api/session")
+    def session_status(request: Request):
+        return {"lan_enabled": lan_enabled, "authenticated": request.state.authenticated,
+                "local": request.state.is_local, "admin": request.state.is_local}
+
+    @app.post("/api/login")
+    def login(body: LoginBody, request: Request):
+        if not lan_enabled or request.state.is_local:
+            return JSONResponse({"error": {"code": "forbidden",
+                                           "message": "LAN-Anmeldung ist nicht aktiviert."}}, 403)
+        remote_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        with auth_lock:
+            if len(login_attempts) >= 1024:
+                for address, stamps in list(login_attempts.items()):
+                    recent = [stamp for stamp in stamps if now - stamp < 300]
+                    if recent:
+                        login_attempts[address] = recent
+                    else:
+                        login_attempts.pop(address, None)
+            if len(login_attempts) >= 1024 and remote_ip not in login_attempts:
+                return JSONResponse({"error": {"code": "rate_limited",
+                                               "message": "Zu viele Anmeldeversuche. Bitte später erneut versuchen."}},
+                                    429)
+            attempts = [stamp for stamp in login_attempts.get(remote_ip, []) if now - stamp < 300]
+            if len(attempts) >= 5:
+                login_attempts[remote_ip] = attempts
+                return JSONResponse({"error": {"code": "rate_limited",
+                                               "message": "Zu viele Anmeldeversuche. Bitte in fünf Minuten erneut versuchen."}},
+                                    429)
+            attempts.append(now)
+            login_attempts[remote_ip] = attempts
+        if not verify_password(body.password, ctx.config.lan_password_hash):
+            return JSONResponse({"error": {"code": "unauthorized", "message": "Passwort ungültig."}}, 401)
+        token = secrets.token_urlsafe(32)
+        with auth_lock:
+            login_attempts.pop(remote_ip, None)
+            for old_token, expiry in list(sessions.items()):
+                if expiry <= now:
+                    sessions.pop(old_token, None)
+            if len(sessions) >= 128:
+                sessions.pop(min(sessions, key=sessions.get), None)
+            sessions[token] = now + session_lifetime
+        response = JSONResponse({"ok": True})
+        response.set_cookie("visual_atlas_session", token, max_age=session_lifetime, httponly=True,
+                            secure=True, samesite="strict", path="/")
+        return response
+
+    @app.post("/api/logout")
+    def logout(request: Request):
+        with auth_lock:
+            sessions.pop(request.cookies.get("visual_atlas_session", ""), None)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie("visual_atlas_session", path="/", secure=True, httponly=True,
+                               samesite="strict")
+        return response
+
+    @app.post("/api/lan/password")
+    def set_lan_password(body: LanPasswordBody):
+        if len(body.password) < 14 or len(body.password) > 256:
+            raise AtlasError("Das LAN-Passwort muss 14 bis 256 Zeichen lang sein.")
+        ctx.config.lan_password_hash = hash_password(body.password)
+        ctx.store.save()
+        with auth_lock:
+            sessions.clear()
+            login_attempts.clear()
+        return {"configured": True}
+
+    @app.delete("/api/lan/password")
+    def clear_lan_password():
+        ctx.config.lan_password_hash = None
+        ctx.store.save()
+        with auth_lock:
+            sessions.clear()
+            login_attempts.clear()
+        return {"configured": False}
+
+    @app.get("/api/lan")
+    def lan_status():
+        return {"password_configured": bool(ctx.config.lan_password_hash), "enabled": lan_enabled,
+                "hosts": sorted(configured_hosts)}
 
     @app.exception_handler(AtlasError)
     async def atlas_error(_: Request, exc: AtlasError):
@@ -70,9 +239,10 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
 
     # ---------- Zustand / Speicherort ----------
     @app.get("/api/state")
-    def state():
-        return {"version": __version__, "configured": ctx.configured, "storage_path": ctx.config.storage_path,
-                "location_error": ctx.location_error}
+    def state(request: Request):
+        return {"version": __version__, "configured": ctx.configured,
+                "storage_path": ctx.config.storage_path if request.state.is_local else None,
+                "location_error": ctx.location_error if request.state.is_local else None}
 
     @app.post("/api/dialog/folder")
     async def pick_folder(title: str = "Ordner wählen"):
@@ -131,24 +301,37 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
         return ctx.s.sync.job.snapshot()
 
     @app.get("/api/dashboard")
-    def dashboard():
+    def dashboard(request: Request):
         r = ctx.s.repo
         last = r.last_run()
+        last_stats = json.loads(last["stats_json"] or "{}") if last else {}
+        if not request.state.is_local:
+            last_stats = {key: value for key, value in last_stats.items()
+                          if isinstance(value, (int, float)) and not isinstance(value, bool)}
+            sync_snapshot = {"state": "idle", "running": False, "stats": {
+                "found": 0, "new": 0, "updated": 0, "skipped": 0, "failed": 0,
+                "moved": 0, "missing": 0, "embedded": 0, "unreachable": [], "warnings": []}}
+        else:
+            sync_snapshot = ctx.s.sync.job.snapshot()
         return {"counts": r.counts(), "model": ctx.model_status(),
                 "last_run": ({"state": last["state"], "started_at": last["started_at"],
                               "finished_at": last["finished_at"],
-                              "stats": json.loads(last["stats_json"] or "{}")} if last else None),
-                "sync": ctx.s.sync.job.snapshot()}
+                              "stats": last_stats} if last else None),
+                "sync": sync_snapshot}
 
     # ---------- Bilder ----------
     @app.get("/api/images")
-    def images(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500), year: int | None = None,
+    def images(request: Request, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500), year: int | None = None,
                year_from: int | None = None, year_to: int | None = None, unknown_year: bool | None = None,
                source_id: int | None = None, q: str | None = None):
         rows, total = ctx.s.repo.query_images(offset=offset, limit=limit, year=year, year_from=year_from,
                                               year_to=year_to, unknown_year=unknown_year,
                                               source_id=source_id, q=q)
-        return {"total": total, "items": [dict(r) for r in rows]}
+        items = [dict(r) for r in rows]
+        if not request.state.is_local:
+            for item in items:
+                item.pop("path", None)
+        return {"total": total, "items": items}
 
     @app.get("/api/years")
     def years():
@@ -157,59 +340,79 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
 
     def _cluster_data(force: bool = False, year: int | None = None,
                       year_from: int | None = None, year_to: int | None = None,
-                      unknown_year: bool | None = None):
+                      unknown_year: bool | None = None, offset: int = 0, limit: int = 500):
         from .embeddings import resolve_model_key
 
         model_id = resolve_model_key(ctx.config.model)
         if not model_id.startswith("open_clip:"):
             return {"semantic": False, "model_id": model_id, "clusters": [], "outliers": [],
-                    "outlier_count": 0, "reason": "Der Farb-Fallback ermöglicht keine semantische Clusterung."}
+                    "outlier_count": 0, "cluster_total": 0, "next_offset": None,
+                    "reason": "Der Farb-Fallback ermöglicht keine semantische Clusterung."}
         repo = ctx.s.repo
         model = next((m for m in repo.list_models() if m["id"] == model_id), None)
         if not model or model["backend"] != "open_clip":
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
-                    "outlier_count": 0, "reason": "Für dieses Modell sind noch keine Embeddings vorhanden."}
+                    "outlier_count": 0, "cluster_total": 0, "next_offset": None,
+                    "reason": "Für dieses Modell sind noch keine Embeddings vorhanden."}
         ids, matrix = repo.load_matrix(model_id)
         if not len(ids):
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
-                    "outlier_count": 0, "computed_at": None}
+                    "outlier_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None}
         fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix)
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
         if cached:
             clusters = json.loads(cached["clusters_json"])
             computed_at = cached["computed_at"]
         else:
-            layout = layout_embeddings(ids, matrix)
+            previous = repo.get_latest_cluster_layout(model_id)
+            previous_clusters = json.loads(previous["clusters_json"]) if previous else None
+            layout = layout_embeddings(ids, matrix, previous_clusters=previous_clusters)
             clusters = layout["clusters"]
             repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"])
             computed_at = repo.get_cluster_layout(model_id, fingerprint)["computed_at"]
         if year is not None:
             year_from = year_to = year
             unknown_year = False
+        counts = repo.cluster_image_counts(model_id, year_from=year_from, year_to=year_to,
+                                           unknown_year=unknown_year)
         for cluster in clusters:
-            _, cluster["count"] = repo.query_cluster_images(
-                model_id, cluster["id"], limit=1, year_from=year_from,
-                year_to=year_to, unknown_year=unknown_year)
+            cluster["count"] = counts.get(cluster["id"], 0)
         visible = [cluster for cluster in clusters if cluster["count"]]
+        cluster_total = len(visible)
+        selected_clusters = visible[offset:offset + limit]
+        map_points = repo.cluster_preview_points(
+            model_id, [cluster["id"] for cluster in selected_clusters],
+            year_from=year_from, year_to=year_to, unknown_year=unknown_year)
+        if any(value is not None for value in (year_from, year_to, unknown_year)):
+            for cluster in selected_clusters:
+                representative_rows, _ = repo.query_cluster_images(
+                    model_id, cluster["id"], limit=3, year_from=year_from,
+                    year_to=year_to, unknown_year=unknown_year)
+                cluster["representatives"] = [int(row["id"]) for row in representative_rows]
+        for cluster in selected_clusters:
+            cluster["map_points"] = map_points.get(cluster["id"], [])
         outlier_count = repo.count_cluster_outliers(
             model_id, year_from=year_from, year_to=year_to, unknown_year=unknown_year)
         outliers = [dict(row) for row in repo.cluster_outliers(
             model_id, limit=300, year_from=year_from, year_to=year_to, unknown_year=unknown_year)]
-        return {"semantic": True, "model_id": model_id, "clusters": visible,
+        next_offset = offset + len(selected_clusters) if offset + len(selected_clusters) < cluster_total else None
+        return {"semantic": True, "model_id": model_id, "clusters": selected_clusters,
+                "cluster_total": cluster_total, "next_offset": next_offset,
                 "outliers": outliers, "outlier_count": outlier_count, "computed_at": computed_at}
 
     @app.get("/api/clusters")
     def clusters(year: int | None = None, year_from: int | None = None,
-                 year_to: int | None = None, unknown_year: bool | None = None):
+                 year_to: int | None = None, unknown_year: bool | None = None,
+                 offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
         return _cluster_data(year=year, year_from=year_from, year_to=year_to,
-                             unknown_year=unknown_year)
+                             unknown_year=unknown_year, offset=offset, limit=limit)
 
     @app.post("/api/clusters/recalculate")
     def recalculate_clusters():
         return _cluster_data(force=True)
 
     @app.get("/api/clusters/{cluster_id}/images")
-    def cluster_images(cluster_id: str, offset: int = Query(0, ge=0),
+    def cluster_images(cluster_id: str, request: Request, offset: int = Query(0, ge=0),
                        limit: int = Query(100, ge=1, le=500), year: int | None = None,
                        year_from: int | None = None, year_to: int | None = None,
                        unknown_year: bool | None = None):
@@ -222,7 +425,11 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
         rows, total = ctx.s.repo.query_cluster_images(
             model_id, cluster_id, offset=offset, limit=limit, year_from=year_from,
             year_to=year_to, unknown_year=unknown_year)
-        return {"total": total, "items": [dict(row) for row in rows]}
+        items = [dict(row) for row in rows]
+        if not request.state.is_local:
+            for item in items:
+                item.pop("path", None)
+        return {"total": total, "items": items}
 
     def _image(image_id: int):
         row = ctx.s.repo.get_image(image_id)
@@ -231,8 +438,12 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
         return row
 
     @app.get("/api/images/{image_id}")
-    def image_detail(image_id: int):
-        return dict(_image(image_id))
+    def image_detail(image_id: int, request: Request):
+        row = _image(image_id)
+        if request.state.is_local:
+            return dict(row)
+        return {key: row[key] for key in ("id", "filename", "width", "height", "format",
+                                          "taken_at", "taken_year", "size", "status")}
 
     def _derived(store, image_id: int):
         row = _image(image_id)

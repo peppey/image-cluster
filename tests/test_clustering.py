@@ -24,6 +24,12 @@ def test_density_groups_are_deterministic_compact_and_separate():
     assert first["outliers"] == [19, 20]
     assert first == second
     for i, left in enumerate(first["clusters"]):
+        member_indexes = np.asarray(left["member_ids"], dtype=np.int64) - ids[0]
+        prototype = matrix[member_indexes].mean(axis=0)
+        prototype /= np.linalg.norm(prototype)
+        expected = sorted(left["member_ids"], key=lambda image_id: (
+            -float(matrix[image_id - ids[0]] @ prototype), image_id))[:3]
+        assert left["representatives"] == expected
         for right in first["clusters"][i + 1:]:
             distance = np.hypot(left["x"] - right["x"], left["y"] - right["y"])
             assert distance >= left["radius"] + right["radius"]
@@ -40,6 +46,25 @@ def test_empty_and_small_embedding_sets_have_defined_results():
     assert empty["clusters"] == [] and empty["outliers"] == []
     assert single["clusters"] == [] and single["outliers"] == [10]
     assert len(pair["clusters"]) == 1 and pair["clusters"][0]["count"] == 2
+
+
+def test_existing_island_centers_stay_stable_when_a_new_group_is_added():
+    ids, matrix = synthetic_groups()
+    previous = layout_embeddings(ids, matrix)
+    new_group = np.eye(8, dtype=np.float32)[5] + np.random.default_rng(9).normal(0, 0.01, (4, 8))
+    new_group = new_group.astype(np.float32)
+    new_group /= np.linalg.norm(new_group, axis=1, keepdims=True)
+    expanded = layout_embeddings(np.r_[ids, np.arange(21, 25)], np.vstack([matrix, new_group]),
+                                 previous_clusters=previous["clusters"])
+    old_centers = {c["id"]: (c["x"], c["y"]) for c in previous["clusters"]}
+    new_centers = {c["id"]: (c["x"], c["y"]) for c in expanded["clusters"]}
+
+    assert len(expanded["clusters"]) == 4
+    for cluster_id, center in old_centers.items():
+        assert new_centers[cluster_id] == center
+    for i, left in enumerate(expanded["clusters"]):
+        for right in expanded["clusters"][i + 1:]:
+            assert np.hypot(left["x"] - right["x"], left["y"] - right["y"]) >= left["radius"] + right["radius"]
 
 
 def test_embedding_fingerprint_changes_with_model_version_or_vectors():
