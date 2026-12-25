@@ -77,6 +77,7 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    assert all(cluster["name"].startswith("Cluster ") for cluster in data["clusters"])
     assert data["clusters"][0]["map_points"]
     first_page = client.get("/api/clusters?limit=2").json()
     second_page = client.get("/api/clusters?limit=2&offset=2").json()

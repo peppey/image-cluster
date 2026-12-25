@@ -21,7 +21,9 @@ from . import __version__, storage
 from .app import AppContext
 from .auth import hash_password, verify_password
 from .clustering import embedding_fingerprint, layout_embeddings
+from .embeddings import openclip
 from .errors import AtlasError, NotFoundError
+from .semantic_labels import cached_labels_are_current, label_clusters
 
 STATIC = Path(__file__).parent / "static"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -360,14 +362,20 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     "outlier_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None}
         fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix)
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
-        if cached:
-            clusters = json.loads(cached["clusters_json"])
+        cached_clusters = json.loads(cached["clusters_json"]) if cached else None
+        text_encoder_available = openclip.is_available()
+        if cached_clusters is not None and cached_labels_are_current(
+                cached_clusters, text_encoder_available):
+            clusters = cached_clusters
             computed_at = cached["computed_at"]
         else:
             previous = repo.get_latest_cluster_layout(model_id)
             previous_clusters = json.loads(previous["clusters_json"]) if previous else None
             layout = layout_embeddings(ids, matrix, previous_clusters=previous_clusters)
             clusters = layout["clusters"]
+            embedder = ctx.s.sync.embedder_factory()
+            label_clusters(clusters, ids, matrix, model_id, model["version"], embedder,
+                           ctx.s.root / "models")
             repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"])
             computed_at = repo.get_cluster_layout(model_id, fingerprint)["computed_at"]
         if year is not None:
