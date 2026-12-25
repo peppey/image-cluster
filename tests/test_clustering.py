@@ -1,7 +1,10 @@
+import sqlite3
+
 import numpy as np
 
 from visual_atlas.clustering import (DEFAULT_ASSIGNMENT_THRESHOLD, embedding_fingerprint,
                                      layout_embeddings)
+from visual_atlas.db import Database
 
 
 def synthetic_groups():
@@ -56,11 +59,12 @@ def test_second_stage_assigns_similar_noise_to_frozen_prototypes_only():
         np.sqrt(0.5) * np.cos(angles),
         np.sqrt(0.5) * np.sin(angles),
     ])
+    ring = np.pad(ring, ((0, 0), (0, 5)))
     rng = np.random.default_rng(23)
-    other_cluster = np.eye(8, dtype=np.float32)[1] + rng.normal(0, 0.02, (6, 8))
+    other_cluster = np.eye(8, dtype=np.float32)[4] + rng.normal(0, 0.02, (6, 8))
     other_cluster /= np.linalg.norm(other_cluster, axis=1, keepdims=True)
     edge = np.eye(8, dtype=np.float32)[0]
-    foreign = np.eye(8, dtype=np.float32)[4]
+    foreign = np.eye(8, dtype=np.float32)[6]
     matrix = np.vstack([ring, other_cluster, edge, foreign]).astype(np.float32)
     ids = np.arange(1, len(matrix) + 1)
 
@@ -86,11 +90,12 @@ def test_second_stage_assigns_similar_noise_to_frozen_prototypes_only():
 
 
 def test_ambiguous_noise_and_invalid_thresholds_are_rejected():
-    rng = np.random.default_rng(29)
     vectors = []
-    for direction in range(2):
+    for direction, spread_axis in ((0, 2), (1, 3)):
         center = np.eye(4, dtype=np.float32)[direction]
-        vectors.extend(center + rng.normal(0, 0.01, (6, 4)).astype(np.float32))
+        rows = np.tile(center, (6, 1))
+        rows[:, spread_axis] = np.linspace(-0.02, 0.02, 6)
+        vectors.extend(rows)
     vectors.append(np.array([1, 1, 0, 0], dtype=np.float32) / np.sqrt(2))
     matrix = np.asarray(vectors, dtype=np.float32)
     matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
@@ -140,3 +145,26 @@ def test_embedding_fingerprint_changes_with_model_version_or_vectors():
     assert embedding_fingerprint("model", "2", ids, matrix) != original
     assert stricter != original and dbscan_only != original
     assert DEFAULT_ASSIGNMENT_THRESHOLD == 0.92
+
+
+def test_existing_cluster_point_cache_gets_default_core_marker(tmp_path):
+    database_path = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """CREATE TABLE cluster_points (
+                model_id TEXT NOT NULL, image_id INTEGER NOT NULL, cluster_id TEXT,
+                x REAL, y REAL, PRIMARY KEY (model_id, image_id))"""
+        )
+        connection.execute(
+            "INSERT INTO cluster_points(model_id, image_id, cluster_id, x, y) "
+            "VALUES ('model', 1, 'cluster-1', 0, 0)"
+        )
+
+    database = Database(database_path)
+    try:
+        point = database.conn().execute(
+            "SELECT assigned FROM cluster_points WHERE model_id='model' AND image_id=1"
+        ).fetchone()
+        assert point["assigned"] == 0
+    finally:
+        database.close()

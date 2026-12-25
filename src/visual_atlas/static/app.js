@@ -224,7 +224,7 @@ views.clusters = async (el) => {
     }
     el.innerHTML = `<div class="row"><h1 class="grow">Semantische Cluster</h1>
         ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
-      <div class="filters"><label>Aufnahmejahr       <select id="cluster-year"><option value="">Alle</option>
+      <div class="filters"><label>Aufnahmejahr <select id="cluster-year"><option value="">Alle</option>
         ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
         <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
         </select></label>
@@ -249,7 +249,7 @@ views.clusters = async (el) => {
         <button class="secondary" id="cluster-reset">Ansicht zurücksetzen</button>
         <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span></div></div>`
         : `<div class="empty">Noch keine gruppierbaren semantischen Embeddings vorhanden.</div>`}
-      <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
+      <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Nicht zugeordnete Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
       <section id="cluster-detail"></section>`;
     $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
     const threshold = $("#cluster-threshold"), dbscanOnly = $("#cluster-dbscan-only");

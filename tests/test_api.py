@@ -50,7 +50,7 @@ def test_foreign_origin_and_host_rejected(client):
 
 
 def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ctx, photos):
-    for i in range(18):
+    for i in range(20):
         make_image(photos / f"{i:02}.jpg", color=(i * 11 % 255, i * 23 % 255, i * 37 % 255))
     source_id = ctx.add_source(str(photos))
     ctx.s.sync.start([source_id])
@@ -62,6 +62,7 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     for direction in range(3):
         center = np.eye(8, dtype=np.float32)[direction]
         vectors.extend(center + rng.normal(0, 0.02, (6, 8)).astype(np.float32))
+    vectors.extend(np.eye(8, dtype=np.float32)[3:5])
     vectors = np.asarray(vectors, dtype=np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     model_id = "open_clip:test:fixture"
