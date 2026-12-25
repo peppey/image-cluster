@@ -75,9 +75,11 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
 
     @app.post("/api/dialog/folder")
     async def pick_folder(title: str = "Ordner wählen"):
+        cmd = ([sys.executable, "--pick-folder", title] if getattr(sys, "frozen", False)
+               else [sys.executable, "-m", "visual_atlas.dialog", title])
+
         def run():
-            return subprocess.run([sys.executable, "-m", "visual_atlas.dialog", title],
-                                  capture_output=True, text=True, timeout=600)
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         try:
             r = await asyncio.get_running_loop().run_in_executor(None, run)
         except Exception as exc:  # noqa: BLE001

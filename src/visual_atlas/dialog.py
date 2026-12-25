@@ -1,4 +1,5 @@
 """Nativer Ordnerdialog in eigenem Prozess (tkinter blockiert sonst den Server / braucht Main-Thread)."""
+import os
 import sys
 
 
@@ -14,7 +15,10 @@ def main() -> int:
     except Exception as exc:  # kein Display / kein tkinter
         print(f"ERROR:{exc}", file=sys.stderr)
         return 2
-    print(path or "")
+    try:
+        os.write(1, (path or "").encode() + b"\n")  # direkt auf fd 1: funktioniert auch in GUI-Builds
+    except OSError:
+        print(path or "")
     return 0
 
 

@@ -23,6 +23,24 @@ Nur CPU, spart Platz: vorab `pip install torch --index-url https://download.pyto
 Für GPU (CUDA/Apple MPS) die passende torch-Variante installieren und in den Einstellungen „Gerät“ wählen
 (`auto` erkennt CUDA/MPS, sonst CPU).
 
+## Installer (Windows, macOS, Linux)
+
+Fertige Installer baut der Workflow [`release.yml`](.github/workflows/release.yml) (GitHub Actions):
+ein Tag `v*` pushen (`git tag v0.1.0 && git push --tags`) oder den Workflow manuell starten. Ergebnisse
+(als Artefakte bzw. Release-Dateien):
+
+| System | Datei | Installation |
+|---|---|---|
+| Windows | `VisualAtlas-<v>-windows-setup.exe` | Doppelklick (Installation pro Benutzer, kein Admin nötig) |
+| macOS | `VisualAtlas-<v>-macos.dmg` | App in „Programme“ ziehen; nicht signiert → beim ersten Start Rechtsklick → Öffnen |
+| Linux | `VisualAtlas-<v>-linux.tar.gz` | entpacken, `./install.sh` (Benutzerinstallation, Startmenü-Eintrag); für den Ordnerdialog `python3-tk` |
+
+Die Installer enthalten Python, die UI und (Standard in CI) CLIP mit CPU-PyTorch → groß (mehrere hundert MB).
+Die CLIP-Gewichte werden beim ersten Gebrauch einmalig geladen. Die App startet ein natives Fenster
+(Windows/macOS; Linux öffnet den Standardbrowser). Daten und Konfiguration liegen außerhalb der App und bleiben
+bei Deinstallation/Update erhalten. Lokal bauen: `pip install -e '.[build,desktop]' && pyinstaller packaging/visual_atlas.spec`.
+Nicht enthalten: Code-Signierung/Notarisierung (Windows SmartScreen und macOS Gatekeeper zeigen Warnungen).
+
 ## Start
 
 ```bash
