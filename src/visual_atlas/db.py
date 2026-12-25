@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Iterable, Iterator, Sequence
 
 import numpy as np
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -60,6 +61,21 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (image_id, model_id)
 );
 CREATE INDEX IF NOT EXISTS idx_emb_model ON embeddings(model_id);
+CREATE TABLE IF NOT EXISTS cluster_layouts (
+    model_id       TEXT PRIMARY KEY,
+    fingerprint    TEXT NOT NULL,
+    clusters_json  TEXT NOT NULL,
+    computed_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cluster_points (
+    model_id   TEXT NOT NULL,
+    image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    cluster_id TEXT,
+    x          REAL,
+    y          REAL,
+    PRIMARY KEY (model_id, image_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cluster_points_group ON cluster_points(model_id, cluster_id);
 CREATE TABLE IF NOT EXISTS sync_runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at  TEXT NOT NULL,
@@ -97,6 +113,10 @@ class Database:
         self.conn().execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
+        )
+        self.conn().execute(
+            "UPDATE meta SET value=? WHERE key='schema_version' AND CAST(value AS INTEGER) < ?",
+            (str(SCHEMA_VERSION), SCHEMA_VERSION),
         )
 
     def conn(self) -> sqlite3.Connection:
@@ -373,6 +393,102 @@ class Repository:
         ids = np.array([r[0] for r in rows], dtype=np.int64)
         mat = np.vstack([np.frombuffer(r[2], dtype=np.float32) for r in rows])
         return ids, mat
+
+    def get_cluster_layout(self, model_id: str, fingerprint: str) -> sqlite3.Row | None:
+        return self.db.conn().execute(
+            "SELECT clusters_json, computed_at FROM cluster_layouts "
+            "WHERE model_id=? AND fingerprint=?", (model_id, fingerprint)
+        ).fetchone()
+
+    def store_cluster_layout(self, model_id: str, fingerprint: str, clusters: list[dict],
+                             points: dict[int, tuple[str | None, float | None, float | None]]) -> None:
+        summary = [{k: v for k, v in cluster.items() if k != "member_ids"} for cluster in clusters]
+        with self.db.tx() as c:
+            c.execute(
+                """INSERT INTO cluster_layouts(model_id, fingerprint, clusters_json, computed_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(model_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+                     clusters_json=excluded.clusters_json, computed_at=excluded.computed_at""",
+                (model_id, fingerprint, json.dumps(summary, separators=(",", ":")), now_iso()),
+            )
+            c.execute("DELETE FROM cluster_points WHERE model_id=?", (model_id,))
+            c.executemany(
+                "INSERT INTO cluster_points(model_id, image_id, cluster_id, x, y) VALUES (?, ?, ?, ?, ?)",
+                [(model_id, image_id, cluster_id, x, y)
+                 for image_id, (cluster_id, x, y) in points.items()],
+            )
+
+    def query_cluster_images(self, model_id: str, cluster_id: str, *, offset: int = 0, limit: int = 100,
+                             year_from: int | None = None, year_to: int | None = None,
+                             unknown_year: bool | None = None) -> tuple[list[sqlite3.Row], int]:
+        where = ["cp.model_id=?", "cp.cluster_id=?", "i.status='available'"]
+        args: list = [model_id, cluster_id]
+        if year_from is not None:
+            where.append("i.taken_year>=?")
+            args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?")
+            args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("i.taken_year IS NOT NULL")
+        clause = " AND ".join(where)
+        c = self.db.conn()
+        total = c.execute(
+            f"SELECT COUNT(*) FROM cluster_points cp JOIN images i ON i.id=cp.image_id WHERE {clause}",
+            args,
+        ).fetchone()[0]
+        rows = c.execute(
+            f"""SELECT i.id, i.filename, i.path, i.width, i.height, i.format, i.taken_at,
+                       i.taken_year, i.size, cp.x, cp.y
+                FROM cluster_points cp JOIN images i ON i.id=cp.image_id
+                WHERE {clause} ORDER BY i.taken_at IS NULL, i.taken_at DESC, i.id
+                LIMIT ? OFFSET ?""",
+            [*args, limit, offset],
+        ).fetchall()
+        return rows, total
+
+    def cluster_outliers(self, model_id: str, limit: int = 100, *, year_from: int | None = None,
+                         year_to: int | None = None,
+                         unknown_year: bool | None = None) -> list[sqlite3.Row]:
+        where, args = ["cp.model_id=?", "cp.cluster_id IS NULL", "i.status='available'"], [model_id]
+        if year_from is not None:
+            where.append("i.taken_year>=?")
+            args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?")
+            args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("i.taken_year IS NOT NULL")
+        args.append(limit)
+        return self.db.conn().execute(
+            f"""SELECT cp.image_id AS id, cp.x, cp.y FROM cluster_points cp
+                JOIN images i ON i.id=cp.image_id
+                WHERE {' AND '.join(where)} ORDER BY cp.image_id LIMIT ?""",
+            args,
+        ).fetchall()
+
+    def count_cluster_outliers(self, model_id: str, *, year_from: int | None = None,
+                               year_to: int | None = None,
+                               unknown_year: bool | None = None) -> int:
+        where, args = ["cp.model_id=?", "cp.cluster_id IS NULL", "i.status='available'"], [model_id]
+        if year_from is not None:
+            where.append("i.taken_year>=?")
+            args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?")
+            args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("i.taken_year IS NOT NULL")
+        return self.db.conn().execute(
+            f"SELECT COUNT(*) FROM cluster_points cp JOIN images i ON i.id=cp.image_id "
+            f"WHERE {' AND '.join(where)}", args
+        ).fetchone()[0]
 
     # ---------- Sync-Läufe ----------
     def start_run(self) -> int:

@@ -1,4 +1,5 @@
 import pytest
+import numpy as np
 from fastapi.testclient import TestClient
 
 from conftest import make_image
@@ -38,3 +39,49 @@ def test_errors_are_readable_json(client):
 def test_foreign_origin_and_host_rejected(client):
     assert client.post("/api/sync/cancel", headers={"Origin": "https://evil.example"}).status_code == 403
     assert client.get("/api/state", headers={"Host": "evil.example"}).status_code == 403
+
+
+def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ctx, photos):
+    for i in range(18):
+        make_image(photos / f"{i:02}.jpg", color=(i * 11 % 255, i * 23 % 255, i * 37 % 255))
+    source_id = ctx.add_source(str(photos))
+    ctx.s.sync.start([source_id])
+    ctx.s.sync.wait(30)
+    ids = np.array([row["id"] for row in ctx.s.repo.query_images(limit=50)[0]], dtype=np.int64)
+
+    rng = np.random.default_rng(31)
+    vectors = []
+    for direction in range(3):
+        center = np.eye(8, dtype=np.float32)[direction]
+        vectors.extend(center + rng.normal(0, 0.02, (6, 8)).astype(np.float32))
+    vectors = np.asarray(vectors, dtype=np.float32)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    model_id = "open_clip:test:fixture"
+    ctx.config.model = model_id
+    ctx.s.repo.upsert_model(model_id, "Fixture CLIP", "test-v1", "open_clip", 8)
+    assert ctx.s.db.conn().execute("SELECT id FROM models WHERE id=?", (model_id,)).fetchone()
+    assert len(ids) == ctx.s.db.conn().execute(
+        "SELECT COUNT(*) FROM images WHERE id IN (%s)" % ",".join("?" * len(ids)), ids.tolist()
+    ).fetchone()[0]
+    ctx.s.repo.store_embeddings(model_id, ids.tolist(), vectors)
+
+    first = client.get("/api/clusters")
+    assert first.status_code == 200
+    data = first.json()
+    assert data["semantic"] is True and len(data["clusters"]) == 3
+    original_fingerprint = ctx.s.db.conn().execute(
+        "SELECT fingerprint FROM cluster_layouts WHERE model_id=?", (model_id,)
+    ).fetchone()["fingerprint"]
+    assert client.get("/api/clusters?unknown_year=true").json()["clusters"][0]["count"] > 0
+    cluster_id = data["clusters"][0]["id"]
+    assert client.get(f"/api/clusters/{cluster_id}/images?limit=3").json()["total"] == 6
+
+    changed = vectors.copy()
+    changed[0] = np.eye(8, dtype=np.float32)[7]
+    ctx.s.repo.store_embeddings(model_id, [int(ids[0])], changed[:1])
+    assert client.get("/api/clusters").status_code == 200
+    current_fingerprint = ctx.s.db.conn().execute(
+        "SELECT fingerprint FROM cluster_layouts WHERE model_id=?", (model_id,)
+    ).fetchone()["fingerprint"]
+    assert current_fingerprint != original_fingerprint
+    assert client.post("/api/clusters/recalculate").status_code == 200

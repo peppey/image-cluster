@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from . import __version__, storage
 from .app import AppContext
+from .clustering import embedding_fingerprint, layout_embeddings
 from .errors import AtlasError, NotFoundError
 
 STATIC = Path(__file__).parent / "static"
@@ -153,6 +154,75 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
     def years():
         hist, unknown = ctx.s.repo.year_histogram()
         return {"years": [{"year": y, "count": n} for y, n in hist], "unknown": unknown}
+
+    def _cluster_data(force: bool = False, year: int | None = None,
+                      year_from: int | None = None, year_to: int | None = None,
+                      unknown_year: bool | None = None):
+        from .embeddings import resolve_model_key
+
+        model_id = resolve_model_key(ctx.config.model)
+        if not model_id.startswith("open_clip:"):
+            return {"semantic": False, "model_id": model_id, "clusters": [], "outliers": [],
+                    "outlier_count": 0, "reason": "Der Farb-Fallback ermöglicht keine semantische Clusterung."}
+        repo = ctx.s.repo
+        model = next((m for m in repo.list_models() if m["id"] == model_id), None)
+        if not model or model["backend"] != "open_clip":
+            return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
+                    "outlier_count": 0, "reason": "Für dieses Modell sind noch keine Embeddings vorhanden."}
+        ids, matrix = repo.load_matrix(model_id)
+        if not len(ids):
+            return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
+                    "outlier_count": 0, "computed_at": None}
+        fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix)
+        cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
+        if cached:
+            clusters = json.loads(cached["clusters_json"])
+            computed_at = cached["computed_at"]
+        else:
+            layout = layout_embeddings(ids, matrix)
+            clusters = layout["clusters"]
+            repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"])
+            computed_at = repo.get_cluster_layout(model_id, fingerprint)["computed_at"]
+        if year is not None:
+            year_from = year_to = year
+            unknown_year = False
+        for cluster in clusters:
+            _, cluster["count"] = repo.query_cluster_images(
+                model_id, cluster["id"], limit=1, year_from=year_from,
+                year_to=year_to, unknown_year=unknown_year)
+        visible = [cluster for cluster in clusters if cluster["count"]]
+        outlier_count = repo.count_cluster_outliers(
+            model_id, year_from=year_from, year_to=year_to, unknown_year=unknown_year)
+        outliers = [dict(row) for row in repo.cluster_outliers(
+            model_id, limit=300, year_from=year_from, year_to=year_to, unknown_year=unknown_year)]
+        return {"semantic": True, "model_id": model_id, "clusters": visible,
+                "outliers": outliers, "outlier_count": outlier_count, "computed_at": computed_at}
+
+    @app.get("/api/clusters")
+    def clusters(year: int | None = None, year_from: int | None = None,
+                 year_to: int | None = None, unknown_year: bool | None = None):
+        return _cluster_data(year=year, year_from=year_from, year_to=year_to,
+                             unknown_year=unknown_year)
+
+    @app.post("/api/clusters/recalculate")
+    def recalculate_clusters():
+        return _cluster_data(force=True)
+
+    @app.get("/api/clusters/{cluster_id}/images")
+    def cluster_images(cluster_id: str, offset: int = Query(0, ge=0),
+                       limit: int = Query(100, ge=1, le=500), year: int | None = None,
+                       year_from: int | None = None, year_to: int | None = None,
+                       unknown_year: bool | None = None):
+        from .embeddings import resolve_model_key
+
+        model_id = resolve_model_key(ctx.config.model)
+        if year is not None:
+            year_from = year_to = year
+            unknown_year = False
+        rows, total = ctx.s.repo.query_cluster_images(
+            model_id, cluster_id, offset=offset, limit=limit, year_from=year_from,
+            year_to=year_to, unknown_year=unknown_year)
+        return {"total": total, "items": [dict(row) for row in rows]}
 
     def _image(image_id: int):
         row = ctx.s.repo.get_image(image_id)
