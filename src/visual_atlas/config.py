@@ -24,6 +24,7 @@ class AppConfig:
     thumbnail_size: int = 320
     min_free_mb: int = 500
     lan_password_hash: str | None = None
+    cluster_assignment_threshold: float | None = 0.92
 
 
 def default_config_dir() -> Path:

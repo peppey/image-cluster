@@ -7,7 +7,9 @@ from typing import Any
 
 import numpy as np
 
-LAYOUT_VERSION = "2"
+LAYOUT_VERSION = "3"
+DEFAULT_ASSIGNMENT_THRESHOLD = 0.92
+ASSIGNMENT_MARGIN = 0.03
 
 
 def _principal_coordinates(vectors: np.ndarray) -> np.ndarray:
@@ -109,8 +111,14 @@ def _pack_islands(desired: np.ndarray, radii: np.ndarray, cluster_ids: list[str]
 
 
 def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
-                      previous_clusters: list[dict] | None = None) -> dict[str, Any]:
+                      previous_clusters: list[dict] | None = None,
+                      assignment_threshold: float | None = DEFAULT_ASSIGNMENT_THRESHOLD,
+                      assignment_margin: float = ASSIGNMENT_MARGIN) -> dict[str, Any]:
     """Return deterministic compact islands and separately positioned density outliers."""
+    if assignment_threshold is not None and not 0.0 <= assignment_threshold <= 1.0:
+        raise ValueError("Die Mindestähnlichkeit muss zwischen 0 und 1 liegen.")
+    if not 0.0 <= assignment_margin <= 1.0:
+        raise ValueError("Der Ähnlichkeitsabstand muss zwischen 0 und 1 liegen.")
     ids = np.asarray(image_ids, dtype=np.int64)
     vectors = np.asarray(matrix, dtype=np.float32)
     if vectors.ndim != 2 or len(ids) != len(vectors):
@@ -136,24 +144,46 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
     grouped = {i for group in groups for i in group}
     noise = [i for i in range(len(ids)) if i not in grouped]
 
+    core_counts = [len(group) for group in groups]
     prototypes = []
-    radii = []
     cluster_ids = []
     for group in groups:
         prototype = normalized[group].mean(axis=0)
         prototype /= max(float(np.linalg.norm(prototype)), 1e-12)
         prototypes.append(prototype)
-        radii.append(0.28 + 0.10 * math.sqrt(len(group)))
-        members = sorted(int(ids[i]) for i in group)
-        cluster_ids.append(f"cluster-{members[0]}")
+        cluster_ids.append(f"cluster-{int(np.min(ids[group]))}")
     prototypes_matrix = (np.asarray(prototypes, dtype=np.float32).reshape((len(groups), -1))
                          if groups else np.zeros((0, vectors.shape[1]), dtype=np.float32))
+    assigned: list[list[int]] = [[] for _ in groups]
+    unassigned = []
+    if assignment_threshold is not None and len(groups):
+        for idx in sorted(noise, key=lambda i: int(ids[i])):
+            similarities = normalized[idx] @ prototypes_matrix.T
+            ranking = sorted(range(len(groups)),
+                             key=lambda n: (-float(similarities[n]), cluster_ids[n]))
+            best = ranking[0]
+            if (float(similarities[best]) >= assignment_threshold
+                    and (len(ranking) == 1 or
+                         float(similarities[best] - similarities[ranking[1]]) >= assignment_margin)):
+                assigned[best].append(idx)
+            else:
+                unassigned.append(idx)
+    else:
+        unassigned = noise
+    groups = [group + assigned[index] for index, group in enumerate(groups)]
+    assigned_count = sum(map(len, assigned))
+    noise = unassigned
+
+    radii = []
+    for group in groups:
+        radii.append(0.28 + 0.10 * math.sqrt(len(group)))
     radii_array = np.asarray(radii, dtype=np.float64)
     previous = {c["id"]: (c["x"], c["y"]) for c in (previous_clusters or [])}
     centers = _pack_islands(_prototype_coordinates(prototypes_matrix), radii_array, cluster_ids, previous)
 
     clusters = []
-    positions: dict[int, tuple[str | None, float | None, float | None]] = {}
+    assigned_indices = {idx for group in assigned for idx in group}
+    positions: dict[int, tuple[str | None, float | None, float | None, bool]] = {}
     for cluster_index, group in enumerate(groups):
         cluster_id = cluster_ids[cluster_index]
         group_ids = sorted(int(ids[i]) for i in group)
@@ -166,7 +196,8 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
         center = centers[cluster_index]
         for offset, idx in zip(coords, group):
             positions[int(ids[idx])] = (
-                cluster_id, float(center[0] + offset[0]), float(center[1] + offset[1]))
+                cluster_id, float(center[0] + offset[0]), float(center[1] + offset[1]),
+                idx in assigned_indices)
         local_similarity = normalized[group] @ prototypes_matrix[cluster_index]
         ranked = [group[n] for n in np.lexsort((ids[group], -local_similarity))]
         clusters.append({
@@ -175,6 +206,8 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
             "y": float(center[1]),
             "radius": float(radii_array[cluster_index]),
             "count": len(group),
+            "core_count": core_counts[cluster_index],
+            "assigned_count": len(assigned[cluster_index]),
             "representatives": [int(ids[i]) for i in ranked[:3]],
             "member_ids": group_ids,
         })
@@ -183,8 +216,9 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
         right = max((c["x"] + c["radius"] for c in clusters), default=0.0) + 0.55
         for ordinal, idx in enumerate(sorted(noise, key=lambda i: int(ids[i]))):
             positions[int(ids[idx])] = (None, right + (ordinal % 12) * 0.06,
-                                        (ordinal // 12) * 0.06)
-    return {"clusters": clusters, "outliers": [int(ids[i]) for i in noise], "points": positions}
+                                        (ordinal // 12) * 0.06, False)
+    return {"clusters": clusters, "outliers": [int(ids[i]) for i in noise], "points": positions,
+            "core_count": sum(core_counts), "assigned_count": assigned_count}
 
 
 def _density_groups_from_neighbors(neighbors: list[np.ndarray | list[int]],
@@ -225,11 +259,14 @@ def _density_groups_from_neighbors(neighbors: list[np.ndarray | list[int]],
 
 
 def embedding_fingerprint(model_id: str, model_version: str, image_ids: np.ndarray,
-                          matrix: np.ndarray) -> str:
+                          matrix: np.ndarray, assignment_threshold: float | None = DEFAULT_ASSIGNMENT_THRESHOLD,
+                          assignment_margin: float = ASSIGNMENT_MARGIN) -> str:
     digest = hashlib.sha256()
     digest.update(LAYOUT_VERSION.encode())
     digest.update(model_id.encode())
     digest.update(model_version.encode())
+    digest.update(repr(assignment_threshold).encode())
+    digest.update(repr(assignment_margin).encode())
     digest.update(np.asarray(image_ids, dtype="<i8").tobytes())
     digest.update(np.ascontiguousarray(matrix, dtype="<f4").tobytes())
     return digest.hexdigest()

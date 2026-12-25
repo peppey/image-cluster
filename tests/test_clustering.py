@@ -1,6 +1,7 @@
 import numpy as np
 
-from visual_atlas.clustering import embedding_fingerprint, layout_embeddings
+from visual_atlas.clustering import (DEFAULT_ASSIGNMENT_THRESHOLD, embedding_fingerprint,
+                                     layout_embeddings)
 
 
 def synthetic_groups():
@@ -48,6 +49,66 @@ def test_empty_and_small_embedding_sets_have_defined_results():
     assert len(pair["clusters"]) == 1 and pair["clusters"][0]["count"] == 2
 
 
+def test_second_stage_assigns_similar_noise_to_frozen_prototypes_only():
+    angles = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+    ring = np.column_stack([
+        np.full(12, np.sqrt(0.5)),
+        np.sqrt(0.5) * np.cos(angles),
+        np.sqrt(0.5) * np.sin(angles),
+    ])
+    rng = np.random.default_rng(23)
+    other_cluster = np.eye(8, dtype=np.float32)[1] + rng.normal(0, 0.02, (6, 8))
+    other_cluster /= np.linalg.norm(other_cluster, axis=1, keepdims=True)
+    edge = np.eye(8, dtype=np.float32)[0]
+    foreign = np.eye(8, dtype=np.float32)[4]
+    matrix = np.vstack([ring, other_cluster, edge, foreign]).astype(np.float32)
+    ids = np.arange(1, len(matrix) + 1)
+
+    first = layout_embeddings(ids, matrix)
+    second = layout_embeddings(ids, matrix)
+
+    assert first == second
+    assert len(first["clusters"]) == 2
+    ring_cluster = next(c for c in first["clusters"] if c["id"] == "cluster-1")
+    assert ring_cluster["core_count"] == 12
+    assert ring_cluster["assigned_count"] == 1
+    assert ring_cluster["count"] == 13
+    assert first["assigned_count"] == 1
+    assert first["core_count"] == 18
+    assert first["outliers"] == [20]
+    assert first["points"][19][0] == "cluster-1"
+    assert first["points"][19][3] is True
+    assert first["points"][20][0] is None
+
+    dbscan_only = layout_embeddings(ids, matrix, assignment_threshold=None)
+    assert dbscan_only["outliers"] == [19, 20]
+    assert dbscan_only["assigned_count"] == 0
+
+
+def test_ambiguous_noise_and_invalid_thresholds_are_rejected():
+    rng = np.random.default_rng(29)
+    vectors = []
+    for direction in range(2):
+        center = np.eye(4, dtype=np.float32)[direction]
+        vectors.extend(center + rng.normal(0, 0.01, (6, 4)).astype(np.float32))
+    vectors.append(np.array([1, 1, 0, 0], dtype=np.float32) / np.sqrt(2))
+    matrix = np.asarray(vectors, dtype=np.float32)
+    matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
+
+    result = layout_embeddings(np.arange(1, len(matrix) + 1), matrix,
+                               assignment_threshold=0.70, assignment_margin=0.03)
+    assert result["outliers"] == [13]
+    assert result["assigned_count"] == 0
+    for invalid in (-0.01, 1.01):
+        try:
+            layout_embeddings(np.arange(1, len(matrix) + 1), matrix,
+                              assignment_threshold=invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid assignment threshold was accepted.")
+
+
 def test_existing_island_centers_stay_stable_when_a_new_group_is_added():
     ids, matrix = synthetic_groups()
     previous = layout_embeddings(ids, matrix)
@@ -70,8 +131,12 @@ def test_existing_island_centers_stay_stable_when_a_new_group_is_added():
 def test_embedding_fingerprint_changes_with_model_version_or_vectors():
     ids, matrix = synthetic_groups()
     original = embedding_fingerprint("model", "1", ids, matrix)
+    stricter = embedding_fingerprint("model", "1", ids, matrix, 0.95)
+    dbscan_only = embedding_fingerprint("model", "1", ids, matrix, None)
     changed = matrix.copy()
     changed[0, 0] += 0.1
 
     assert embedding_fingerprint("model", "1", ids, changed) != original
     assert embedding_fingerprint("model", "2", ids, matrix) != original
+    assert stricter != original and dbscan_only != original
+    assert DEFAULT_ASSIGNMENT_THRESHOLD == 0.92

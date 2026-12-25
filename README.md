@@ -60,7 +60,12 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
 * **Bildquellen:** Ordner hinzufügen/entfernen (nur Index wird gelöscht), einzeln synchronisieren.
 * **Bilder:** Thumbnail-Grid (Nachladen beim Scrollen), Filter nach Jahr/„Unbekannt“ und Dateiname, Lightbox.
 * **Cluster:** semantische Inselkarte aus lokalen CLIP/SigLIP-Embeddings, Jahresfilter, Zoom/Schwenken und
-  Auswahl einer Insel mit paginierten Fotos. Die Karte lädt Inseln seitenweise und zeigt repräsentative Bilder
+  Auswahl einer Insel mit paginierten Fotos. Ein konservativer zweiter Schritt ordnet ursprüngliche DBSCAN-
+  Ausreißer anhand eingefrorener, hochdimensionaler Kerncluster-Prototypen zu (Standard-Kosinusähnlichkeit
+  0,92, Abstand zum zweitbesten Cluster mindestens 0,03). Der Regler „großzügiger ↔ strenger“ steuert die
+  Mindestähnlichkeit, „Nur DBSCAN“ schaltet die Zuordnung aus; ein Zurücksetzen stellt 0,92 wieder her.
+  Die Einstellung wird lokal gespeichert. Die Anzeige zählt Kernbilder, nachträgliche Zuordnungen sowie
+  Ausreißer vor und nach der zweiten Stufe. Die Karte lädt Inseln seitenweise und zeigt repräsentative Bilder
   sowie lokale Bildpunkte als Level-of-Detail. Beim Farb-Fallback wird ausdrücklich keine semantische Karte gezeigt.
 * **Einstellungen:** Speicherort ändern (Kopieren mit Verifikation oder Verknüpfen), Speicherplatz, Modell,
   Gerät, Batchgröße, gezieltes Neu-Erstellen der Embeddings und optionales LAN-Passwort.
@@ -130,16 +135,21 @@ synthetische semantische Cluster ab. Sie benötigen weder torch noch Netzwerk.
 * Ohne `[clip]` wird das nicht-semantische Fallback-Modell `builtin-color` genutzt (UI warnt; keine semantischen
   Cluster). Das CLIP-Backend ist implementiert, wurde in dieser Umgebung aber nicht mit echten Gewichten ausgeführt.
 * Cluster verwenden deterministisches DBSCAN auf Kosinusdistanz (Schwelle 0,72; mindestens 3 Bilder
-  einschließlich des jeweiligen Bildes, für sehr kleine Stichproben 2), PCA für Punkte innerhalb der Inseln
-  sowie MDS der Cluster-Prototypen und kollisionsfreie Kreispackung für die globalen Inselzentren. Ab mehr als
+  einschließlich des jeweiligen Bildes, für sehr kleine Stichproben 2). Erst danach werden ursprüngliche
+  Ausreißer genau einmal gegen normalisierte Mittelwert-Prototypen der DBSCAN-Kernmitglieder bewertet.
+  Prototypen bleiben währenddessen eingefroren: eine Zuordnung verändert keine spätere Entscheidung. Bei
+  mehreren Clustern muss der beste Treffer den zweitbesten um mindestens 0,03 übertreffen; sonst bleibt das
+  Bild Ausreißer. „Nur DBSCAN“ deaktiviert die zweite Stufe. Das Ergebnis ist kein Qualitätsversprechen und
+  kann mit dem Schwellenwert konservativer oder großzügiger eingestellt werden. Für Punkte innerhalb der Inseln
+  wird PCA, für Cluster-Prototypen MDS und für globale Inselzentren kollisionsfreie Kreispackung genutzt. Ab mehr als
   512 Inseln nutzt die globale Projektion PCA als skalierbareren Fallback. Nicht zugeordnete Bilder bleiben
   einzelne Ausreißer. Die Dichte- und PCA-Heuristik kann bei stark überlappenden oder sehr ungleich dichten
   Bildthemen anders gruppieren als HDBSCAN/UMAP; bei sehr dichten Nachbarschaften werden pro Bild höchstens 64
   Schwellen-Nachbarn für die Graphausbreitung verwendet. Die Paarähnlichkeit bleibt quadratisch in der Anzahl
   der Embeddings, weshalb sehr große Bestände beim ersten Layout Zeit benötigen können. Ein CLIP-Embedding ist
   keine kuratierte Taxonomie. Die Karte wird lokal und deterministisch aus Layout-Algorithmusversion,
-  aktivem Modell, Modellversion und Embedding-Inhalten berechnet und in SQLite gecacht; Änderungen an
-  Embeddings invalidieren den Cache. Unveränderte Inselzentren werden bei Updates möglichst beibehalten. Eine
+  aktivem Modell, Modellversion, Embedding-Inhalten, Zuordnungsschwelle und Algorithmusparametern berechnet
+  und in SQLite gecacht; Änderungen daran invalidieren den Cache. Unveränderte Inselzentren werden bei Updates möglichst beibehalten. Eine
   Neuberechnung ist explizit möglich.
 * Keine Dateisystem-Überwachung; Synchronisation wird manuell ausgelöst.
 * LAN-Nutzung erfordert eine lokal vertrauenswürdige TLS-Zertifikatskette, ein starkes Passwort und eine

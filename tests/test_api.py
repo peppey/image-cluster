@@ -77,6 +77,8 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    assert data["core_count"] == 18 and data["assigned_count"] == 0
+    assert data["initial_outlier_count"] == data["outlier_count"] == 2
     assert data["clusters"][0]["map_points"]
     first_page = client.get("/api/clusters?limit=2").json()
     second_page = client.get("/api/clusters?limit=2&offset=2").json()
@@ -98,6 +100,24 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     ).fetchone()["fingerprint"]
     assert current_fingerprint != original_fingerprint
     assert client.post("/api/clusters/recalculate").status_code == 200
+
+    original_fingerprint = current_fingerprint
+    assert client.post("/api/clusters/recalculate",
+                       json={"assignment_threshold": 0.88}).status_code == 200
+    assert ctx.config.cluster_assignment_threshold == 0.88
+    assert client.get("/api/clusters").json()["assignment_threshold"] == 0.88
+    stricter_fingerprint = ctx.s.db.conn().execute(
+        "SELECT fingerprint FROM cluster_layouts WHERE model_id=?", (model_id,)
+    ).fetchone()["fingerprint"]
+    assert stricter_fingerprint != original_fingerprint
+    assert client.post("/api/clusters/recalculate",
+                       json={"assignment_threshold": None}).status_code == 200
+    assert client.get("/api/clusters").json()["assignment_threshold"] is None
+    assert ctx.config.cluster_assignment_threshold is None
+    assert client.post("/api/clusters/recalculate",
+                       json={"assignment_threshold": 0.79}).status_code == 422
+    assert client.post("/api/clusters/recalculate",
+                       json={"assignment_threshold": 0.99}).status_code == 422
 
 
 def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
