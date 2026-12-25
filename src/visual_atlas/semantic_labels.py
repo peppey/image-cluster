@@ -49,6 +49,10 @@ COMPATIBLE_PAIRS = {
 }
 
 
+def _label_version() -> str:
+    return f"{LABEL_VERSION}:{VOCABULARY_VERSION}"
+
+
 def _text_embeddings(embedder: ImageEmbedder, model_id: str, model_version: str,
                      cache_dir: Path | None) -> np.ndarray:
     prompts = [template.format(topic=topic) for _, topic, _ in CANDIDATES
@@ -125,7 +129,7 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
         texts = _text_embeddings(embedder, model_id, model_version, cache_dir)
     except Exception:
         for ordinal, cluster in enumerate(clusters, 1):
-            cluster.update(name=f"Cluster {ordinal}", label_version=LABEL_VERSION,
+            cluster.update(name=f"Cluster {ordinal}", label_version=_label_version(),
                            label_status="unavailable")
         return False
 
@@ -134,12 +138,12 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
         members = [positions[member] for member in cluster.get("member_ids", [])
                    if member in positions]
         name = _assign_name(matrix[members], texts, ordinal) if members else f"Cluster {ordinal}"
-        cluster.update(name=name, label_version=LABEL_VERSION, label_status="automatic")
+        cluster.update(name=name, label_version=_label_version(), label_status="automatic")
     return True
 
 
 def cached_labels_are_current(clusters: Sequence[dict], text_encoder_available: bool) -> bool:
-    return all(cluster.get("label_version") == LABEL_VERSION and
+    return all(cluster.get("label_version") == _label_version() and
                (cluster.get("label_status") == "automatic" or
                 (cluster.get("label_status") == "unavailable" and not text_encoder_available))
                for cluster in clusters)

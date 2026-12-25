@@ -1,7 +1,7 @@
 import numpy as np
 
 from visual_atlas.embeddings.base import ImageEmbedder, ModelInfo, l2_normalize
-from visual_atlas.semantic_labels import CANDIDATES, label_clusters
+from visual_atlas.semantic_labels import CANDIDATES, cached_labels_are_current, label_clusters
 
 
 class SyntheticTextEmbedder(ImageEmbedder):
@@ -90,8 +90,9 @@ def test_text_embeddings_are_cached_by_model_and_vocabulary_version(tmp_path, mo
 
     vectors = np.tile(candidate_vector("Dokumente"), (3, 1))
     first_embedder = SyntheticTextEmbedder()
-    label_for(vectors, first_embedder, tmp_path)
+    cluster, _ = label_for(vectors, first_embedder, tmp_path)
     assert first_embedder.calls > 0
+    assert cached_labels_are_current([cluster], True)
 
     cached_embedder = SyntheticTextEmbedder()
     label_for(vectors, cached_embedder, tmp_path)
@@ -102,6 +103,7 @@ def test_text_embeddings_are_cached_by_model_and_vocabulary_version(tmp_path, mo
     assert changed_model_embedder.calls > 0
 
     monkeypatch.setattr(labels, "VOCABULARY_VERSION", "2")
+    assert not cached_labels_are_current([cluster], True)
     changed_vocabulary_embedder = SyntheticTextEmbedder()
     label_for(vectors, changed_vocabulary_embedder, tmp_path, model_version="fixture-v2")
     assert changed_vocabulary_embedder.calls > 0
