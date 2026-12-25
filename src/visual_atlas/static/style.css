@@ -99,5 +99,8 @@ button { min-height:40px; }
   #lb-next { right:6px; }
   #lb-info { bottom:8px; padding:0 8px; font-size:12px; overflow-wrap:anywhere; }
   .cluster-map { height:58vh; min-height:300px; }
+  .cluster-threshold { width:100%; }
+  .cluster-threshold label { width:auto; justify-content:flex-start; gap:6px; }
+  .cluster-threshold button { flex:1 0 100%; }
   #toast { left:10px; right:10px; bottom:10px; max-width:none; }
 }
