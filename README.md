@@ -3,6 +3,10 @@
 Lokale, datenschutzfreundliche Verwaltung großer Bildsammlungen: Import mit inkrementeller Synchronisation,
 lokale Bild-Embeddings, Bilderübersicht und semantische 2D-Cluster-Inseln.
 
+Eine eigenständige native Android-App befindet sich im Aufbau. Sie ist kein Client
+für einen laufenden Desktop-Server; aktuelle Android-Funktionen und noch fehlende
+Desktop-Parität sind in [docs/ANDROID.md](docs/ANDROID.md) beschrieben.
+
 **Datenschutz:** Bilder und Embeddings verlassen den Rechner nie. Der Standardstart bindet nur an `127.0.0.1`.
 Das einzige Netzwerk-Ereignis ist der einmalige Download der *Modellgewichte* (nicht Ihrer Bilder) beim ersten
 Einsatz von CLIP; danach läuft alles offline. Originalbilder werden ausschließlich gelesen. Es gibt keinen
