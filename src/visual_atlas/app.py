@@ -33,10 +33,10 @@ def _absolute_no_symlink_path(path: str, label: str) -> Path:
         cursor /= part
         if cursor.is_symlink():
             raise AtlasError(f"Symlinks im Pfad für {label} sind nicht erlaubt.")
-    try:
-        return candidate.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        raise AtlasError(f"Der Pfad für {label} kann nicht sicher geprüft werden.") from exc
+    # Keep the user's lexical choice: resolving after the checks could follow a
+    # symlink swapped in between and authorize a different cache directory.
+    # SharedCache opens each component without following symlinks at use time.
+    return candidate
 
 
 def _paths_overlap(left: Path, right: Path) -> bool:
@@ -299,7 +299,10 @@ class AppContext:
         cache_root = None
         if self.config.shared_cache_path:
             cache_root = Path(self._validate_cache_path(self.config.shared_cache_path))
-            source_real = Path(p).resolve(strict=True)
+            try:
+                source_real = Path(p).resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise AtlasError("Der Bildquellpfad kann nicht sicher geprüft werden.") from exc
             if _paths_overlap(cache_root, source_real):
                 raise AtlasError("Der gemeinsame Cache darf sich nicht mit einer Bildquelle überschneiden.")
         for s in self.s.repo.list_sources():

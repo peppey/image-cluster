@@ -88,6 +88,12 @@ _MAX_PIXELS = 40_000_000
 _MAX_TRUST_RECORDS = 256
 _MAX_DIRECTORY_ENTRIES = 2048
 _MAX_TRUST_BYTES = 1024
+_MODEL_FILENAME = re.compile(r"(yunet|sface)-([0-9a-f]{64})-([0-9a-f]{32})\.onnx")
+
+
+def _matches_model_filename(name: str, kind: str, digest: str) -> bool:
+    match = _MODEL_FILENAME.fullmatch(name)
+    return bool(match and match.group(1) == kind and match.group(2) == digest)
 
 
 def discover_face_models(root: Path) -> dict[str, str | None]:
@@ -237,7 +243,7 @@ def _read_trust_record(directory: int, name: str) -> dict[str, str]:
         raise ValueError("Ungültiges Vertrauensregister")
     kind, filename, digest = data["kind"], data["file"], data["sha256"]
     if (kind not in ("yunet", "sface") or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            or not re.fullmatch(rf"{kind}-{digest}-[0-9a-f]{{32}}\.onnx", filename)
+            or not _matches_model_filename(filename, kind, digest)
             or not name.startswith(f".trust-{kind}-")):
         raise ValueError("Ungültiges Vertrauensregister")
     return data
@@ -338,7 +344,7 @@ def register_face_model(root: Path, model: Path, kind: str, expected_sha256: str
     digest = expected_sha256.lower()
     if (kind not in ("yunet", "sface") or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or model.parent != root / "models" / "faces"
-            or not re.fullmatch(rf"{kind}-{digest}-[0-9a-f]{{32}}\.onnx", model.name)):
+            or not _matches_model_filename(model.name, kind, digest)):
         raise ValueError("Ungültiger Registereintrag")
     directory = _open_faces_directory(root)
     try:
@@ -411,8 +417,15 @@ def import_face_model(source: Path, root: Path, kind: str, expected_sha256: str)
     if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")
             or not Path("/proc/self/fd").is_dir()):
         raise ValueError("Sicherer Import ist auf dieser Plattform nicht verfügbar")
-    if kind not in ("yunet", "sface") or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+    if kind == "yunet":
+        model_kind = "yunet"
+    elif kind == "sface":
+        model_kind = "sface"
+    else:
         raise ValueError("Ungültiger Modelltyp oder SHA-256")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        raise ValueError("Ungültiger Modelltyp oder SHA-256")
+    expected_digest = bytes.fromhex(expected_sha256)
     if not source.is_absolute() or source.suffix.casefold() != ".onnx":
         raise ValueError("Ungültige Modelldatei")
 
@@ -429,8 +442,7 @@ def import_face_model(source: Path, root: Path, kind: str, expected_sha256: str)
             raise ValueError("Ungültige Modelldatei")
         faces_fd = _open_faces_directory(root, create=True)
         try:
-            name = f"{kind}-{expected_sha256.lower()}-{uuid.uuid4().hex}.onnx"
-            temp_name = f".{name}"
+            temp_name = f".face-model-{uuid.uuid4().hex}.onnx"
             out_fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o600, dir_fd=faces_fd)
             try:
@@ -452,9 +464,10 @@ def import_face_model(source: Path, root: Path, kind: str, expected_sha256: str)
                 if (count != info.st_size or after.st_nlink != 1
                         or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
                         != (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                        or digest.hexdigest() != expected_sha256.lower()):
+                        or digest.digest() != expected_digest):
                     raise ValueError("Modelldatei geändert oder Prüfsumme falsch")
-                _check_model_type(f"/proc/self/fd/{faces_fd}/{temp_name}", kind)
+                _check_model_type(f"/proc/self/fd/{faces_fd}/{temp_name}", model_kind)
+                name = f"{model_kind}-{digest.hexdigest()}-{uuid.uuid4().hex}.onnx"
                 os.link(temp_name, name, src_dir_fd=faces_fd, dst_dir_fd=faces_fd,
                         follow_symlinks=False)
                 return root / "models" / "faces" / name

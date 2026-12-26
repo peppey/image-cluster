@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +16,8 @@ from fastapi.testclient import TestClient
 from visual_atlas.api import create_app
 from visual_atlas.app import AppContext
 from visual_atlas.config import ConfigStore
-from visual_atlas.faces import YuNetSFace, discover_face_models, import_face_model
+from visual_atlas.faces import (YuNetSFace, discover_face_models, import_face_model,
+                                register_face_model)
 
 
 def sha(data: bytes) -> str:
@@ -64,6 +66,86 @@ def select(monkeypatch, path):
 
 def body(kind="yunet", data=b"yunet"):
     return {"kind": kind, "expected_sha256": sha(data), "trusted": True}
+
+
+@pytest.mark.parametrize(("kind", "digest"), [
+    ("../yunet", sha(b"yunet")),
+    ("yunet/../../escape", sha(b"yunet")),
+    ("yunet|sface", sha(b"yunet")),
+    ("yunet", "../" + "a" * 61),
+    ("yunet", "a" * 63 + "\n"),
+    ("yunet", "a" * 63 + "\x00"),
+    ("yunet", "g" * 64),
+])
+def test_import_rejects_untrusted_name_components_before_creating_files(
+        kind, digest, private_root, tmp_path, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    with pytest.raises(ValueError):
+        import_face_model(source, private_root, kind, digest)
+    assert not (private_root / "models" / "faces").exists()
+
+
+def test_import_uses_generated_descriptor_relative_names(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    real_open, real_link = os.open, os.link
+    creates, links = [], []
+
+    def recording_open(path, flags, mode=0o777, *, dir_fd=None):
+        if flags & os.O_CREAT:
+            creates.append((path, flags, mode, dir_fd))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def recording_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+        links.append((src, dst, src_dir_fd, dst_dir_fd, follow_symlinks))
+        return real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd,
+                         follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr("visual_atlas.faces.os.open", recording_open)
+    monkeypatch.setattr("visual_atlas.faces.os.link", recording_link)
+    target = import_face_model(source, private_root, "yunet", sha(b"yunet").upper())
+    assert len(creates) == len(links) == 1
+    temporary, flags, mode, directory = creates[0]
+    assert re.fullmatch(r"\.face-model-[0-9a-f]{32}\.onnx", temporary)
+    assert flags & os.O_EXCL and flags & os.O_NOFOLLOW
+    assert mode == 0o600 and directory is not None
+    src, dst, src_dir, dst_dir, follow = links[0]
+    assert src == temporary and src_dir == dst_dir == directory and not follow
+    assert dst == target.name
+    match = re.fullmatch(r"(yunet|sface)-([0-9a-f]{64})-([0-9a-f]{32})\.onnx", dst)
+    assert match and match.group(1, 2) == ("yunet", sha(b"yunet"))
+    assert target.parent == private_root / "models" / "faces"
+    assert target.read_bytes() == b"yunet"
+
+
+def test_import_destination_collision_preserves_existing_file(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    monkeypatch.setattr("visual_atlas.faces.uuid.uuid4", lambda: SimpleNamespace(hex="0" * 32))
+    target = import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    with pytest.raises(FileExistsError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    assert target.read_bytes() == b"yunet"
+    assert list(target.parent.glob(".face-model-*.onnx")) == []
+
+
+@pytest.mark.parametrize(("kind", "digest", "filename"), [
+    ("yunet|sface", "a" * 64, "yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 63 + ")", "yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 64, "../yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 64, "yunet-" + "a" * 64 + "-(.*).onnx"),
+    ("yunet", "a" * 64, "sface-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 64, "yunet-" + "b" * 64 + "-" + "0" * 32 + ".onnx"),
+])
+def test_register_rejects_regex_and_path_metacharacters(
+        kind, digest, filename, private_root):
+    model = private_root / "models" / "faces" / filename
+    with pytest.raises(ValueError):
+        register_face_model(private_root, model, kind, digest)
+    assert not (private_root / "models" / "faces").exists()
 
 
 def test_import_replacement_and_activation_integrity(ctx, private_root, tmp_path, monkeypatch, cv2_mock):
