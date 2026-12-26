@@ -85,22 +85,36 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
 ## Optionale Personen
 
 Die Gesichtserkennung ist standardmäßig ausgeschaltet und ersetzt weder CLIP noch die semantische Suche.
-Für die optionale Funktion werden das Extra `faces` und zwei **lokal vorhandene** ONNX-Dateien für YuNet
-und SFace benötigt. Visual Atlas liefert keine Gesichtsmodellgewichte mit und lädt keine herunter. Die Dateien
-müssen ausdrücklich in den lokalen Einstellungen gewählt und die Erkennung aktiviert werden; anschließend
-werden Bilder bei der Synchronisation lokal verarbeitet.
+Für die optionale Funktion werden das Extra `faces` und zwei ONNX-Dateien für YuNet und SFace benötigt.
+Visual Atlas bündelt keine Modellgewichte. In den lokalen Einstellungen kann jedes fehlende Modell nach
+separater, ausdrücklicher Bestätigung direkt aus dem OpenCV Zoo geladen werden; es gibt keinen automatischen
+Download. Manuelle lokale Importe bleiben verfügbar. Ein Download ändert die Aktivierung der
+Gesichtserkennung nicht. Fotos, Gesichter, Namen und Embeddings werden nicht an den Anbieter übertragen;
+Bildverarbeitung und Indexierung bleiben lokal.
 Der Import öffnet native Dateiauswahlen und speichert nur bestätigte Modelle im privaten Modellordner.
 Bekannte OpenCV-Zoo-Dateien werden mit fest hinterlegten SHA-256-LFS-Digests erkannt und geprüft:
 YuNet `face_detection_yunet_2023mar.onnx` (`8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`)
 und SFace `face_recognition_sface_2021dec.onnx` (`0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79`).
-Die Digests stammen aus den Modell-LFS-Zeigern im [OpenCV Zoo](https://github.com/opencv/opencv_zoo);
-ein passender Name allein genügt nicht. Für andere Modellversionen wählen Sie anschließend eine
+Die Digests und Größen wurden aus den Git-LFS-Zeigern der folgenden Dateien im OpenCV-Zoo-Commit
+[`48b10fa505aeb51fbd127fc60a5c660040e823b7`](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7)
+übernommen:
+
+| Modell | Version | Größe | SHA-256 | Lizenz/Attribution | Fester HTTPS-Download |
+| --- | --- | ---: | --- | --- | --- |
+| YuNet | 2023mar | 232.589 Byte | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | MIT, Copyright 2020 Shiqi Yu | [OpenCV Zoo](https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx) |
+| SFace | 2021dec | 38.696.353 Byte | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` | Apache-2.0, Beitrag von Yaoyao Zhong | [OpenCV Zoo](https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/face_recognition_sface_2021dec.onnx) |
+
+Die Lizenzen stehen in den jeweiligen Modellverzeichnissen ([YuNet](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/LICENSE),
+[SFace](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/LICENSE)).
+Der Dateiname allein genügt nicht. Für andere Modellversionen wählen Sie beim manuellen Import anschließend eine
 unabhängig aus vertrauenswürdiger Quelle bezogene `sha256sum`-Datei aus einem anderen Ordner aus
 (eine Zeile mit Digest und exakt dem Modell-Dateinamen); mitgelieferte Sidecar-Dateien werden nicht
 akzeptiert. Die Anwendung folgt keinen Symlinks und prüft Modelltyp und Dateihash, bevor
 die privaten Modellbytes an OpenCV übergeben werden. Prüfsummen belegen für sich genommen weder
 Herkunft noch Lizenz; Trainerdaten und Rechte bleiben vorab selbst zu prüfen. Es werden keine Gewichte
-gebündelt, heruntergeladen oder an externe Dienste übertragen.
+gebündelt. Downloadfehler, Abbruch und Prüfsummenfehler lassen bereits ausgewählte Modelle unverändert;
+unvollständige temporäre Dateien werden entfernt. Es gibt keine Telemetrie und keine Bild- oder
+Gesichtsdatenübertragung.
 Zuvor ausdrücklich importierte und privat registrierte Modelle können nach erneuter Prüfung automatisch
 erkannt werden; ältere, nicht registrierte Modelleinstellungen bleiben erhalten, müssen aber vor der
 Aktivierung erneut vertrauenswürdig importiert werden. Für die sicheren Buffer-Overloads wird

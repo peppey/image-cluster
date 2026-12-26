@@ -94,11 +94,17 @@ async function pickFolder(title) {
 async function pickFaceModel(kind) {
   try {
     const label = kind === "yunet" ? "YuNet" : "SFace";
-    if (!confirm(`Nur ein vertrauenswürdiges ${label}-Modell importieren. Bekannte OpenCV-Zoo-Modelle werden automatisch geprüft. Für andere Modelle wählen Sie anschließend eine SHA-256-Datei aus einem separaten Ordner, die Sie unabhängig aus einer vertrauenswürdigen Quelle bezogen haben. Keine mitgelieferte Prüfsummen-Sidecar-Datei verwenden. Eine Prüfsumme beweist weder Herkunft noch Lizenz; es werden keine Dateien heruntergeladen. Fortfahren?`)) return;
+    if (!confirm(`Nur ein vertrauenswürdiges ${label}-Modell importieren. Bekannte OpenCV-Zoo-Modelle werden automatisch geprüft. Für andere Modelle wählen Sie anschließend eine SHA-256-Datei aus einem separaten Ordner, die Sie unabhängig aus einer vertrauenswürdigen Quelle bezogen haben. Keine mitgelieferte Prüfsummen-Sidecar-Datei verwenden. Eine Prüfsumme beweist weder Herkunft noch Lizenz; der manuelle Import löst keinen Download aus. Fortfahren?`)) return;
     const result = await api("/faces/models/import", { method: "POST", body: { kind, trusted: true } });
     if (result.cancelled) return;
     toast(kind === "yunet" ? "YuNet-Modell lokal importiert." : "SFace-Modell lokal importiert.");
   } catch (e) { toast(e.message, true); }
+}
+
+let faceDownloadPoller = null;
+function stopFaceDownloadPolling() {
+  clearTimeout(faceDownloadPoller);
+  faceDownloadPoller = null;
 }
 
 let poller = null;
@@ -1013,11 +1019,29 @@ views.settings = async (el) => {
       <form id="face-settings-form">
         <label><input id="face-enabled" type="checkbox" ${faces.enabled ? "checked" : ""}>
           Gesichtserkennung ausdrücklich aktivieren</label>
-        <div class="row"><span class="grow"><b>YuNet</b><br><span class="small muted">${faces.yunet_available ? "Modellpfad konfiguriert" : "Noch keine lokale Modell-Datei"}</span></span>
+        <h3>Modelle herunterladen</h3>
+        <p class="small muted">Optionaler, ausschließlich manuell gestarteter Download von OpenCV Zoo.
+          Fotos, Gesichter und andere persönliche Daten werden nicht übertragen. Der Download aktiviert
+          die Gesichtserkennung nicht; diese bleibt eine separate Einstellung.</p>
+        <div class="panel face-downloads">
+          ${["yunet", "sface"].map(kind => {
+            const model = faces.download_models?.[kind] || {};
+            const label = kind === "yunet" ? "YuNet" : "SFace";
+            return `<div class="row"><span class="grow"><b>${label}</b><br><span class="small muted">
+              OpenCV Zoo · ${esc(model.version || "")} · ${esc(model.license || "")} ·
+              ${fmtBytes(model.size)} · ${esc(model.attribution || "")}</span></span>
+              <button type="button" class="secondary" id="face-${kind}-download"
+                ${faces[`${kind}_available`] ? "disabled" : ""}>
+                ${faces[`${kind}_available`] ? "Vorhandenes Modell behalten" : `${label} herunterladen`}</button>
+              <span class="small muted">OpenCV Zoo commit ${esc(model.commit || "")}</span></div>`;
+          }).join("")}
+          <div id="face-download-status" role="status" aria-live="polite"></div>
+        </div>
+        <div class="row"><span class="grow"><b>YuNet</b><br><span class="small muted" id="face-yunet-status">${faces.yunet_available ? "Lokales Modell vorhanden" : "Noch keine lokale Modell-Datei"}</span></span>
           <button type="button" class="secondary" id="face-yunet-import">ONNX-Datei auswählen …</button></div>
-        <div class="row"><span class="grow"><b>SFace</b><br><span class="small muted">${faces.sface_available ? "Modellpfad konfiguriert" : "Noch keine lokale Modell-Datei"}</span></span>
+        <div class="row"><span class="grow"><b>SFace</b><br><span class="small muted" id="face-sface-status">${faces.sface_available ? "Lokales Modell vorhanden" : "Noch keine lokale Modell-Datei"}</span></span>
           <button type="button" class="secondary" id="face-sface-import">ONNX-Datei auswählen …</button></div>
-        <p class="small muted">Keine Downloads oder gebündelten Gewichte. Nur Modelle aus vertrauenswürdiger Quelle importieren;
+        <p class="small muted">Manueller Import bleibt verfügbar. Nur Modelle aus vertrauenswürdiger Quelle importieren;
           die Prüfsumme muss unabhängig bezogen werden. Sie allein belegt keine Herkunft. OpenCV lädt die Datei lokal;
           die Schnittstellenprüfung beweist weder Herkunft noch Sicherheit. Registrierte Importe können nach erneuter
           Prüfung automatisch erkannt werden; bestehende Modellpfade bleiben erhalten.
@@ -1038,6 +1062,90 @@ views.settings = async (el) => {
     });
     $("#face-yunet-import").onclick = async () => { await pickFaceModel("yunet"); await route(); };
     $("#face-sface-import").onclick = async () => { await pickFaceModel("sface"); await route(); };
+    const renderFaceDownload = async job => {
+      const status = $("#face-download-status", el);
+      if (!status) return;
+      const active = ["running", "cancelling"].includes(job.state);
+      const received = Math.max(0, Number(job.received) || 0);
+      const total = Math.max(0, Number(job.total) || 0);
+      const percent = total ? Math.min(100, Math.round(received * 100 / total)) : 0;
+      status.innerHTML = job.state === "idle" ? "" : `<div class="face-download-job">
+        <p>${esc(job.message || "Downloadstatus unbekannt.")}</p>
+        ${active ? `<div class="progress" role="progressbar" aria-label="Modell-Download"
+          aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+          <div style="width:${percent}%"></div></div>
+          <p class="small muted">${job.phase === "verifying" ? "Prüfe Modell …" :
+            `${fmtBytes(received)} von ${fmtBytes(total)}`}</p>
+          ${job.phase === "downloading" ? `<button type="button" class="secondary"
+            id="face-download-cancel" ${job.state === "cancelling" ? "disabled" : ""}>
+            Abbrechen</button>` : ""}` : ""}
+        ${["failed", "cancelled"].includes(job.state) ?
+          `<button type="button" class="secondary" id="face-download-retry">Erneut versuchen</button>` : ""}
+        </div>`;
+      for (const kind of ["yunet", "sface"]) {
+        const button = $(`#face-${kind}-download`, el);
+        if (button) {
+          button.disabled = active || !!faces[`${kind}_available`];
+          button.textContent = faces[`${kind}_available`]
+            ? "Vorhandenes Modell behalten" : `${kind === "yunet" ? "YuNet" : "SFace"} herunterladen`;
+        }
+      }
+      if (job.state === "completed") {
+        try {
+          const latest = await api("/faces/settings");
+          Object.assign(faces, latest);
+          for (const kind of ["yunet", "sface"]) {
+            const modelStatus = $(`#face-${kind}-status`, el);
+            if (modelStatus) modelStatus.textContent = faces[`${kind}_available`]
+              ? "Lokales Modell vorhanden" : "Noch keine lokale Modell-Datei";
+          }
+        } catch (e) { toast(e.message, true); }
+      }
+      const cancelButton = $("#face-download-cancel", el);
+      if (cancelButton) cancelButton.onclick = guard(async () => {
+        const update = await api("/faces/models/download/cancel", { method: "POST" });
+        await renderFaceDownload(update);
+        if (["running", "cancelling"].includes(update.state)) watchFaceDownload();
+      });
+      const retryButton = $("#face-download-retry", el);
+      if (retryButton) retryButton.onclick = () => startFaceDownload(job.kind);
+    };
+    const pollFaceDownload = async () => {
+      try {
+        const job = await api("/faces/models/download/status");
+        await renderFaceDownload(job);
+        if (["running", "cancelling"].includes(job.state)) {
+          faceDownloadPoller = setTimeout(pollFaceDownload, 500);
+        } else faceDownloadPoller = null;
+      } catch (e) {
+        faceDownloadPoller = null;
+        toast(e.message, true);
+      }
+    };
+    const watchFaceDownload = () => {
+      stopFaceDownloadPolling();
+      faceDownloadPoller = setTimeout(pollFaceDownload, 250);
+    };
+    const startFaceDownload = async kind => {
+      const model = faces.download_models?.[kind];
+      const label = kind === "yunet" ? "YuNet" : "SFace";
+      if (!model) return toast("Modellinformationen nicht verfügbar.", true);
+      const allowed = confirm(`Optionales ${label}-Modell von OpenCV Zoo herunterladen?\n
+Version: ${model.version} · Lizenz: ${model.license} · Größe: ${fmtBytes(model.size)}\n
+Dabei wird ausschließlich dieses Modell abgerufen. Es werden keine Fotos, Gesichter oder persönlichen
+Daten übertragen. Der Anbieter sieht die Download-Anfrage. Gesichtserkennung wird nicht aktiviert.`);
+      if (!allowed) return;
+      try {
+        const job = await api("/faces/models/download", {
+          method: "POST", body: { kind, consent: true },
+        });
+        await renderFaceDownload(job);
+        if (["running", "cancelling"].includes(job.state)) watchFaceDownload();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("#face-yunet-download").onclick = () => startFaceDownload("yunet");
+    $("#face-sface-download").onclick = () => startFaceDownload("sface");
+    pollFaceDownload();
     $("#face-index-delete").onclick = guard(async () => {
       if (!confirm("Gesamten Gesichtsindex mit allen Personen und Korrekturen unwiderruflich löschen?\nGesichtserkennung wird ausgeschaltet. Originalbilder bleiben erhalten.")) return;
       await api("/faces/index", { method: "DELETE" });
@@ -1051,6 +1159,7 @@ views.settings = async (el) => {
 let state = null;
 let sessionInfo = { local: true, admin: true, lan_enabled: false };
 async function route() {
+  stopFaceDownloadPolling();
   stopPolling(); views.images.cleanup?.();
   closeLightbox();
   const el = $("#view");

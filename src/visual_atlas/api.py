@@ -87,6 +87,14 @@ class FaceModelImportBody(BaseModel):
         extra = "forbid"
 
 
+class FaceModelDownloadBody(BaseModel):
+    kind: Literal["yunet", "sface"]
+    consent: StrictBool
+
+    class Config:
+        extra = "forbid"
+
+
 class PersonBody(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
@@ -136,6 +144,12 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     session_lifetime = 12 * 60 * 60
     search_lock = threading.Lock()
     search_model: tuple[tuple[str, str, Path], ImageEmbedder] | None = None
+    face_download_lock = threading.Lock()
+    face_download_cancel: threading.Event | None = None
+    face_download_job: dict[str, object] = {
+        "state": "idle", "kind": None, "received": 0, "total": 0,
+        "message": "", "phase": None,
+    }
 
     def offline_text_model(model_id: str, device: str, root: Path) -> ImageEmbedder:
         if text_embedder_loader:
@@ -416,7 +430,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     # ---------- Gesichter (nur lokal) ----------
     def face_settings_data():
-        from .faces import discover_face_models
+        from .faces import discover_face_models, face_model_download_info
         discovered = (discover_face_models(ctx.s.root)
                       if ctx.configured and (not ctx.config.face_yunet_path or not ctx.config.face_sface_path)
                       else {"yunet": None, "sface": None})
@@ -426,7 +440,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 "sface_path": sface, "yunet_available": bool(yunet),
                 "sface_available": bool(sface),
                 "license": {"yunet": "OpenCV Zoo: MIT", "sface": "OpenCV Zoo: Apache-2.0",
-                            "notice": "Rechte/Trainerdaten selbst prüfen; keine Gewichte gebündelt."}}
+                            "notice": "Rechte/Trainerdaten selbst prüfen; keine Gewichte gebündelt."},
+                "download_models": face_model_download_info()}
 
     @app.get("/api/faces/settings")
     def face_settings():
@@ -514,6 +529,147 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 raise AtlasError("Modellimport fehlgeschlagen. Vertrauenswürdige Prüfsumme, "
                                  "Modelltyp, OpenCV und private Dateirechte prüfen.") from None
             return {"cancelled": False, **face_settings_data()}
+
+    def face_download_snapshot():
+        with face_download_lock:
+            return dict(face_download_job)
+
+    def update_face_download(**values):
+        with face_download_lock:
+            face_download_job.update(values)
+
+    def run_face_model_download(kind: str, cancel: threading.Event) -> None:
+        from .faces import (FaceModelDownloadCancelled, discard_face_registration,
+                            discard_imported_face_model, discover_face_models,
+                            download_face_model,
+                            face_model_download_info, pinned_face_model_sha256,
+                            register_face_model, verify_face_model)
+
+        target = None
+        registration = None
+        try:
+            update_face_download(state="running", phase="downloading", received=0,
+                                 message="Verbindung zu OpenCV Zoo wird hergestellt.")
+            with face_access(enabled=False, load=False) as service:
+                model_info = face_model_download_info()[kind]
+                if (getattr(ctx.config, f"face_{kind}_path")
+                        or discover_face_models(service.root)[kind]):
+                    update_face_download(state="failed", phase=None,
+                                         message="Ein lokales Modell wurde inzwischen gefunden "
+                                                 "und bleibt unverändert.")
+                    return
+
+                def progress(received, total):
+                    update_face_download(received=received, total=total)
+
+                target = download_face_model(service.root, kind, cancelled=cancel,
+                                            progress=progress)
+                with face_download_lock:
+                    cancelled_before_verify = cancel.is_set()
+                    if not cancelled_before_verify:
+                        face_download_job.update(
+                            phase="verifying",
+                            message="Modellintegrität und OpenCV-Kompatibilität geprüft.")
+                if cancelled_before_verify:
+                    discard_imported_face_model(service.root, target)
+                    target = None
+                    raise FaceModelDownloadCancelled
+                digest = pinned_face_model_sha256(kind, model_info["filename"])
+                registration = register_face_model(service.root, target, kind, digest)
+                attribute = f"face_{kind}_path"
+                old_path, old_store = getattr(ctx.config, attribute), service._face_store
+                setattr(ctx.config, attribute, str(target))
+                service._face_store = None
+                try:
+                    if ctx.config.face_enabled:
+                        verify_face_model(service.root, kind, target)
+                        other_kind = "sface" if kind == "yunet" else "yunet"
+                        other_path = getattr(ctx.config, f"face_{other_kind}_path")
+                        try:
+                            if not other_path:
+                                raise ValueError("Modell fehlt")
+                            verify_face_model(service.root, other_kind, Path(other_path))
+                        except Exception:
+                            pass
+                        else:
+                            service.face_store()
+                            service.repo.clear_cluster_layouts()
+                    ctx.store.save()
+                except Exception:
+                    setattr(ctx.config, attribute, old_path)
+                    service._face_store = old_store
+                    raise
+                update_face_download(state="completed", phase=None,
+                                     received=model_info["size"], total=model_info["size"],
+                                     message="Modell geprüft und lokal gespeichert. Gesichtserkennung bleibt unverändert.")
+                return
+        except FaceModelDownloadCancelled:
+            update_face_download(state="cancelled", phase=None,
+                                 message="Download abgebrochen; vorhandene Modelle bleiben erhalten.")
+        except (OSError, TimeoutError):
+            update_face_download(state="failed", phase=None,
+                                 message="Download nicht möglich oder Zeitlimit erreicht. "
+                                         "Internetverbindung prüfen oder Modell manuell importieren.")
+        except Exception:
+            update_face_download(state="failed", phase=None,
+                                 message="Modell konnte nicht verifiziert oder gespeichert werden. "
+                                         "Vorhandene Modelle bleiben erhalten; erneut versuchen oder manuell importieren.")
+        finally:
+            if target is not None and face_download_snapshot()["state"] != "completed":
+                try:
+                    with face_access(enabled=False, load=False) as service:
+                        if registration:
+                            try:
+                                discard_face_registration(service.root, registration)
+                            except Exception:
+                                pass
+                        try:
+                            discard_imported_face_model(service.root, target)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+    @app.post("/api/faces/models/download")
+    def start_face_model_download(body: FaceModelDownloadBody):
+        nonlocal face_download_cancel
+        if not body.consent:
+            raise AtlasError("Der Modell-Download muss ausdrücklich bestätigt werden.")
+        with face_access(enabled=False, load=False) as service:
+            from .faces import discover_face_models
+            if (getattr(ctx.config, f"face_{body.kind}_path")
+                    or discover_face_models(service.root)[body.kind]):
+                raise ConflictError("Ein lokales Modell ist bereits vorhanden und bleibt unverändert.")
+        with face_download_lock:
+            if face_download_job["state"] in ("running", "cancelling"):
+                raise ConflictError("Ein Modell-Download läuft bereits.")
+            cancel = threading.Event()
+            face_download_cancel = cancel
+            from .faces import face_model_download_info
+            model_info = face_model_download_info()[body.kind]
+            face_download_job.update({
+                "state": "running", "kind": body.kind, "received": 0,
+                "total": model_info["size"], "phase": "downloading",
+                "message": "Download wird vorbereitet.",
+            })
+            threading.Thread(target=run_face_model_download, args=(body.kind, cancel),
+                             daemon=True).start()
+            return dict(face_download_job)
+
+    @app.get("/api/faces/models/download/status")
+    def face_model_download_status():
+        return face_download_snapshot()
+
+    @app.post("/api/faces/models/download/cancel")
+    def cancel_face_model_download():
+        with face_download_lock:
+            if (face_download_job["state"] == "running"
+                    and face_download_job["phase"] == "downloading"
+                    and face_download_cancel):
+                face_download_cancel.set()
+                face_download_job.update(
+                    state="cancelling", message="Download wird abgebrochen …")
+            return dict(face_download_job)
 
     @app.put("/api/faces/settings")
     def put_face_settings(body: FaceSettingsBody):

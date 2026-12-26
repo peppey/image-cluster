@@ -1,4 +1,4 @@
-"""Opt-in, lokales Gesichtsbackend; keine Anbindung an Sync oder HTTP.
+"""Opt-in, lokales Gesichtsbackend; keine Anbindung an Sync oder Gesichtsdaten-HTTP.
 
 Integration: Nach ausdrücklicher Einwilligung ``FaceStore(repo, backend)`` anlegen,
 mit ``index_image(image_id)`` registrierte Bilder einzeln indexieren und die
@@ -25,9 +25,10 @@ Netzlaufwerken und späteren Rechteänderungen. Windows-ACLs kann dieses Modul
 nicht zuverlässig prüfen und verweigert dort deshalb die Initialisierung.
 Keine Rohvektoren, Pfade oder Gesichtsausschnitte über eine API bereitstellen;
 insbesondere keine LAN-Freigabe ohne eigenes Berechtigungs- und Schutzkonzept.
-Dieses Modul protokolliert oder überträgt keine Bilder und lädt keine Gewichte.
-Auch die aufrufende Schicht darf keine Exceptions, Pfade oder biometrische Daten
-protokollieren oder an Clients ausgeben.
+Dieses Modul protokolliert oder überträgt keine Bilder. Auch die aufrufende
+Schicht darf keine Exceptions, Pfade oder biometrische Daten protokollieren
+oder an Clients ausgeben. Die optionalen, explizit gestarteten Modell-Downloads
+rufen ausschließlich fest gepinnte OpenCV-Zoo-Gewichte ab.
 """
 from __future__ import annotations
 
@@ -40,10 +41,13 @@ import re
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
+from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
+                            build_opener)
 
 import numpy as np
 import PIL
@@ -100,6 +104,123 @@ _PINNED_MODEL_SHA256 = {
             "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
     },
 }
+_OPENCV_ZOO_COMMIT = "48b10fa505aeb51fbd127fc60a5c660040e823b7"
+_PINNED_FACE_DOWNLOADS = {
+    "yunet": {
+        "filename": "face_detection_yunet_2023mar.onnx",
+        "version": "2023mar",
+        "size": 232_589,
+        "license": "MIT",
+        "attribution": "YuNet, Copyright 2020 Shiqi Yu",
+        "commit": _OPENCV_ZOO_COMMIT,
+        "url": (f"https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+                f"{_OPENCV_ZOO_COMMIT}/models/face_detection_yunet/"
+                "face_detection_yunet_2023mar.onnx"),
+    },
+    "sface": {
+        "filename": "face_recognition_sface_2021dec.onnx",
+        "version": "2021dec",
+        "size": 38_696_353,
+        "license": "Apache-2.0",
+        "attribution": "SFace, contributed by Yaoyao Zhong",
+        "commit": _OPENCV_ZOO_COMMIT,
+        "url": (f"https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+                f"{_OPENCV_ZOO_COMMIT}/models/face_recognition_sface/"
+                "face_recognition_sface_2021dec.onnx"),
+    },
+}
+_FACE_DOWNLOAD_TIMEOUT = 120
+_FACE_DOWNLOAD_CHUNK = 64 * 1024
+
+
+class FaceModelDownloadCancelled(Exception):
+    """Raised when an explicitly requested model download is cancelled."""
+
+
+def face_model_download_info() -> dict[str, dict[str, object]]:
+    return {
+        kind: {key: value for key, value in model.items() if key != "url"}
+        for kind, model in _PINNED_FACE_DOWNLOADS.items()
+    }
+
+
+class _RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def download_face_model(root: Path, kind: str, *,
+                        cancelled: threading.Event,
+                        progress: Callable[[int, int], None]) -> Path:
+    """Fetches one pinned OpenCV Zoo artifact into the private model registry."""
+    model_info = _PINNED_FACE_DOWNLOADS.get(kind)
+    if model_info is None:
+        raise ValueError("Unbekannter Modelltyp")
+    digest = _PINNED_MODEL_SHA256[kind][model_info["filename"]]
+    directory = _open_faces_directory(root, create=True)
+    temporary = f".face-download-{uuid.uuid4().hex}.onnx"
+    target = root / "models" / "faces" / temporary
+    fd = None
+    created_info = None
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        created_info = os.fstat(fd)
+        if cancelled.is_set():
+            raise FaceModelDownloadCancelled
+        request = Request(model_info["url"], headers={"Accept-Encoding": "identity"})
+        opener = build_opener(ProxyHandler({}), _RejectRedirects())
+        deadline = time.monotonic() + _FACE_DOWNLOAD_TIMEOUT
+        count = 0
+        hasher = hashlib.sha256()
+        progress(0, model_info["size"])
+        with opener.open(request, timeout=10) as response:
+            if (getattr(response, "status", 200) != 200
+                    or response.geturl() != model_info["url"]):
+                raise ValueError("Unerwartete Download-URL")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None and (
+                    not content_length.isdecimal()
+                    or int(content_length) != model_info["size"]):
+                raise ValueError("Ungültige Downloadgröße")
+            while True:
+                if cancelled.is_set():
+                    raise FaceModelDownloadCancelled
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                chunk = response.read(_FACE_DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > model_info["size"]:
+                    raise ValueError("Download überschreitet die erwartete Größe")
+                hasher.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("Modell konnte nicht gespeichert werden")
+                    view = view[written:]
+                progress(count, model_info["size"])
+        if cancelled.is_set():
+            raise FaceModelDownloadCancelled
+        if count != model_info["size"] or hasher.hexdigest() != digest:
+            raise ValueError("Modellintegrität fehlgeschlagen")
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        return import_face_model(target, root, kind, digest)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if created_info is not None:
+            try:
+                current = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) == (created_info.st_dev, created_info.st_ino):
+                    os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        os.close(directory)
 
 
 def _matches_model_filename(name: str, kind: str, digest: str) -> bool:
@@ -450,6 +571,37 @@ def discard_face_registration(root: Path, name: str) -> None:
     try:
         os.unlink(name, dir_fd=directory)
         os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def discard_imported_face_model(root: Path, model: Path) -> None:
+    """Removes only an unneeded, generated model file from the private registry."""
+    if (model.parent != root / "models" / "faces"
+            or not _MODEL_FILENAME.fullmatch(model.name)):
+        raise ValueError("Ungültiger Modellpfad")
+    directory = _open_faces_directory(root)
+    try:
+        match = _MODEL_FILENAME.fullmatch(model.name)
+        assert match is not None
+        if any(_read_trust_record(directory, name)["file"] == model.name
+               for name in _trust_record_names(directory)):
+            raise ValueError("Registriertes Modell bleibt erhalten")
+        fd = os.open(model.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        try:
+            info = _private_file_info(fd, _MAX_FILE_BYTES)
+            if _read_private_at(directory, model.name, _MAX_FILE_BYTES,
+                                hash_only=True).hex() != match.group(2):
+                raise ValueError("Modellintegrität fehlgeschlagen")
+            current = os.stat(model.name, dir_fd=directory, follow_symlinks=False)
+            if (current.st_dev, current.st_ino, current.st_nlink) != (
+                    info.st_dev, info.st_ino, 1):
+                raise ValueError("Modell wurde ersetzt")
+            os.unlink(model.name, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(fd)
     finally:
         os.close(directory)
 

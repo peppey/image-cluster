@@ -19,7 +19,8 @@ CHILD = r"""<!doctype html><meta name="viewport" content="width=device-width, in
 <button id="nav-toggle"></button><div id="nav-links"></div><button id="logout"></button>
 <script>
 let calls = [];
-window.confirm = () => true;
+let confirmResult = true;
+window.confirm = () => confirmResult;
 window.fetch = async (path, opts = {}) => {
   const b = opts.body ? JSON.parse(opts.body) : null;
   calls.push({path, b});
@@ -29,7 +30,17 @@ window.fetch = async (path, opts = {}) => {
   if (path === "/api/sync/status") data = {running:false,state:"idle"};
   if (path.startsWith("/api/dialog/folder")) data = {path:"/chosen"};
   if (path === "/api/faces/models/import") data = {cancelled:true};
-  if (path === "/api/faces/settings") data = {enabled:!!window.faceBroken,yunet_available:false,sface_available:false};
+  if (path === "/api/faces/models/download/status") data = {state:"idle"};
+  if (path === "/api/faces/models/download" && b) data = {
+    state:"running",kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"};
+  if (path === "/api/faces/models/download/cancel") data = {
+    state:"cancelled",kind:"yunet",received:32768,total:232589,message:"Download abgebrochen"};
+  if (path === "/api/faces/settings") data = {enabled:!!window.faceBroken,yunet_available:false,sface_available:false,
+    download_models:{
+      yunet:{version:"2023mar",license:"MIT",size:232589,attribution:"YuNet, Copyright 2020 Shiqi Yu",
+        commit:"48b10fa505aeb51fbd127fc60a5c660040e823b7"},
+      sface:{version:"2021dec",license:"Apache-2.0",size:38696353,attribution:"SFace, contributed by Yaoyao Zhong",
+        commit:"48b10fa505aeb51fbd127fc60a5c660040e823b7"}}};
   if (path === "/api/people" && window.faceBroken)
     return {ok:false,status:400,json:async()=>({error:{message:"Bitte Modelle erneut importieren."}})};
   if (path === "/api/lan") data = {password_configured:false};
@@ -62,6 +73,23 @@ window.fetch = async (path, opts = {}) => {
   const sourceOverflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
   await views.settings(el);
   if (!el.textContent.includes("keine Thumbnails") || !el.textContent.includes("Modell")) throw Error("settings text");
+  if (!el.textContent.includes("Modelle herunterladen") || !el.textContent.includes("OpenCV Zoo commit") ||
+      !el.textContent.includes("Apache-2.0")) throw Error("download provenance missing");
+  if (calls.some(c => c.path === "/api/faces/models/download" && c.b)) throw Error("download without consent");
+  confirmResult = false;
+  await q("#face-yunet-download").onclick();
+  if (calls.some(c => c.path === "/api/faces/models/download" && c.b)) throw Error("download consent declined");
+  confirmResult = true;
+  await q("#face-yunet-download").onclick();
+  const download = calls.find(c => c.path === "/api/faces/models/download");
+  if (!download || JSON.stringify(download.b) !== JSON.stringify({kind:"yunet",consent:true}) ||
+      !q('[role="progressbar"]') || !q("#face-download-cancel")) throw Error("download progress contract");
+  await q("#face-download-cancel").onclick();
+  if (!calls.some(c => c.path === "/api/faces/models/download/cancel") ||
+      !el.textContent.includes("Erneut versuchen")) throw Error("download cancel/retry");
+  await q("#face-download-retry").onclick();
+  if (calls.filter(c => c.path === "/api/faces/models/download" && c.b).length !== 2)
+    throw Error("download retry missing");
   q("#shared-cache-path").value = " ";
   await q("#shared-cache-save").onclick();
   if (!calls.some(c => c.path === "/api/settings" && c.b?.shared_cache_path === "")) throw Error("cache clear");

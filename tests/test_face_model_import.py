@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +19,7 @@ from visual_atlas.api import create_app
 from visual_atlas.app import AppContext
 from visual_atlas.config import ConfigStore
 from visual_atlas.faces import (YuNetSFace, discover_face_models, import_face_model,
+                                download_face_model, face_model_download_info,
                                 pinned_face_model_sha256, register_face_model,
                                 selected_checksum_sha256)
 
@@ -80,6 +83,44 @@ def select(monkeypatch, path):
 
 def body(kind="yunet"):
     return {"kind": kind, "trusted": True}
+
+
+def stub_model_download(monkeypatch, data=b"yunet", *,
+                        kind="yunet", advertised_length=True, extra_chunks=()):
+    import visual_atlas.faces as faces
+
+    info = dict(faces._PINNED_FACE_DOWNLOADS[kind])
+    info.update(size=len(data), url=f"https://media.githubusercontent.com/test/{kind}.onnx")
+    monkeypatch.setitem(faces._PINNED_FACE_DOWNLOADS, kind, info)
+    monkeypatch.setitem(faces._PINNED_MODEL_SHA256[kind], info["filename"], sha(data))
+    events = {"request": None, "timeout": None}
+
+    class Response:
+        def __init__(self):
+            self.headers = ({"Content-Length": str(info["size"])}
+                            if advertised_length else {})
+            self.chunks = [data, *extra_chunks]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return info["url"]
+
+        def read(self, _size):
+            return self.chunks.pop(0) if self.chunks else b""
+
+    class Opener:
+        def open(self, request, timeout):
+            events["request"] = request
+            events["timeout"] = timeout
+            return Response()
+
+    monkeypatch.setattr(faces, "build_opener", lambda *args: Opener())
+    return events, info
 
 
 def test_verified_open_cv_zoo_lfs_pins():
@@ -872,3 +913,152 @@ def test_existing_configured_path_has_priority_over_discovery(
     ctx.config.face_yunet_path = legacy
     assert client.get("/api/faces/settings").json()["yunet_path"] == legacy
     assert ctx.config.face_yunet_path == legacy
+
+
+def test_pinned_download_manifest_matches_official_lfs_metadata():
+    manifest = face_model_download_info()
+    assert manifest["yunet"] == {
+        "filename": "face_detection_yunet_2023mar.onnx",
+        "version": "2023mar", "size": 232589, "license": "MIT",
+        "attribution": "YuNet, Copyright 2020 Shiqi Yu",
+        "commit": "48b10fa505aeb51fbd127fc60a5c660040e823b7",
+    }
+    assert manifest["sface"] == {
+        "filename": "face_recognition_sface_2021dec.onnx",
+        "version": "2021dec", "size": 38696353, "license": "Apache-2.0",
+        "attribution": "SFace, contributed by Yaoyao Zhong",
+        "commit": "48b10fa505aeb51fbd127fc60a5c660040e823b7",
+    }
+
+
+def test_download_streams_into_private_registry_and_checks_pinned_digest(
+        private_root, monkeypatch, cv2_mock):
+    events, _info = stub_model_download(monkeypatch)
+    progress = []
+    target = download_face_model(
+        private_root, "yunet", cancelled=threading.Event(),
+        progress=lambda received, total: progress.append((received, total)))
+    assert target.read_bytes() == b"yunet"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert target.parent.stat().st_mode & 0o777 == 0o700
+    assert progress == [(0, 5), (5, 5)]
+    assert events["request"].data is None
+    assert events["request"].get_header("Accept-encoding") == "identity"
+    assert events["timeout"] == 10
+    assert not list(target.parent.glob(".face-download-*"))
+    assert discover_face_models(private_root)["yunet"] is None
+
+
+def test_download_digest_size_and_model_type_failures_clean_temporary_files(
+        private_root, monkeypatch, cv2_mock):
+    import visual_atlas.faces as faces
+
+    _events, info = stub_model_download(monkeypatch)
+    monkeypatch.setitem(faces._PINNED_MODEL_SHA256["yunet"], info["filename"], sha(b"other"))
+    with pytest.raises(ValueError):
+        download_face_model(private_root, "yunet", cancelled=threading.Event(),
+                            progress=lambda *_: None)
+    directory = private_root / "models" / "faces"
+    assert not list(directory.glob(".face-download-*"))
+    assert not list(directory.glob("yunet-*.onnx"))
+
+    stub_model_download(monkeypatch, extra_chunks=(b"!",))
+    with pytest.raises(ValueError):
+        download_face_model(private_root, "yunet", cancelled=threading.Event(),
+                            progress=lambda *_: None)
+    assert not list(directory.glob(".face-download-*"))
+
+    stub_model_download(monkeypatch, data=b"sface")
+    with pytest.raises(ValueError):
+        download_face_model(private_root, "yunet", cancelled=threading.Event(),
+                            progress=lambda *_: None)
+    assert not list(directory.glob(".face-download-*"))
+
+
+def test_download_timeout_and_cancel_remove_partial_files(private_root, monkeypatch, cv2_mock):
+    import visual_atlas.faces as faces
+
+    stub_model_download(monkeypatch)
+
+    class TimeoutOpener:
+        def open(self, *_args, **_kwargs):
+            raise TimeoutError
+
+    monkeypatch.setattr(faces, "build_opener", lambda *_args: TimeoutOpener())
+    with pytest.raises(TimeoutError):
+        download_face_model(private_root, "yunet", cancelled=threading.Event(),
+                            progress=lambda *_: None)
+    directory = private_root / "models" / "faces"
+    assert not list(directory.glob(".face-download-*.part"))
+
+    cancelled = threading.Event()
+
+    class CancelResponse:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return faces._PINNED_FACE_DOWNLOADS["yunet"]["url"]
+
+        def read(self, _size):
+            cancelled.set()
+            return b"yunet"
+
+    class CancelOpener:
+        def open(self, *_args, **_kwargs):
+            return CancelResponse()
+
+    monkeypatch.setattr(faces, "build_opener", lambda *_args: CancelOpener())
+    with pytest.raises(faces.FaceModelDownloadCancelled):
+        download_face_model(private_root, "yunet", cancelled=cancelled,
+                            progress=lambda *_: None)
+    assert not list(directory.glob(".face-download-*.part"))
+
+
+def test_download_refuses_all_redirects():
+    from visual_atlas.faces import _RejectRedirects
+
+    assert _RejectRedirects().redirect_request(
+        None, None, 302, "Found", {}, "https://attacker.invalid/model.onnx") is None
+
+
+def test_download_api_requires_consent_preserves_models_and_never_activates(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    source = tmp_path / "existing-yunet.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    existing_yunet = ctx.config.face_yunet_path
+    events, _info = stub_model_download(monkeypatch, b"sface", kind="sface")
+    assert client.post("/api/faces/models/download",
+                       json={"kind": "sface", "consent": False}).status_code == 400
+    assert client.post("/api/faces/models/download",
+                       json={"kind": "sface", "consent": True, "url": "https://bad"}).status_code == 422
+    assert client.post("/api/faces/models/download",
+                       json={"kind": "yunet", "consent": True}).status_code == 409
+    assert events["request"] is None
+
+    started = client.post("/api/faces/models/download",
+                          json={"kind": "sface", "consent": True})
+    assert started.status_code == 200
+    assert started.headers["cache-control"] == "no-store"
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        status = client.get("/api/faces/models/download/status")
+        assert status.headers["cache-control"] == "no-store"
+        if status.json()["state"] not in ("running", "cancelling"):
+            break
+        time.sleep(0.01)
+    assert status.json()["state"] == "completed"
+    assert ctx.config.face_yunet_path == existing_yunet
+    assert ctx.config.face_enabled is False
+    assert events["request"].data is None
+    assert not events["request"].has_header("Cookie")
+    assert not events["request"].has_header("Authorization")
+    assert client.get("/api/faces/settings").json()["sface_available"] is True
