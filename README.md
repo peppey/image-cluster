@@ -28,7 +28,7 @@ pip install -e '.[clip]'         # + CLIP/SigLIP (torch + open_clip) für semant
 pip install -e '.[faces]'        # optional: lokale Gesichtserkennung mit OpenCV
 ```
 
-Die Basisinstallation fordert Pillow ≥13.0.0; das optionale `clip`-Extra fordert PyTorch ≥2.10.0.
+Die Basisinstallation fordert Pillow ≥13.0.0; das optionale `clip`-Extra fordert PyTorch ≥2.13.0.
 Nur CPU, spart Platz: vorab `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
 Für GPU (CUDA/Apple MPS) die passende torch-Variante installieren und in den Einstellungen „Gerät“ wählen
 (`auto` erkennt CUDA/MPS, sonst CPU).
@@ -249,12 +249,14 @@ JavaScript-Syntax und führt die bestehenden UI-Tests aus. Es gibt keinen konfig
 oder Type-Checker. Es werden weder Modelle noch private Bilder, NAS oder Secrets benötigt.
 Ein Release-Build findet hier nicht statt.
 
-Die Installation folgt `pip install -e '.[dev]'`; mangels Lockfile sind Versionen und
-Transitiv-Abhängigkeiten nicht reproduzierbar festgeschrieben. Der fail-closed `pip-audit`
-prüft die tatsächlich unter Linux/Python 3.11 und 3.12 aufgelösten Basis-, Dev-, Face-, CLIP-
-und Build-Abhängigkeiten inklusive transitiver Pakete. Das Desktop-Extra ist auf Linux per
-Plattformmarker ausgeschlossen; macOS/Windows installieren es im Testjob. Andere
-Plattformauflösungen bleiben von diesem Audit unberührt.
+Die Testjobs installieren `.[dev,faces]` auf Linux/Python 3.11–3.14 und macOS/Python 3.12;
+Windows führt den API-/UI-Smoke-Test aus. Der fail-closed Dependency-Audit installiert und
+prüft alle Extras (`dev,faces,clip,build,desktop`) unter Linux/Python 3.11–3.14 sowie
+macOS- und Windows/Python 3.12. Plattformmarker schließen das Desktop-Extra auf Linux aus.
+Für offizielle PyTorch-CPU-Wheels wird das lokale `+cpu`-Build-Suffix nur für den
+Advisory-Abgleich auf die zugrunde liegende PyTorch-Version normalisiert; `pip-audit --strict`
+schlägt bei übersprungenen Abhängigkeiten fehl. Mangels Lockfile sind Versionen und
+Transitiv-Abhängigkeiten nicht reproduzierbar festgeschrieben.
 Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secret-Scan prüft
 getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
 sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
@@ -295,9 +297,13 @@ Commit `f1d7ae1` (PR #10641) enthalten, aber noch nicht als stabile Version ver�
 Es wird weder eine Advisory-Ausnahme hinzugefügt noch ein ungeprüfter Git-Snapshot verwendet;
 der Security-Gate bleibt deshalb für diesen bekannten Befund rot.
 
-Das `clip`-Extra verlangt PyTorch ≥2.10.0, die veröffentlichte Korrektur für die
-PyTorch-Schwachstelle bei nicht vertrauenswürdigen Checkpoints. CPU-Wheels werden auf Linux und
-Windows vom offiziellen PyTorch-CPU-Index installiert; macOS verwendet die reguläre PyPI-Ausgabe.
+Das `clip`-Extra verlangt PyTorch ≥2.13.0, die veröffentlichte Korrektur für GHSA-rrmf-rvhw-rf47
+(torch.jit.script-Speicherkorruption bis einschließlich 2.12.1). `pip-audit` meldet außerdem
+PYSEC-2026-139 / CVE-2026-4538 für torch 2.10.0; bei 2.13.0 und 2.16.0 meldet es keine
+PyTorch-Advisories. Fotoatlas ruft `torch.jit.script` selbst nicht auf; die Mindestversion
+verhindert dennoch die Installation der bekannten betroffenen Releases. CPU-Wheels werden auf
+Linux und Windows vom offiziellen PyTorch-CPU-Index installiert; macOS verwendet die reguläre
+PyPI-Ausgabe.
 
 Die konkrete CVE benötigt eine `ImageMath`-Division oder -Modulooperation auf einem
 `I`-Bild mit dem Sonderfall `INT32_MIN / -1` beziehungsweise `% -1`. Fotoatlas verwendet
