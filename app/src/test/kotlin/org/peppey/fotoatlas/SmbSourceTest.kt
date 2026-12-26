@@ -3,6 +3,7 @@ package org.peppey.fotoatlas
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class SmbSourceTest {
     @Test
@@ -78,5 +79,15 @@ class SmbSourceTest {
         val source = SmbSource.parse(uri)
         assertEquals("Example Domain", source.domain)
         assertEquals("alice&bob", source.username)
+    }
+
+    @Test
+    fun smbReadLimitRemains256MibAndRejectsReadsPastTheConfiguredLimit() {
+        assertEquals(256L * 1024 * 1024, SmbSource.MAX_READ_BYTES)
+        val guarded = BoundedSmbInputStream(ByteArrayInputStream(byteArrayOf(1, 2, 3)), maxBytes = 2)
+        val buffer = ByteArray(2)
+
+        assertEquals(2, guarded.read(buffer))
+        assertTrue(runCatching { guarded.read() }.isFailure)
     }
 }

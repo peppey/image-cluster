@@ -31,6 +31,8 @@ internal data class SmbSource(
         get() = "smb://${host.lowercase()}:$port/$share${if (rootPath.isEmpty()) "" else "/$rootPath"}"
 
     companion object {
+        const val MAX_READ_BYTES = 256L * 1024 * 1024
+
         fun parse(sourceUri: String): SmbSource {
             val uri = URI(sourceUri)
             require(uri.scheme.equals("smb", ignoreCase = true))
@@ -136,31 +138,11 @@ internal data class SmbSource(
                 EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
             ) as File
             val establishedSession = session!!
-            return object : InputStream() {
-                private val source = file.getInputStream()
-                private var bytesRead = 0L
-                override fun read(): Int {
-                    val value = source.read()
-                    if (value >= 0) {
-                        bytesRead++
-                        require(bytesRead <= MAX_READ_BYTES) { "SMB file exceeds read limit" }
-                    }
-                    return value
-                }
-                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                    val count = source.read(buffer, offset, length)
-                    if (count > 0) {
-                        bytesRead += count
-                        require(bytesRead <= MAX_READ_BYTES) { "SMB file exceeds read limit" }
-                    }
-                    return count
-                }
-                override fun close() {
-                    runCatching { source.close() }
-                    runCatching { establishedSession.close() }
-                    runCatching { connection.close(true) }
-                    client.close()
-                }
+            val source = file.getInputStream()
+            return BoundedSmbInputStream(source, MAX_READ_BYTES) {
+                runCatching { establishedSession.close() }
+                runCatching { connection.close(true) }
+                client.close()
             }
         } catch (failure: Exception) {
             runCatching { session?.close() }
@@ -288,13 +270,45 @@ internal data class SmbSource(
             else -> ""
         }
 
-    companion object {
-        const val MAX_READ_BYTES = 256L * 1024 * 1024
-    }
 }
 
 internal data class SmbCredentials(val password: CharArray) {
     fun clear() {
         password.fill('\u0000')
+    }
+}
+
+internal class BoundedSmbInputStream(
+    private val source: InputStream,
+    private val maxBytes: Long = SmbSource.MAX_READ_BYTES,
+    private val onClose: () -> Unit = {},
+) : InputStream() {
+    private var bytesRead = 0L
+
+    override fun read(): Int {
+        val value = source.read()
+        if (value >= 0) account(1)
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val count = source.read(buffer, offset, length)
+        if (count > 0) account(count.toLong())
+        return count
+    }
+
+    override fun close() {
+        try {
+            source.close()
+        } finally {
+            onClose()
+        }
+    }
+
+    private fun account(count: Long) {
+        require(maxBytes >= 0 && count <= maxBytes - bytesRead) {
+            "SMB file exceeds read limit"
+        }
+        bytesRead += count
     }
 }
