@@ -227,7 +227,18 @@ views.clusters = async (el) => {
       <div class="filters"><label>Aufnahmejahr <select id="cluster-year"><option value="">Alle</option>
         ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
         <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
-        </select></label>        <span class="muted">${data.cluster_total} Inseln · ${data.outlier_count} Ausreißer</span></div>
+        </select></label>
+        ${sessionInfo.admin ? `<div class="cluster-threshold"><span>Ausreißer-Zuordnung</span>
+          <span class="small muted">großzügiger</span>
+          <input id="cluster-threshold" type="range" min="0.80" max="0.98" step="0.01"
+            value="${data.assignment_threshold ?? 0.92}" ${data.assignment_threshold === null ? "disabled" : ""}>
+          <span class="small muted">strenger</span>
+          <output id="cluster-threshold-value">${data.assignment_threshold === null ? "Nur DBSCAN" : Number(data.assignment_threshold).toFixed(2)}</output>
+          <label class="small"><input id="cluster-dbscan-only" type="checkbox" ${data.assignment_threshold === null ? "checked" : ""}> Nur DBSCAN</label>
+          <button class="secondary" id="cluster-threshold-reset">Standardwert zurücksetzen</button>
+        </div>` : ""}
+        <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
+          ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span></div>
       ${data.clusters.length || data.outlier_count ? `<div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
         aria-label="Interaktive Karte semantischer Cluster" viewBox="0 0 10 7" preserveAspectRatio="xMidYMid meet"></svg>
         <div class="cluster-selectors">${data.clusters.map((c, i) => `<button class="secondary"
@@ -238,9 +249,36 @@ views.clusters = async (el) => {
         <button class="secondary" id="cluster-reset">Ansicht zurücksetzen</button>
         <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span></div></div>`
         : `<div class="empty">Noch keine gruppierbaren semantischen Embeddings vorhanden.</div>`}
-      <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
+      <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Nicht zugeordnete Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
       <section id="cluster-detail"></section>`;
     $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
+    const threshold = $("#cluster-threshold"), dbscanOnly = $("#cluster-dbscan-only");
+    if (threshold && dbscanOnly) {
+      const applyThreshold = guard(async value => {
+        await api("/clusters/recalculate", { method: "POST", body: { assignment_threshold: value } });
+        toast("Cluster-Zuordnung aktualisiert."); loadMap(0);
+      });
+      let thresholdTimer;
+      const scheduleThreshold = value => {
+        clearTimeout(thresholdTimer);
+        thresholdTimer = setTimeout(() => applyThreshold(value), 600);
+      };
+      threshold.oninput = () => {
+        $("#cluster-threshold-value").textContent = Number(threshold.value).toFixed(2);
+        if (!dbscanOnly.checked) scheduleThreshold(Number(threshold.value));
+      };
+      dbscanOnly.onchange = () => {
+        threshold.disabled = dbscanOnly.checked;
+        scheduleThreshold(dbscanOnly.checked ? null : Number(threshold.value));
+      };
+      $("#cluster-threshold-reset").onclick = () => {
+        dbscanOnly.checked = false;
+        threshold.disabled = false;
+        threshold.value = "0.92";
+        $("#cluster-threshold-value").textContent = "0.92";
+        scheduleThreshold(0.92);
+      };
+    }
     const rebuild = $("#cluster-rebuild");
     if (rebuild) rebuild.onclick = guard(async () => {
         await api("/clusters/recalculate", { method: "POST" });

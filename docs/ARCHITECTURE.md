@@ -69,15 +69,20 @@ unangetastet, bei Fehler wird nur Neu-Angelegtes entfernt und die App läuft am 
 berechnet blockweise die Kosinus-Nachbarschaften und führt deterministisches DBSCAN aus (Ähnlichkeit ≥ 0,72;
 mindestens drei Bilder inklusive des Bildes selbst, bei höchstens vier Bildern zwei). Zur Begrenzung des
 Graphspeichers werden bei mehr als 64 Schwellen-Nachbarn pro Bild die 64 ähnlichsten Kanten behalten. Kleine
-Gruppen erhalten damit einen definierten Fallback; nicht zugeordnete Bilder bleiben Ausreißer. Innerhalb einer
-Gruppe werden die ersten beiden PCA-Achsen mit deterministischem Vorzeichen genutzt und die Punkte auf eine
-kompakte Kreisregion skaliert. Die Cluster-Prototypen (normalisierte Mittelvektoren) werden bis zu 512 Inseln
+Gruppen erhalten damit einen definierten Fallback. Nach dem unveränderten DBSCAN werden ursprüngliche
+Ausreißer einmalig anhand der normalisierten Mittelwert-Prototypen der Kernmitglieder bewertet. Die Prototypen
+bleiben eingefroren; bei mehreren Clustern muss der beste Treffer den zweitbesten um mindestens 0,03
+übertreffen. Standardmäßig gilt eine Mindest-Kosinusähnlichkeit von 0,92; die lokale Clusterseite erlaubt eine
+persistierte Anpassung zwischen 0,80 und 0,98 sowie „Nur DBSCAN“. Ohne Kerncluster findet keine Zuordnung statt.
+Innerhalb einer Gruppe werden die ersten beiden PCA-Achsen mit deterministischem Vorzeichen genutzt und die Punkte auf eine
+kompakte Kreisregion skaliert. Die Kerncluster-Prototypen (normalisierte Mittelvektoren) werden bis zu 512 Inseln
 per klassischem MDS, darüber per PCA in 2D projiziert; Inselkreise werden anschließend deterministisch und ohne
 Überlappung gepackt.
 
 `cluster_layouts` speichert Fingerprint, Modellzusammenfassung und Berechnungszeit; `cluster_points` speichert
-pro Modell und Bild Cluster-ID und Koordinate. Der Fingerprint umfasst Layout-Algorithmusversion,
-Modellschlüssel/-version, Bild-IDs und Vektorinhalt. Neue, geänderte oder entfernte Embeddings invalidieren
+pro Modell und Bild Cluster-ID, Koordinate und Kern-/Nachzuordnungsstatus. Der Fingerprint umfasst
+Layout-Algorithmusversion, Modellschlüssel/-version, Bild-IDs, Vektorinhalt und Zuordnungsparameter. Neue,
+geänderte oder entfernte Embeddings sowie eine geänderte Schwelle invalidieren
 damit den Cache, ohne die bestehende inkrementelle Synchronisation zu verändern. Unveränderte Gruppen behalten
 ihre gespeicherten Zentren möglichst bei. Jahresfilter fragen nur die persistierte Karte ab und berechnen
 keine neue Projektion. Die API liefert höchstens 100 Inseln je Seite, lokale Punktstichproben und wenige

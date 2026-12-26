@@ -12,7 +12,7 @@ from typing import Iterable, Iterator, Sequence
 
 import numpy as np
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS cluster_points (
     cluster_id TEXT,
     x          REAL,
     y          REAL,
+    assigned   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (model_id, image_id)
 );
 CREATE INDEX IF NOT EXISTS idx_cluster_points_group ON cluster_points(model_id, cluster_id);
@@ -110,6 +111,11 @@ class Database:
         self._conns: list[sqlite3.Connection] = []
         self._lock = threading.Lock()
         self.conn().executescript(SCHEMA)
+        columns = {row["name"] for row in self.conn().execute("PRAGMA table_info(cluster_points)")}
+        if "assigned" not in columns:
+            self.conn().execute(
+                "ALTER TABLE cluster_points ADD COLUMN assigned INTEGER NOT NULL DEFAULT 0"
+            )
         self.conn().execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
@@ -407,7 +413,7 @@ class Repository:
         ).fetchone()
 
     def store_cluster_layout(self, model_id: str, fingerprint: str, clusters: list[dict],
-                             points: dict[int, tuple[str | None, float | None, float | None]]) -> None:
+                             points: dict[int, tuple[str | None, float | None, float | None, bool]]) -> None:
         summary = [{k: v for k, v in cluster.items() if k != "member_ids"} for cluster in clusters]
         with self.db.tx() as c:
             c.execute(
@@ -419,9 +425,10 @@ class Repository:
             )
             c.execute("DELETE FROM cluster_points WHERE model_id=?", (model_id,))
             c.executemany(
-                "INSERT INTO cluster_points(model_id, image_id, cluster_id, x, y) VALUES (?, ?, ?, ?, ?)",
-                [(model_id, image_id, cluster_id, x, y)
-                 for image_id, (cluster_id, x, y) in points.items()],
+                "INSERT INTO cluster_points(model_id, image_id, cluster_id, x, y, assigned) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [(model_id, image_id, cluster_id, x, y, int(assigned))
+                 for image_id, (cluster_id, x, y, assigned) in points.items()],
             )
 
     def query_cluster_images(self, model_id: str, cluster_id: str, *, offset: int = 0, limit: int = 100,
@@ -459,6 +466,30 @@ class Repository:
                              year_to: int | None = None,
                              unknown_year: bool | None = None) -> dict[str, int]:
         where, args = ["cp.model_id=?", "cp.cluster_id IS NOT NULL", "i.status='available'"], [model_id]
+        if year_from is not None:
+            where.append("i.taken_year>=?")
+            args.append(year_from)
+        if year_to is not None:
+            where.append("i.taken_year<=?")
+            args.append(year_to)
+        if unknown_year is True:
+            where.append("i.taken_year IS NULL")
+        elif unknown_year is False:
+            where.append("i.taken_year IS NOT NULL")
+        rows = self.db.conn().execute(
+            f"""SELECT cp.cluster_id, COUNT(*) FROM cluster_points cp
+                JOIN images i ON i.id=cp.image_id WHERE {' AND '.join(where)}
+                GROUP BY cp.cluster_id""",
+            args,
+        ).fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    def cluster_assignment_counts(self, model_id: str, *, year_from: int | None = None,
+                                 year_to: int | None = None,
+                                 unknown_year: bool | None = None) -> dict[str, int]:
+        where = ["cp.model_id=?", "cp.cluster_id IS NOT NULL", "cp.assigned=1",
+                 "i.status='available'"]
+        args: list = [model_id]
         if year_from is not None:
             where.append("i.taken_year>=?")
             args.append(year_from)
