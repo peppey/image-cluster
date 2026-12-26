@@ -1,4 +1,5 @@
 from pathlib import Path
+import struct
 
 from visual_atlas.db import Database
 from visual_atlas.faces import discover_face_models
@@ -7,28 +8,29 @@ from visual_atlas.shared_cache import SharedCache, normalized_relative_path
 
 def test_shared_cache_is_atomic_read_only_and_model_specific(tmp_path):
     cache = SharedCache(tmp_path / "cache", writer=True)
+    model_hash, preprocessing, file_hash = "a" * 64, "b" * 64, "c" * 64
+    vector = struct.pack("<4f", 1, 0, 0, 0)
     cache.put_embedding(
-        "open_clip:model:v1", "sha256:model", "rgb-224", 4,
-        "nas-source-1", "familie/a.jpg", "sha256:file",
-        bytes(range(16)),
+        "open_clip:model:v1", model_hash, preprocessing, "v1", 4,
+        "nas-source-1", "familie/a.jpg", file_hash, vector,
     )
     assert cache.get_embedding(
-        "open_clip:model:v1", "sha256:model", "nas-source-1",
-        "familie/a.jpg", "sha256:file", 4,
-    ) == bytes(range(16))
+        "open_clip:model:v1", model_hash, preprocessing, "v1", "nas-source-1",
+        "familie/a.jpg", file_hash, 4,
+    ) == vector
     assert cache.get_embedding(
-        "open_clip:model:v2", "sha256:model", "nas-source-1",
-        "familie/a.jpg", "sha256:file", 4,
+        "open_clip:model:v2", model_hash, preprocessing, "v1", "nas-source-1",
+        "familie/a.jpg", file_hash, 4,
     ) is None
     cache = SharedCache(tmp_path / "cache", writer=False)
     assert cache.get_embedding(
-        "open_clip:model:v1", "sha256:model", "nas-source-1",
-        "familie/a.jpg", "sha256:file", 4,
-    ) == bytes(range(16))
+        "open_clip:model:v1", model_hash, preprocessing, "v1", "nas-source-1",
+        "familie/a.jpg", file_hash, 4,
+    ) == vector
     try:
         cache.put_embedding(
-            "open_clip:model:v1", "sha256:model", "rgb-224", 4,
-            "nas-source-1", "familie/a.jpg", "sha256:file", bytes(range(16)),
+            "open_clip:model:v1", model_hash, preprocessing, "v1", 4,
+            "nas-source-1", "familie/a.jpg", file_hash, vector,
         )
     except PermissionError:
         pass
@@ -49,7 +51,7 @@ def test_shared_cache_rejects_path_traversal(tmp_path):
         raise AssertionError("path outside the source was accepted")
 
 
-def test_face_model_auto_discovery_is_local_and_name_based(tmp_path):
+def test_face_model_auto_discovery_does_not_trust_names(tmp_path):
     faces = tmp_path / "models" / "faces"
     faces.mkdir(parents=True)
     yunet = faces / "face_detection_yunet.onnx"
@@ -58,8 +60,7 @@ def test_face_model_auto_discovery_is_local_and_name_based(tmp_path):
     sface.write_bytes(b"synthetic")
     (faces / "other.onnx").write_bytes(b"ignored")
     result = discover_face_models(tmp_path)
-    assert result["yunet"] == str(yunet.resolve())
-    assert result["sface"] == str(sface.resolve())
+    assert result == {"yunet": None, "sface": None}
 
 
 def test_existing_source_is_migrated_local_and_shared_source_is_explicit(tmp_path):

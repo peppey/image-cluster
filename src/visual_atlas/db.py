@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 import json
+import re
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
 import numpy as np
+
+from .errors import AtlasError
 
 SCHEMA_VERSION = 5
 
@@ -213,7 +216,15 @@ class Repository:
         if source_type not in ("local", "shared", "nas"):
             raise ValueError("Unbekannter Quellentyp")
         stable_id = source_id or str(uuid.uuid4())
+        if source_type in ("shared", "nas") and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", stable_id):
+            raise AtlasError("Die gemeinsame Kennung darf nur Buchstaben, Zahlen, - und _ "
+                             "enthalten (maximal 64 Zeichen).")
         with self.db.tx() as c:
+            if source_type in ("shared", "nas") and c.execute(
+                "SELECT 1 FROM sources WHERE source_type IN ('shared', 'nas') AND source_id=?",
+                (stable_id,),
+            ).fetchone():
+                raise AtlasError("Diese gemeinsame Kennung wird bereits für eine andere Quelle verwendet.")
             return c.execute(
                 "INSERT INTO sources(path, added_at, source_type, source_id) "
                 "VALUES (?, ?, ?, ?)",

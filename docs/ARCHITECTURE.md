@@ -104,12 +104,42 @@ Quelle muss ausdrücklich als `shared`/`nas` angelegt werden. NAS-Originale werd
 
 Der gemeinsame Cache ist optional und standardmäßig schreibgeschützt. Ein einzelnes Gerät kann ihn explizit
 als Writer setzen. Das dateibasierte Format heißt `fotoatlas.shared-cache`, Version 1. `manifest.json`
-enthält ausschließlich stabile Quell-ID, normalisierten relativen Pfad, Datei-SHA-256, Modell-ID/-Hash,
-Preprocessing-ID und Dimensionszahl. Embeddings liegen als inhaltsadressierte Objekte unter `objects/`.
-Ein Leser kombiniert einen Eintrag nur bei identischem Datei- und Modell-/Preprocessing-/Dimensions-Hash.
-Abwesenheit, beschädigte Objekte, abgebrochene Dateien und veraltete Bilder werden ignoriert oder neu
-erstellt; keine Originaldateien werden verändert. Gesichtsvektoren, Namen, Clusterlayouts und absolute
-Gerätepfade werden niemals in den gemeinsamen Cache geschrieben.
+enthält stabile Quell-ID, normalisierten relativen Pfad, Datei-SHA-256, Modell-ID/-Hash, Modellversion,
+Preprocessing-ID und Dimensionszahl. Embeddings liegen als inhaltsadressierte Float32-Objekte unter
+`objects/`; Vorschaubilder werden derzeit nicht geteilt. Nur kompatible Einträge werden übernommen.
+Bei fehlendem oder beschädigtem Cache wird lokal gerechnet; Originaldateien bleiben unverändert.
+Gesichtsvektoren, Personennamen, Clusterlayouts und absolute Gerätepfade werden nicht geschrieben.
+Die relativen Namen gemeinsamer Bilder sind für Leser des Caches sichtbar. Die enthaltenen Hashes
+belegen keine Authentizität: Der Cache muss durch NAS-Zugriffsrechte vor fremden Schreibern geschützt sein.
+
+Ein Manifest-Eintrag hat beispielsweise die folgende Struktur (die angegebenen Hash-Platzhalter
+stehen für jeweils 64 kleingeschriebene Hexzeichen):
+
+```json
+{
+  "source_id": "familienarchiv",
+  "relative_path": "2024/ausflug.jpg",
+  "file_sha256": "<SHA-256 der Originaldatei>",
+  "model_id": "builtin-color",
+  "model_hash": "<SHA-256 der Modellidentität>",
+  "model_version": "1",
+  "preprocessing": "<SHA-256 der Vorverarbeitung>",
+  "dimensions": 192,
+  "object": "<SHA-256 des Vektorobjekts>",
+  "object_sha256": "<derselbe SHA-256 des Vektorobjekts>"
+}
+```
+
+Der Eintragsschlüssel ist SHA-256 eines kompakten ASCII-JSON-Arrays aus `source_id`,
+`relative_path`, `file_sha256`, `model_id`, `model_hash`, `preprocessing`, `model_version`
+und `dimensions` in dieser Reihenfolge (`ensure_ascii=true`, ohne Leerzeichen). Das Objekt liegt
+unter `objects/<erste zwei Hashzeichen>/<object>.f32` und besteht aus `dimensions` IEEE-754-Float32
+in Little-Endian-Reihenfolge. Leser prüfen sämtliche Felder, Hashes, Dateigröße und endliche,
+normalisierte Vektoren; ein nicht passender Eintrag ist ein Cache-Miss. Schreibberechtigte Geräte
+müssen exklusiv koordiniert werden. Eine verwaiste Schreibsperre nach einem Absturz wird nicht
+automatisch aufgehoben; vor dem manuellen Entfernen muss sichergestellt sein, dass kein Writer läuft.
+Defekte oder verwaiste Daten sind kein Anlass, Originale zu löschen. Fehlen die benötigten sicheren
+Dateisystemoperationen, wird der Cache nicht verwendet und lokal gerechnet.
 
 ## Sicherheit
 

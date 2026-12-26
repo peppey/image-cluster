@@ -1,7 +1,11 @@
 """CLIP/SigLIP über open_clip (optional: pip install 'visual-atlas[clip]'). Läuft komplett lokal."""
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
 import logging
+import enum
 from pathlib import Path
 from typing import Sequence
 from urllib.parse import urlparse
@@ -73,6 +77,55 @@ class OpenClipEmbedder(ImageEmbedder):
         with torch.no_grad():
             self._dim = int(model.encode_image(
                 preprocess(Image.new("RGB", (64, 64))).unsqueeze(0).to(self._device)).shape[-1])
+
+    def shared_cache_identity(self) -> dict[str, str] | None:
+        """Fingerprint loaded weights and the exact deterministic image transform."""
+        if self._model is None or self._preprocess is None or not self._version or self._version == "unbekannt":
+            return None
+        try:
+            digest = hashlib.sha256()
+            digest.update(inspect.getsource(type(self).embed_images).encode("utf-8"))
+            digest.update(inspect.getsource(l2_normalize).encode("utf-8"))
+            import torch
+            digest.update(str(torch.__version__).encode("ascii"))
+            for name, tensor in sorted(self._model.state_dict().items()):
+                value = tensor.detach().cpu().contiguous()
+                digest.update(name.encode("utf-8"))
+                digest.update(str(value.dtype).encode("ascii"))
+                digest.update(json.dumps(list(value.shape), separators=(",", ":")).encode("ascii"))
+                digest.update(value.numpy().tobytes())
+            model_hash = digest.hexdigest()
+
+            def encode_transform(value):
+                if isinstance(value, enum.Enum):
+                    return {"enum": f"{type(value).__module__}.{type(value).__qualname__}",
+                            "name": value.name, "value": encode_transform(value.value)}
+                if value is None or isinstance(value, (str, int, float, bool)):
+                    return value
+                if isinstance(value, (list, tuple)):
+                    return [encode_transform(item) for item in value]
+                if isinstance(value, dict):
+                    return {str(key): encode_transform(item)
+                            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))}
+                if hasattr(value, "__dict__"):
+                    fields = {}
+                    for key, item in sorted(vars(value).items()):
+                        if key.startswith("_") and key not in ("_transforms",):
+                            continue
+                        fields[key] = encode_transform(item)
+                    return {"type": f"{type(value).__module__}.{type(value).__qualname__}",
+                            "fields": fields}
+                raise TypeError("Preprocessing kann nicht stabil serialisiert werden")
+
+            raw_preprocess = json.dumps(encode_transform(self._preprocess), sort_keys=True,
+                                        separators=(",", ":"), allow_nan=False)
+            return {
+                "model_hash": model_hash,
+                "preprocessing": hashlib.sha256(raw_preprocess.encode("utf-8")).hexdigest(),
+            }
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            # Unknown tensor/transform representation is not safe for sharing.
+            return None
 
     def load_offline(self) -> None:
         """Lädt nur bereits lokal vorhandene Gewichte und einen lokalen Tokenizer."""

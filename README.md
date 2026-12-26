@@ -89,13 +89,17 @@ Für die optionale Funktion werden das Extra `faces` und zwei **lokal vorhandene
 und SFace benötigt. Visual Atlas liefert keine Gesichtsmodellgewichte mit und lädt keine herunter. Die Dateien
 müssen ausdrücklich in den lokalen Einstellungen gewählt und die Erkennung aktiviert werden; anschließend
 werden Bilder bei der Synchronisation lokal verarbeitet.
-Bereits in den app-eigenen Ordnern `models/faces` bzw. `models` abgelegte YuNet/SFace-Dateien werden
-automatisch erkannt. Die Einstellungen bieten außerdem eine native Datei-Auswahl zum Import; der
-gewählte Import wird atomar in den privaten Modellordner kopiert. Es werden keine Gewichte automatisch
-heruntergeladen oder Pfade zwingend manuell eingegeben.
+Der Import erfolgt über die native Dateiauswahl in den privaten Modellordner. Geben Sie die erwartete
+SHA-256-Prüfsumme aus einer unabhängig geprüften, vertrauenswürdigen Quelle an; die Anwendung prüft
+Prüfsumme und Modell-Schnittstelle vor der Übernahme. Eine Prüfsumme allein belegt weder Herkunft
+noch Lizenz. Zuvor ausdrücklich importierte und privat registrierte Modelle können nach erneuter
+Prüfung automatisch erkannt werden; fremde ONNX-Dateien werden nicht allein anhand ihres Namens
+übernommen. Ältere, nicht registrierte Modelleinstellungen bleiben erhalten, müssen aber vor der
+Aktivierung erneut vertrauenswürdig importiert werden. Es werden keine Gewichte automatisch heruntergeladen.
 Der Datenordner muss unter Unix dem aktuellen Benutzer gehören und für andere Benutzer gesperrt sein;
-vorhandene Rechte werden nicht automatisch geändert. Unter Windows ist die Funktion derzeit nicht
-verfügbar, da die Zugriffsrechte dort noch nicht geprüft werden können.
+vorhandene Rechte werden nicht automatisch geändert. Der abgesicherte Import benötigt derzeit Linux
+mit `/proc/self/fd`. Unter Windows ist die Gesichtsfunktion nicht verfügbar, da die Zugriffsrechte dort
+noch nicht geprüft werden können.
 
 Für selbst beschaffte Gewichte sind Herkunft, Integrität, Lizenz und gegebenenfalls kommerzielle Nutzbarkeit
 vorher selbst zu prüfen. Dieses Projekt kann keine Lizenz oder kommerzielle Nutzbarkeit beliebiger Dateien
@@ -134,11 +138,19 @@ auf jedem Gerät lokal. Bestehende Quellen werden beim Upgrade als lokale Quelle
 Ordner müssen ausdrücklich als gemeinsame Quelle angelegt werden. NAS-Originale werden nur gelesen.
 
 Ein optionaler gemeinsamer Cache kann auf einer NAS-Freigabe liegen, ist aber standardmäßig read-only.
-Nur ein ausdrücklich als Writer eingestelltes Gerät darf ihn beschreiben. Das Format
-`fotoatlas.shared-cache` Version 1 enthält relative Quellpfade, stabile Quell-ID, Datei-SHA-256,
-Modell-/Preprocessing-/Dimensions-ID und inhaltsadressierte Embedding-/Thumbnail-Objekte. Nur
-vollständig kompatible Einträge werden wiederverwendet. Gesichter, Namen und Clusterlayouts bleiben
-ausgeschlossen; private Gerätedaten verlassen nie das jeweilige lokale Datenverzeichnis.
+Ein Gerät erzeugt beim Hinzufügen einer gemeinsamen Quelle eine Kennung. Dieselbe Kennung muss beim
+Hinzufügen derselben Quelle auf den anderen Geräten eingetragen werden; sie ist in der Quellenliste
+sichtbar. Vergeben Sie keine privaten Namen als Kennung.
+
+Nur ein ausdrücklich als Writer eingestelltes Gerät darf den Cache beschreiben. Der Cache enthält
+Bild-Embeddings, keine Vorschaubilder, Gesichtsdaten, Personennamen oder Clusterlayouts. Nur
+Einträge für ausdrücklich gemeinsame Quellen werden verwendet. Die gemeinsamen relativen Bildpfade
+sind für alle Cache-Nutzer lesbar. Ein fehlender oder beschädigter Cache führt zur lokalen Berechnung.
+Hashwerte erkennen Beschädigungen, authentifizieren aber keine Schreibenden: Der NAS-Ordner muss
+über Zugriffsrechte vor nicht vertrauenswürdigen Änderungen geschützt werden.
+Cache-Einträge aus früheren experimentellen Versionen können inkompatibel sein; in diesem Fall wird
+lokal gerechnet. Der Cache ist kein Backup und enthält keine SQLite-Datenbank. Auf Plattformen ohne
+sichere descriptor-relative Dateisystemzugriffe bleibt der Cache deaktiviert.
 
 ## Smartphone im selben Heimnetz (optional)
 

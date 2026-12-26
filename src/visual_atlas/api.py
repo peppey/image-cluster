@@ -20,7 +20,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from . import __version__, storage
 from .app import AppContext
@@ -81,7 +81,11 @@ class FaceSettingsBody(BaseModel):
 
 class FaceModelImportBody(BaseModel):
     kind: Literal["yunet", "sface"]
-    path: str
+    expected_sha256: str = Field(min_length=64, max_length=64)
+    trusted: StrictBool
+
+    class Config:
+        extra = "forbid"
 
 
 class PersonBody(BaseModel):
@@ -369,18 +373,6 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             raise AtlasError("Ordnerdialog nicht verfügbar (kein Display?). Bitte den Pfad manuell eingeben.")
         return {"path": r.stdout.strip() or None}
 
-    @app.post("/api/dialog/file")
-    async def pick_file(title: str = "ONNX-Modell wählen"):
-        cmd = ([sys.executable, "--pick-file", title] if getattr(sys, "frozen", False)
-               else [sys.executable, "-m", "visual_atlas.dialog", "--file", title])
-
-        def run():
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        r = await asyncio.get_running_loop().run_in_executor(None, run)
-        if r.returncode != 0:
-            raise AtlasError("Dateiauswahl nicht verfügbar (kein Display).")
-        return {"path": r.stdout.strip() or None}
-
     @app.post("/api/storage/check")
     def storage_check(body: PathBody):
         return ctx.check_storage(body.path)
@@ -426,7 +418,9 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     # ---------- Gesichter (nur lokal) ----------
     def face_settings_data():
         from .faces import discover_face_models
-        discovered = discover_face_models(ctx.s.root) if ctx.configured else {"yunet": None, "sface": None}
+        discovered = (discover_face_models(ctx.s.root)
+                      if ctx.configured and (not ctx.config.face_yunet_path or not ctx.config.face_sface_path)
+                      else {"yunet": None, "sface": None})
         yunet = ctx.config.face_yunet_path or discovered["yunet"]
         sface = ctx.config.face_sface_path or discovered["sface"]
         return {"enabled": ctx.config.face_enabled, "yunet_path": yunet,
@@ -442,36 +436,78 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     @app.post("/api/faces/models/import")
     def import_face_model(body: FaceModelImportBody):
+        if not body.trusted:
+            raise AtlasError("Die vertrauenswürdige Modellherkunft muss bestätigt werden.")
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", body.expected_sha256):
+            raise AtlasError("Bitte eine gültige SHA-256-Prüfsumme angeben.")
         with face_access(enabled=False, load=False):
-            from .faces import import_face_model
-            source = Path(body.path).expanduser()
-            if "\x00" in str(source) or not source.is_absolute():
-                raise AtlasError("Bitte eine absolute lokale ONNX-Datei auswählen.")
+            pass
+        title = "Vertrauenswürdiges YuNet-ONNX wählen" if body.kind == "yunet" else "Vertrauenswürdiges SFace-ONNX wählen"
+        cmd = ([sys.executable, "--pick-file", title] if getattr(sys, "frozen", False)
+               else [sys.executable, "-m", "visual_atlas.dialog", "--file", title])
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise AtlasError("Dateiauswahl nicht verfügbar.") from None
+        if result.returncode != 0:
+            raise AtlasError("Dateiauswahl nicht verfügbar.") from None
+        selected = result.stdout.rstrip("\r\n")
+        if not selected:
+            return {"cancelled": True}
+        with face_access(enabled=False, load=False) as service:
+            from .faces import (discard_face_registration, import_face_model,
+                                register_face_model, verify_face_model)
             try:
-                source = source.resolve(strict=True)
-            except (OSError, RuntimeError):
-                raise AtlasError("Die gewählte ONNX-Datei ist nicht erreichbar.") from None
-            if source.is_symlink() or not source.is_file():
-                raise AtlasError("Bitte eine reguläre lokale ONNX-Datei auswählen.")
-            name = "yunet.onnx" if body.kind == "yunet" else "sface.onnx"
-            try:
-                target = import_face_model(source, ctx.s.root / "models" / "faces" / name)
-            except (OSError, ValueError) as exc:
-                raise AtlasError("Die lokale ONNX-Datei konnte nicht sicher importiert werden.") from exc
-            if body.kind == "yunet":
-                ctx.config.face_yunet_path = str(target)
-            else:
-                ctx.config.face_sface_path = str(target)
-            ctx.store.save()
-            return face_settings_data()
+                target = import_face_model(Path(selected), service.root, body.kind, body.expected_sha256)
+                registration = register_face_model(service.root, target, body.kind, body.expected_sha256)
+                attribute = "face_yunet_path" if body.kind == "yunet" else "face_sface_path"
+                old_path, old_store = getattr(ctx.config, attribute), service._face_store
+                setattr(ctx.config, attribute, str(target))
+                service._face_store = None
+                try:
+                    if ctx.config.face_enabled:
+                        verify_face_model(service.root, body.kind, target)
+                        other_kind = "sface" if body.kind == "yunet" else "yunet"
+                        other_path = getattr(ctx.config, f"face_{other_kind}_path")
+                        try:
+                            if not other_path:
+                                raise ValueError("Modell fehlt")
+                            verify_face_model(service.root, other_kind, Path(other_path))
+                        except Exception:
+                            # Eine aktivierte Altkonfiguration kann schrittweise neu
+                            # importiert werden, bleibt aber bis dahin nicht ladbar.
+                            pass
+                        else:
+                            service.face_store()
+                            service.repo.clear_cluster_layouts()
+                    ctx.store.save()
+                except Exception:
+                    setattr(ctx.config, attribute, old_path)
+                    service._face_store = old_store
+                    try:
+                        discard_face_registration(service.root, registration)
+                    except (OSError, ValueError):
+                        pass
+                    raise
+            except Exception:
+                raise AtlasError("Modellimport fehlgeschlagen. Vertrauenswürdige Prüfsumme, "
+                                 "Modelltyp, OpenCV und private Dateirechte prüfen.") from None
+            return {"cancelled": False, **face_settings_data()}
 
     @app.put("/api/faces/settings")
     def put_face_settings(body: FaceSettingsBody):
         with face_access(enabled=False, load=False) as service:
             from .faces import discover_face_models
-            discovered = discover_face_models(ctx.s.root)
-            yunet_path = body.yunet_path or discovered["yunet"]
-            sface_path = body.sface_path or discovered["sface"]
+            discovered = (discover_face_models(service.root)
+                          if not ctx.config.face_yunet_path or not ctx.config.face_sface_path
+                          else {"yunet": None, "sface": None})
+            selected_yunet = ctx.config.face_yunet_path or discovered["yunet"]
+            selected_sface = ctx.config.face_sface_path or discovered["sface"]
+            if ((body.yunet_path is not None and body.yunet_path != selected_yunet)
+                    or (body.sface_path is not None and body.sface_path != selected_sface)):
+                raise AtlasError("Modellpfade können nur über den lokalen Import geändert werden.")
+            yunet_path = selected_yunet if body.enabled else ctx.config.face_yunet_path
+            sface_path = selected_sface if body.enabled else ctx.config.face_sface_path
             if body.enabled and (not yunet_path or not sface_path
                                   or not Path(yunet_path or "").is_absolute()
                                   or not Path(sface_path or "").is_absolute()):
