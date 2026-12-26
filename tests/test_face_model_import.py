@@ -1135,7 +1135,8 @@ def test_download_api_cancel_stops_stream_without_changing_models(
     settings_thread = threading.Thread(target=read_settings, daemon=True)
     settings_thread.start()
     settings_not_blocked = settings_done.wait(0.75)
-    response = client.post("/api/faces/models/download/cancel")
+    response = client.post("/api/faces/models/download/cancel",
+                           json={"job_id": first.json()["id"]})
     assert response.json()["state"] == "cancelling"
     release.set()
     settings_thread.join(2)
@@ -1173,6 +1174,75 @@ def test_download_api_offline_failure_is_actionable_and_preserves_existing_model
     assert ctx.config.face_yunet_path == existing_yunet
     assert ctx.config.face_sface_path is None and ctx.config.face_enabled is False
     assert not list((private_root / "models" / "faces").glob(".face-download-*"))
+
+
+def test_download_failure_retains_actual_received_byte_count(ctx, private_root, monkeypatch, cv2_mock):
+    import visual_atlas.faces as faces
+
+    client = TestClient(create_app(ctx))
+
+    def interrupted(_root, _kind, *, cancelled, progress):
+        progress(3, 5)
+        raise OSError("synthetic timeout")
+
+    monkeypatch.setattr(faces, "download_face_model", interrupted)
+    started = client.post("/api/faces/models/download",
+                          json={"kind": "yunet", "consent": True})
+    result = wait_for_face_download(client)
+    assert result["id"] == started.json()["id"]
+    assert result["state"] == "failed"
+    assert result["received"] == 3
+    assert result["total"] == 232589
+
+
+def test_stale_cancel_cannot_cancel_a_new_download(ctx, private_root, monkeypatch, cv2_mock):
+    import visual_atlas.faces as faces
+
+    client = TestClient(create_app(ctx))
+    entered = threading.Event()
+    release = threading.Event()
+    stub_model_download(monkeypatch, b"yunet", kind="yunet")
+
+    class Response:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return faces._PINNED_FACE_DOWNLOADS["yunet"]["url"]
+
+        def read(self, _size):
+            entered.set()
+            release.wait(2)
+            return b"yunet"
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(faces, "build_opener", lambda *_args: Opener())
+    first = client.post("/api/faces/models/download",
+                        json={"kind": "yunet", "consent": True})
+    assert entered.wait(2)
+    cancel = client.post("/api/faces/models/download/cancel",
+                         json={"job_id": first.json()["id"]})
+    assert cancel.json()["state"] == "cancelling"
+    release.set()
+    assert wait_for_face_download(client)["state"] == "cancelled"
+
+    stub_model_download(monkeypatch, b"sface", kind="sface")
+    second = client.post("/api/faces/models/download",
+                         json={"kind": "sface", "consent": True})
+    assert second.status_code == 200
+    stale = client.post("/api/faces/models/download/cancel",
+                        json={"job_id": first.json()["id"]})
+    assert stale.json()["id"] == second.json()["id"]
+    assert stale.json()["state"] in ("running", "cleaning", "completed")
+    assert wait_for_face_download(client)["state"] == "completed"
 
 
 def test_rollback_preserves_model_until_trust_record_is_removed(

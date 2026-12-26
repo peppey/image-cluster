@@ -20,8 +20,27 @@ CHILD = r"""<!doctype html><meta name="viewport" content="width=device-width, in
 <script>
 let calls = [];
 let confirmResult = true;
+let confirmCalls = 0;
 let downloadAttempts = 0;
-window.confirm = () => confirmResult;
+let nextJobId = 0;
+let serverJob = {id:null,state:"idle",kind:null,received:0,total:0,phase:null,message:""};
+let statusSequence = [];
+let readyModels = {yunet:false,sface:false};
+let settingsReads = 0;
+let timerId = 0;
+const timers = [];
+window.setTimeout = (fn, delay) => {
+  const timer = {id:++timerId,fn,delay,cancelled:false};
+  timers.push(timer); return timer.id;
+};
+window.clearTimeout = id => { const timer = timers.find(t => t.id === id); if (timer) timer.cancelled = true; };
+window.confirm = () => { confirmCalls++; return confirmResult; };
+async function runTimer(delay) {
+  const timer = timers.find(t => !t.cancelled && t.delay === delay);
+  if (!timer) throw Error("Missing deterministic timer " + delay);
+  timer.cancelled = true; timer.fn();
+  for (let i=0;i<8;i++) await Promise.resolve();
+}
 window.fetch = async (path, opts = {}) => {
   const b = opts.body ? JSON.parse(opts.body) : null;
   calls.push({path, b});
@@ -31,21 +50,31 @@ window.fetch = async (path, opts = {}) => {
   if (path === "/api/sync/status") data = {running:false,state:"idle"};
   if (path.startsWith("/api/dialog/folder")) data = {path:"/chosen"};
   if (path === "/api/faces/models/import") data = {cancelled:true};
-  if (path === "/api/faces/models/download/status") data = {state:"idle"};
+  if (path === "/api/faces/models/download/status") {
+    data = statusSequence.length ? statusSequence.shift() : serverJob;
+    serverJob = data;
+  }
   if (path === "/api/faces/models/download" && b) {
     downloadAttempts++;
-    data = downloadAttempts === 1
-      ? {state:"running",kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"}
-      : {state:"failed",kind:b.kind,received:0,total:232589,message:"Download nicht möglich. Internetverbindung prüfen."};
+    serverJob = downloadAttempts === 1
+      ? {id:"job-" + (++nextJobId),state:"running",kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"}
+      : {id:"job-" + (++nextJobId),state:"failed",kind:b.kind,received:0,total:232589,message:"Download nicht möglich. Internetverbindung prüfen."};
+    data = serverJob;
   }
-  if (path === "/api/faces/models/download/cancel") data = {
-    state:"cancelled",kind:"yunet",received:32768,total:232589,message:"Download abgebrochen"};
-  if (path === "/api/faces/settings") data = {enabled:!!window.faceBroken,yunet_available:false,sface_available:false,
+  if (path === "/api/faces/models/download/cancel") {
+    if (b?.job_id !== serverJob.id) return {ok:false,status:409,json:async()=>({error:{message:"Stale job"}})};
+    serverJob = {id:b.job_id,state:"cancelled",kind:"yunet",received:32768,total:232589,message:"Download abgebrochen"};
+    data = serverJob;
+  }
+  if (path === "/api/faces/settings") {
+    settingsReads++;
+    data = {enabled:!!window.faceBroken,yunet_available:readyModels.yunet,sface_available:readyModels.sface,
     download_models:{
       yunet:{version:"2023mar",license:"MIT",size:232589,attribution:"YuNet, Copyright 2020 Shiqi Yu",
         commit:"48b10fa505aeb51fbd127fc60a5c660040e823b7"},
       sface:{version:"2021dec",license:"Apache-2.0",size:38696353,attribution:"SFace, contributed by Yaoyao Zhong",
         commit:"48b10fa505aeb51fbd127fc60a5c660040e823b7"}}};
+  }
   if (path === "/api/people" && window.faceBroken)
     return {ok:false,status:400,json:async()=>({error:{message:"Bitte Modelle erneut importieren."}})};
   if (path === "/api/lan") data = {password_configured:false};
@@ -97,6 +126,52 @@ window.fetch = async (path, opts = {}) => {
     throw Error("download retry missing");
   if (!el.textContent.includes("Internetverbindung prüfen") || !q("#face-download-retry"))
     throw Error("download failure guidance missing");
+  const attemptsBeforeCleanup = downloadAttempts;
+  const settingsBeforeCompletion = settingsReads;
+  readyModels.yunet = true;
+  q("#face-yunet-download").click(); q("#face-yunet-download").click();
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  if (downloadAttempts !== attemptsBeforeCleanup + 1) throw Error("double tap started multiple jobs");
+  if (!q("#face-yunet-download").disabled || !q("#face-sface-download").disabled ||
+      !q("#face-yunet-import").disabled || !q("#face-sface-import").disabled)
+    throw Error("controls not disabled while running");
+  const completedJob = {...serverJob,state:"completed",phase:null,received:232589};
+  statusSequence = [
+    {...serverJob,state:"cleaning",phase:"cleanup",message:"Cleanup"},
+    completedJob,
+  ];
+  await runTimer(250);
+  if (!el.textContent.includes("lokal abgeschlossen") || !q("#face-yunet-download").disabled ||
+      !q("#face-sface-download").disabled || !q("#face-yunet-import").disabled ||
+      !q("#face-sface-import").disabled || q("#face-download-cancel"))
+    throw Error("cleaning state did not keep controls locked");
+  await runTimer(500);
+  if (settingsReads <= settingsBeforeCompletion || !q("#face-yunet-download").disabled ||
+      q("#face-sface-download").disabled || !el.textContent.includes("Lokales Modell vorhanden"))
+    throw Error("completed status did not refresh model selection");
+  const attemptsBeforeCancel = downloadAttempts;
+  q("#face-sface-download").click();
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  statusSequence = [
+    {...serverJob,state:"cleaning",phase:"cleanup",message:"Cleanup"},
+    {...serverJob,state:"cancelled",phase:null,message:"Download abgebrochen"},
+  ];
+  await runTimer(250);
+  if (!el.textContent.includes("lokal abgeschlossen") || q("#face-download-cancel") ||
+      !q("#face-sface-import").disabled) throw Error("cancel cleanup state not locked");
+  await runTimer(500);
+  if (q("#face-sface-import").disabled || !q("#face-download-retry"))
+    throw Error("cancelled terminal state did not unlock and offer retry");
+  const confirmsBeforeRetry = confirmCalls;
+  confirmResult = false;
+  await q("#face-download-retry").onclick();
+  if (confirmCalls !== confirmsBeforeRetry + 1 || downloadAttempts !== attemptsBeforeCancel + 1)
+    throw Error("retry did not require fresh consent");
+  confirmResult = true;
+  const retryCount = calls.filter(c => c.path === "/api/faces/models/download" && c.b).length;
+  await Promise.all([q("#face-download-retry").onclick(), q("#face-download-retry").onclick()]);
+  if (calls.filter(c => c.path === "/api/faces/models/download" && c.b).length !== retryCount + 1)
+    throw Error("double tap retry was not guarded");
   q("#shared-cache-path").value = " ";
   await q("#shared-cache-save").onclick();
   if (!calls.some(c => c.path === "/api/settings" && c.b?.shared_cache_path === "")) throw Error("cache clear");

@@ -95,6 +95,13 @@ class FaceModelDownloadBody(BaseModel):
         extra = "forbid"
 
 
+class FaceModelDownloadCancelBody(BaseModel):
+    job_id: str = Field(min_length=1, max_length=64)
+
+    class Config:
+        extra = "forbid"
+
+
 class PersonBody(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
@@ -551,6 +558,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         target = None
         target_root = None
         registration = None
+        received_bytes = 0
         outcome = "failed"
         outcome_message = "Modell konnte nicht verifiziert oder gespeichert werden."
         try:
@@ -568,6 +576,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             model_info = face_model_download_info()[kind]
 
             def progress(received, total):
+                nonlocal received_bytes
+                received_bytes = received
                 update_face_download(job_id, received=received, total=total)
 
             target = download_face_model(target_root, kind, cancelled=cancel,
@@ -685,8 +695,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 if face_download_job["id"] == job_id:
                     face_download_job.update(
                         state=outcome, kind=kind, phase=None,
-                        received=(model_info["size"] if "model_info" in locals() else
-                                  face_download_job["received"]),
+                        received=(model_info["size"] if outcome == "completed" and
+                                  "model_info" in locals() else received_bytes),
                         total=(model_info["size"] if "model_info" in locals() else
                                face_download_job["total"]),
                         message=outcome_message)
@@ -723,9 +733,10 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         return face_download_snapshot()
 
     @app.post("/api/faces/models/download/cancel")
-    def cancel_face_model_download():
+    def cancel_face_model_download(body: FaceModelDownloadCancelBody):
         with face_download_lock:
-            if (face_download_job["state"] == "running"
+            if (face_download_job["id"] == body.job_id
+                    and face_download_job["state"] == "running"
                     and face_download_job["phase"] in ("downloading", "verifying")
                     and face_download_cancel):
                 face_download_cancel.set()
