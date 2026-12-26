@@ -129,6 +129,11 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         return (path.startswith(("/api/faces", "/api/people"))
                 or (path.startswith("/api/images/") and path.rstrip("/").endswith("/faces")))
 
+    def sensitive_metadata_request(request: Request) -> bool:
+        return (face_metadata_path(request.url.path)
+                or (request.url.path.rstrip("/") == "/api/images"
+                    and "person_id" in request.query_params))
+
     def is_local_only(request: Request) -> bool:
         path, method = request.url.path, request.method
         return (
@@ -189,9 +194,9 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         return response
 
     @app.middleware("http")
-    async def no_store_face_metadata(request: Request, call_next):
+    async def no_store_sensitive_metadata(request: Request, call_next):
         response = await call_next(request)
-        if face_metadata_path(request.url.path):
+        if sensitive_metadata_request(request):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -284,7 +289,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     @app.exception_handler(Exception)
     async def unhandled_error(request: Request, exc: Exception):
         # ServerErrorMiddleware erzeugt 500-Antworten außerhalb der HTTP-Middleware.
-        headers = {"Cache-Control": "no-store"} if face_metadata_path(request.url.path) else None
+        headers = {"Cache-Control": "no-store"} if sensitive_metadata_request(request) else None
         return Response("Internal Server Error", status_code=500, media_type="text/plain", headers=headers)
 
     @app.exception_handler(RequestValidationError)
@@ -550,7 +555,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                year_from: int | None = None, year_to: int | None = None, unknown_year: bool | None = None,
                source_id: int | None = None, q: str | None = None,
                person_id: list[str] | None = Query(None),
-               person_mode: Literal["and", "or"] = "and"):
+               person_mode: Literal["and", "or"] = "and",
+               sort: Literal["date_asc", "date_desc", "added_asc", "added_desc"] = "date_desc"):
         if person_id and not request.state.is_local:
             return JSONResponse({"error": {"code": "forbidden",
                                            "message": "Personenfilter sind nur lokal verfügbar."}}, 403)
@@ -561,15 +567,18 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 rows, total = ctx.s.repo.query_images(
                     offset=offset, limit=limit, year=year, year_from=year_from, year_to=year_to,
                     unknown_year=unknown_year, source_id=source_id, q=q, person_ids=person_id,
-                    person_mode=person_mode, face_model_hash=store.model_hash)
+                    person_mode=person_mode, face_model_hash=store.model_hash, sort=sort)
         else:
             rows, total = ctx.s.repo.query_images(offset=offset, limit=limit, year=year, year_from=year_from,
                                                   year_to=year_to, unknown_year=unknown_year,
-                                                  source_id=source_id, q=q)
+                                                  source_id=source_id, q=q, sort=sort,
+                                                  use_mtime_fallback=request.state.is_local)
         items = [dict(r) for r in rows]
         if not request.state.is_local:
             for item in items:
                 item.pop("path", None)
+                if item["taken_at"] is None:
+                    item.pop("creation_at", None)
         return {"total": total, "items": items}
 
     @app.get("/api/years")

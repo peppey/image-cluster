@@ -7,7 +7,9 @@ const fmtTime = s => s ? new Date(s + "Z").toLocaleString("de-DE") : "noch nie";
 
 async function api(path, opts = {}) {
   const o = { method: opts.method || "GET", headers: {} };
-  if (/^\/(?:faces|people)(?:\/|\?|$)/.test(path) || /^\/images\/[^/?]+\/faces(?:\?|$)/.test(path)) {
+  const personImages = /^\/images\/?\?/.test(path) &&
+    new URLSearchParams(path.slice(path.indexOf("?") + 1).split("#", 1)[0]).has("person_id");
+  if (/^\/(?:faces|people)(?:\/|\?|$)/.test(path) || /^\/images\/[^/?]+\/faces(?:\?|$)/.test(path) || personImages) {
     o.cache = "no-store";
   }
   if (opts.body !== undefined) { o.body = JSON.stringify(opts.body); o.headers["Content-Type"] = "application/json"; }
@@ -92,9 +94,13 @@ const PHASES = { scanning: "Suche Bilder", importing: "Importiere Bilder", embed
 function progressHtml(j) {
   if (!j || j.state === "idle") return "";
   const s = j.stats, pct = j.total ? Math.round(100 * j.done / j.total) : (j.running ? 0 : 100);
+  const sourcePct = j.source_total ? Math.round(100 * j.sources_completed / j.source_total) : 100;
   const stateTxt = { running: PHASES[j.phase] || "Läuft", cancelling: "Wird abgebrochen …", completed: "Abgeschlossen", cancelled: "Abgebrochen", failed: "Fehlgeschlagen" }[j.state];
   return `<div class="panel"><div class="row"><b class="grow">${esc(stateTxt)}</b>
     ${j.running ? `<button class="secondary" data-act="cancel" ${j.state === "cancelling" ? "disabled" : ""}>Abbrechen</button>` : ""}</div>
+    ${j.source_total ? `<div class="small muted">Gesamt: ${j.sources_completed}/${j.source_total} Quellen
+      · Aktuell ${j.source_index}/${j.source_total}</div>
+    <div class="progress"><div style="width:${sourcePct}%"></div></div>` : ""}
     <div class="progress"><div style="width:${pct}%"></div></div>
     <div class="small muted">${esc(j.message)} ${j.total ? `(${j.done}/${j.total})` : ""}</div>
     <div class="stats">
@@ -272,17 +278,18 @@ views.dashboard = async (el) => {
 
 views.sources = async (el) => {
   const draw = async () => {
-    const list = await api("/sources");
-    el.innerHTML = `<h1>Bildquellen</h1>
+    const [list, j] = await Promise.all([api("/sources"), api("/sync/status")]);
+    el.innerHTML = `<div class="row"><h1 class="grow">Bildquellen</h1>
+      <button id="sync-all" data-sync-all ${!list.length || j.running ? "disabled" : ""}>Alle synchronisieren</button></div>
       <div class="panel"><div class="row"><input class="grow" type="text" id="p" placeholder="/pfad/zu/bildern">
         <button class="secondary" id="pick">Ordner wählen …</button><button id="add">Hinzufügen</button></div>
         <p class="small muted" style="margin:8px 0 0">Unterordner werden rekursiv durchsucht. Originale werden nie verändert, verschoben oder gelöscht.</p></div>
-      <div id="prog"></div>
+      <div id="prog">${progressHtml(j)}</div>
       <div class="panel">${list.length ? `<table class="sources-table"><tr><th>Ordner</th><th>Bilder</th><th>Status</th><th>Letzte Sync</th><th></th></tr>
         ${list.map(s => `<tr><td>${esc(s.path)}</td><td>${s.image_count}${s.missing_count ? ` <span class="muted small">(+${s.missing_count} fehlend)</span>` : ""}${s.error_count ? ` <span class="err small">${s.error_count} fehlerhaft</span>` : ""}</td>
           <td>${s.reachable ? '<span class="badge ok">erreichbar</span>' : '<span class="badge err">nicht erreichbar</span>'}</td>
           <td class="muted">${esc(fmtTime(s.last_sync_at))}</td>
-          <td style="text-align:right"><button class="secondary" data-sync="${s.id}">Synchronisieren</button>
+          <td style="text-align:right"><button class="secondary" data-sync="${s.id}" ${j.running ? "disabled" : ""}>Synchronisieren</button>
           <button class="danger" data-rm="${s.id}" data-path="${esc(s.path)}">Entfernen</button></td></tr>`).join("")}</table>`
         : `<div class="empty">Noch keine Bildquellen.</div>`}</div>`;
     const add = guard(async () => { await api("/sources", { method: "POST", body: { path: $("#p").value.trim() } }); toast("Quelle hinzugefügt – jetzt synchronisieren."); draw(); });
@@ -290,14 +297,13 @@ views.sources = async (el) => {
     $("#pick").onclick = async () => { const p = await pickFolder("Bildordner wählen"); if (p) { $("#p").value = p; add(); } };
     el.onclick = guard(async e => {
       const b = e.target.closest("button"); if (!b) return;
+      if (b.dataset.syncAll !== undefined) await startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw());
       if (b.dataset.sync) await startSync([+b.dataset.sync], j => $("#prog").innerHTML = progressHtml(j), () => draw());
       if (b.dataset.rm && confirm(`Quelle entfernen?\n${b.dataset.path}\n\nDie Bilddateien bleiben unangetastet; nur Index-Einträge und Thumbnails werden gelöscht.`)) {
         await api("/sources/" + b.dataset.rm, { method: "DELETE" }); draw();
       }
       if (b.dataset.act === "cancel") await api("/sync/cancel", { method: "POST" });
     });
-    const j = await api("/sync/status");
-    if (j.state !== "idle") $("#prog").innerHTML = progressHtml(j);
     if (j.running) watchSync(x => $("#prog") && ($("#prog").innerHTML = progressHtml(x)), () => draw());
   };
   await draw();
@@ -307,13 +313,24 @@ const imagePersonFilter = { personIds: [], personMode: "and" };
 views.images = async (el) => {
   const [yrs, faces] = await Promise.all([api("/years"), faceContext()]);
   if (!faces.enabled) imagePersonFilter.personIds = [];
-  const F = { year: "", q: "", ...imagePersonFilter }; let offset = 0, total = 0, loading = false, items = [], request = 0;
+  const sortOptions = ["date_desc", "date_asc", "added_desc", "added_asc"];
+  const savedSort = localStorage.getItem("image-sort");
+  const F = { year: "", q: "", ...imagePersonFilter, sort: sortOptions.includes(savedSort) ? savedSort : "date_desc" };
+  let offset = 0, total = 0, loading = false, items = [], request = 0;
   const PAGE = 120;
   el.innerHTML = `<h1>Bilder</h1><div class="filters">
     <input type="text" id="q" placeholder="Dateiname suchen …" style="max-width:240px">
     <label>Aufnahmejahr <select id="year"><option value="">Alle</option>
       ${yrs.years.map(y => `<option value="${y.year}">${y.year} (${y.count})</option>`).join("")}
       <option value="unknown">Unbekannt (${yrs.unknown})</option></select></label>
+    <label>Sortierung <select id="sort">
+      <option value="date_asc" ${F.sort === "date_asc" ? "selected" : ""}>Erstellungsdatum (aufsteigend)</option>
+      <option value="date_desc" ${F.sort === "date_desc" ? "selected" : ""}>Erstellungsdatum (absteigend)</option>
+      <option value="added_desc" ${F.sort === "added_desc" ? "selected" : ""}>Zuletzt hinzugefügt</option>
+      <option value="added_asc" ${F.sort === "added_asc" ? "selected" : ""}>Zuerst hinzugefügt</option></select></label>
+    <span class="small muted">${sessionInfo.local
+      ? "Erstellungsdatum: EXIF-Aufnahmedatum, sonst Dateiänderungsdatum."
+      : "Erstellungsdatum: EXIF-Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
     <span class="muted" id="count" aria-live="polite"></span>
     ${personFilterHtml(faces.people, F, "image")}</div>
     ${faces.error ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
@@ -328,13 +345,14 @@ views.images = async (el) => {
       if (F.year === "unknown") p.set("unknown_year", "true"); else if (F.year) p.set("year", F.year);
       if (F.q) p.set("q", F.q);
       appendPersonFilter(p, F);
+      p.set("sort", F.sort);
       const r = await api("/images?" + p);
       if (currentRequest !== request) return;
       total = r.total;
       const base = items.length; items.push(...r.items); offset += r.items.length;
       grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
         <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${i.id}/thumbnail"></div>
-        <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.taken_at))}</div></div></div>`).join(""));
+        <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.creation_at || i.taken_at))}</div></div></div>`).join(""));
       $("#count").textContent = `${total} Bilder`;
       if (!total) grid.innerHTML = `<div class="empty" style="grid-column:1/-1">Keine Bilder gefunden.</div>`;
     } catch (e) { if (currentRequest === request) toast(e.message, true); } finally { if (currentRequest === request) loading = false; }
@@ -347,6 +365,9 @@ views.images = async (el) => {
     imagePersonFilter.personIds = [...F.personIds]; imagePersonFilter.personMode = F.personMode;
     load(true);
   });
+  $("#sort").onchange = e => {
+    F.sort = e.target.value; localStorage.setItem("image-sort", F.sort); load(true);
+  };
   grid.onclick = grid.onkeydown = e => {
     if (e.type === "keydown" && e.key !== "Enter") return;
     const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => offset < total ? load() : null);
@@ -554,6 +575,9 @@ views.clusters = async (el) => {
       <g id="cluster-layer">${data.clusters.map((c, i) => {
         const color = palette[i % palette.length], r = c.radius, representative = c.representatives[0];
         const shortName = c.name.length > 16 ? `${c.name.slice(0, 15)}…` : c.name;
+        const labelFontSize = Math.min(.12, r * .18);
+        const nameY = c.y + r * .48;
+        const countY = nameY + Math.max(labelFontSize * 1.75, r * .25);
         return `<g class="cluster-island" tabindex="0" role="button" data-cluster="${c.id}"
           aria-label="${esc(c.name)}, ${c.count} Bilder">
           <title>${esc(c.name)} · ${c.count} Bilder</title>
@@ -563,8 +587,8 @@ views.clusters = async (el) => {
           ${representative && i < 80 ? `<image loading="lazy" href="/api/images/${representative}/thumbnail"
           x="${c.x - r * .39}" y="${c.y - r * .51}" width="${r * .78}" height="${r * .78}"
           preserveAspectRatio="xMidYMid slice" clip-path="url(#clip-${c.id})"/>` : ""}
-          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .44}">${esc(shortName)}</text>
-          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .59}">${c.count} Bilder</text></g>`;
+          <text class="cluster-svg-label" x="${c.x}" y="${nameY}" style="font-size:${labelFontSize}px">${esc(shortName)}</text>
+          <text class="cluster-svg-label" x="${c.x}" y="${countY}" style="font-size:${labelFontSize}px">${c.count} Bilder</text></g>`;
       }).join("")}${data.outliers.slice(0, 300).map(p => `<circle class="cluster-point" cx="${p.x}" cy="${p.y}" r=".025"/>`).join("")}
       </g>`;
 
@@ -903,9 +927,9 @@ async function route() {
   const el = $("#view");
   if (!state?.configured) { $("#nav").hidden = true; return views.setup(el); }
   $("#nav").hidden = false;
-  let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "dashboard";
+  let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "clusters";
   if (!sessionInfo.admin && ["sources", "settings"].includes(name)) {
-    location.hash = "#dashboard"; name = "dashboard";
+    location.hash = "#clusters"; name = "clusters";
   }
   if (!canManageFaces() && name === "persons") { location.hash = "#dashboard"; name = "dashboard"; }
   document.querySelectorAll("[data-admin-only]").forEach(a => { a.hidden = !sessionInfo.admin; });
