@@ -45,6 +45,9 @@ class SyncJob:
     phase: str = ""  # scanning | importing | embedding
     done: int = 0
     total: int = 0
+    source_index: int = 0
+    source_total: int = 0
+    sources_completed: int = 0
     message: str = ""
     started_at: float = 0.0
     finished_at: float = 0.0
@@ -53,6 +56,7 @@ class SyncJob:
 
     def snapshot(self) -> dict:
         d = {k: getattr(self, k) for k in ("id", "state", "phase", "done", "total", "message",
+                                           "source_index", "source_total", "sources_completed",
                                            "started_at", "finished_at")}
         d["stats"] = asdict(self.stats)
         d["running"] = self.state in ("running", "cancelling")
@@ -69,10 +73,12 @@ class _Analysis:
 class SyncService:
     def __init__(self, repo: Repository, thumbs: ThumbnailStore,
                  embedder_factory: Callable[[], ImageEmbedder],
-                 batch_size: int = 32, workers: int = 4):
+                 batch_size: int = 32, workers: int = 4,
+                 face_factory: Callable | None = None):
         self.repo, self.thumbs = repo, thumbs
         self.embedder_factory = embedder_factory
         self.batch_size, self.workers = batch_size, workers
+        self.face_factory = face_factory
         self.job = SyncJob()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -87,8 +93,11 @@ class SyncService:
         with self._lock:
             if self.running:
                 raise ConflictError("Es läuft bereits eine Synchronisation.")
-            self.job = SyncJob(state="running", phase="scanning", started_at=time.time())
-            self._thread = threading.Thread(target=self.run, args=(self.job, source_ids, embed),
+            sources = [s for s in self.repo.list_sources()
+                       if source_ids is None or s["id"] in source_ids]
+            self.job = SyncJob(state="running", phase="scanning", source_total=len(sources),
+                               started_at=time.time())
+            self._thread = threading.Thread(target=self.run, args=(self.job, source_ids, embed, sources),
                                             name="sync", daemon=True)
             self._thread.start()
             return self.job
@@ -103,19 +112,30 @@ class SyncService:
             self._thread.join(timeout)
 
     # ----- Ablauf -----
-    def run(self, job: SyncJob, source_ids: Sequence[int] | None = None, embed: bool = True) -> SyncJob:
+    def run(self, job: SyncJob, source_ids: Sequence[int] | None = None, embed: bool = True,
+            selected_sources: Sequence | None = None) -> SyncJob:
         run_id = self.repo.start_run()
         state = "completed"
         try:
-            sources = [s for s in self.repo.list_sources() if source_ids is None or s["id"] in source_ids]
-            for s in sources:
+            sources = (list(selected_sources) if selected_sources is not None else
+                       [s for s in self.repo.list_sources()
+                        if source_ids is None or s["id"] in source_ids])
+            job.source_total = len(sources)
+            for index, s in enumerate(sources, 1):
                 if job.cancel.is_set():
                     break
+                job.source_index = index
                 self._sync_source(job, s["id"], s["path"])
+                if not job.cancel.is_set():
+                    job.sources_completed = index
             if embed and not job.cancel.is_set():
                 self._embed(job)
+            if self.face_factory and not job.cancel.is_set():
+                self._faces(job)
             if job.cancel.is_set():
                 state = "cancelled"
+        except FaceIndexError:
+            state, job.message = "failed", "Gesichtsindexierung fehlgeschlagen."
         except Exception as exc:  # noqa: BLE001 – Job darf nie still sterben
             log.exception("Synchronisation fehlgeschlagen")
             state, job.message = "failed", f"Synchronisation fehlgeschlagen: {exc}"
@@ -135,6 +155,7 @@ class SyncService:
         if not scan.reachable:
             # Wichtig: unerreichbar ≠ gelöscht → nichts als fehlend markieren
             st.unreachable.append(root)
+            st.warnings.append(f"Quelle nicht erreichbar: {root} ({scan.error or 'unbekannter Fehler'})")
             log.warning("Quelle nicht erreichbar: %s (%s)", root, scan.error)
             return
         if job.cancel.is_set():
@@ -261,6 +282,33 @@ class SyncService:
         self.active_embedder = pipeline.embedder
         job.stats.embedded += done
         job.stats.failed += failed
+
+    def _faces(self, job: SyncJob) -> None:
+        try:
+            store = self.face_factory()
+            if store is None:
+                return
+            rows = self.repo.db.conn().execute(
+                """SELECT i.id FROM images i LEFT JOIN face_scans s ON s.image_id=i.id
+                   WHERE i.status='available' AND i.sha256 IS NOT NULL
+                     AND (s.image_id IS NULL OR s.image_sha<>i.sha256 OR s.model_hash<>?)
+                   ORDER BY i.id""", (store.model_hash,)).fetchall()
+            job.phase, job.done, job.total = "faces", 0, len(rows)
+            job.message = "Indexiere Gesichter"
+            for row in rows:
+                if job.cancel.is_set():
+                    break
+                self.face_factory()
+                store.index_image(row["id"])
+                job.done += 1
+        except Exception:
+            # Keine Modell-, Bild- oder Pfad-Daten in Logs oder Jobmeldungen.
+            job.phase = "faces"
+            raise FaceIndexError() from None
+
+
+class FaceIndexError(Exception):
+    pass
 
 
 def unseen_by_sha_flat(unseen: list[ImageRow], by_sha: dict[str, list[ImageRow]]) -> list[ImageRow]:

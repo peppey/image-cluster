@@ -92,6 +92,11 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 
 
+def _compare_casefolded(left: str, right: str) -> int:
+    a, b = left.casefold(), right.casefold()
+    return (a > b) - (a < b)
+
+
 @dataclass(frozen=True)
 class ImageRow:
     id: int
@@ -142,6 +147,7 @@ class Database:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA foreign_keys=ON")
             c.execute("PRAGMA synchronous=NORMAL")
+            c.create_collation("UNICODE_NOCASE", _compare_casefolded)
             self._local.conn = c
             with self._lock:
                 self._conns.append(c)
@@ -284,7 +290,10 @@ class Repository:
     def query_images(self, *, offset: int = 0, limit: int = 100, year: int | None = None,
                      year_from: int | None = None, year_to: int | None = None,
                      unknown_year: bool | None = None, source_id: int | None = None,
-                     q: str | None = None) -> tuple[list[sqlite3.Row], int]:
+                     q: str | None = None, person_ids: Sequence[str] = (),
+                     person_mode: str = "and", face_model_hash: str | None = None,
+                     sort: str = "date_desc", use_mtime_fallback: bool = True
+                     ) -> tuple[list[sqlite3.Row], int]:
         where, args = ["status='available'"], []
         if year is not None:
             where.append("taken_year=?"); args.append(year)
@@ -301,15 +310,54 @@ class Repository:
         if q:
             esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("filename LIKE ? ESCAPE '\\'"); args.append(f"%{esc}%")
+        if person_ids:
+            ids = sorted(set(person_ids))
+            placeholders = ",".join("?" for _ in ids)
+            where.append(
+                f"""id IN (SELECT d.image_id FROM face_detections d
+                    JOIN face_scans s ON s.image_id=d.image_id
+                    JOIN images i ON i.id=s.image_id
+                    WHERE d.state='assigned' AND i.status='available'
+                      AND i.sha256=s.image_sha AND s.model_hash=?
+                      AND d.person_id IN ({placeholders})
+                    GROUP BY d.image_id HAVING COUNT(DISTINCT d.person_id) >= ?)"""
+            )
+            args.extend([face_model_hash, *ids, len(ids) if person_mode == "and" else 1])
         clause = " AND ".join(where)
+        creation_date = (
+            "COALESCE(datetime(taken_at), datetime(mtime_ns / 1000000000.0, 'unixepoch'))"
+            if use_mtime_fallback else "datetime(taken_at)"
+        )
+        sort_columns = {
+            "date_asc": f"({creation_date}) IS NULL, {creation_date} ASC",
+            "date_desc": f"({creation_date}) IS NULL, {creation_date} DESC",
+            "added_asc": "imported_at IS NULL, imported_at ASC",
+            "added_desc": "imported_at IS NULL, imported_at DESC",
+        }
+        if sort not in sort_columns:
+            raise ValueError(f"Unbekannte Bildsortierung: {sort}")
         c = self.db.conn()
         total = c.execute(f"SELECT COUNT(*) FROM images WHERE {clause}", args).fetchone()[0]
         rows = c.execute(
-            f"""SELECT id, filename, path, width, height, format, taken_at, taken_year, size
+            f"""SELECT id, filename, path, width, height, format, taken_at, taken_year, size,
+                       {creation_date} AS creation_at
                 FROM images WHERE {clause}
-                ORDER BY taken_at IS NULL, taken_at DESC, id DESC LIMIT ? OFFSET ?""",
+                ORDER BY {sort_columns[sort]}, filename COLLATE UNICODE_NOCASE ASC, id ASC
+                LIMIT ? OFFSET ?""",
             [*args, limit, offset]).fetchall()
         return rows, total
+
+    def confirmed_person_ids(self, model_hash: str) -> dict[int, set[str]]:
+        rows = self.db.conn().execute(
+            """SELECT DISTINCT d.image_id, d.person_id FROM face_detections d
+               JOIN face_scans s ON s.image_id=d.image_id
+               JOIN images i ON i.id=s.image_id
+               WHERE d.state='assigned' AND i.status='available'
+                 AND i.sha256=s.image_sha AND s.model_hash=?""", (model_hash,))
+        result: dict[int, set[str]] = {}
+        for row in rows:
+            result.setdefault(row["image_id"], set()).add(row["person_id"])
+        return result
 
     def year_histogram(self) -> tuple[list[tuple[int, int]], int]:
         c = self.db.conn()
@@ -427,6 +475,11 @@ class Repository:
             "SELECT fingerprint, clusters_json, computed_at FROM cluster_layouts WHERE model_id=?",
             (model_id,),
         ).fetchone()
+
+    def clear_cluster_layouts(self) -> None:
+        with self.db.tx() as c:
+            c.execute("DELETE FROM cluster_points")
+            c.execute("DELETE FROM cluster_layouts")
 
     def store_cluster_layout(self, model_id: str, fingerprint: str, clusters: list[dict],
                              points: dict[int, tuple[str | None, float | None, float | None, bool]],

@@ -24,6 +24,22 @@ class PersonAdapter(Protocol):
     def image_ids_for_person(self, person_id: str) -> set[int]: ...
 
 
+class ConfirmedPersonAdapter:
+    """Adapts the opt-in face store; only explicitly assigned faces are searchable."""
+
+    def __init__(self, store):
+        self.store = store
+
+    def resolve_name(self, name: str) -> Sequence[Person]:
+        key = name.strip().casefold()
+        return [Person(person_id, person_name)
+                for person_id, person_name in self.store.people()
+                if person_name.strip().casefold() == key]
+
+    def image_ids_for_person(self, person_id: str) -> set[int]:
+        return {face.image_id for face in self.store.confirmed_faces(person_id)}
+
+
 def _empty(status: str, message: str, **extra: object) -> dict:
     return {"items": [], "total": 0, "next_offset": None,
             "status": status, "message": message, **extra}
@@ -34,7 +50,8 @@ def search_images(
     unknown_year: bool | None, offset: int, limit: int, sort: str,
     person_ids: Sequence[str], person_names: Sequence[str],
     person_adapter: PersonAdapter | None, model_id: str,
-    embedder: ImageEmbedder | None, local: bool,
+    embedder: ImageEmbedder | None, local: bool, person_mode: str = "and",
+    use_mtime_fallback: bool = True,
 ) -> dict:
     """Durchsuche ausschließlich verfügbare Bilder; nie Bilder neu einbetten."""
     selected = list(dict.fromkeys(person_ids))
@@ -56,10 +73,17 @@ def search_images(
                     selected.append(next(iter(unique)))
             if choices:
                 return _empty("ambiguous", "Bitte Personen eindeutig auswählen.", people=choices)
-            allowed: set[int] | None = None
+            person_sets = []
             for person_id in dict.fromkeys(selected):
                 ids = set(person_adapter.image_ids_for_person(person_id))
-                allowed = ids if allowed is None else allowed & ids
+                person_sets.append(ids)
+            if person_sets:
+                if person_mode == "or":
+                    allowed = set().union(*person_sets)
+                else:
+                    allowed = set.intersection(*person_sets)
+            else:
+                allowed = None
         except Exception:
             return _empty("unavailable", "Die Personenintegration ist nicht verfügbar.")
     else:
@@ -103,8 +127,14 @@ def search_images(
         where.append("i.taken_year IS NULL")
     elif unknown_year is False:
         where.append("i.taken_year IS NOT NULL")
+    creation_date = (
+        "COALESCE(datetime(i.taken_at), "
+        "datetime(i.mtime_ns / 1000000000.0, 'unixepoch'))"
+        if use_mtime_fallback else "datetime(i.taken_at)"
+    )
     columns = ("i.id, i.filename, i.path, i.width, i.height, i.format, "
-               "i.taken_at, i.taken_year, i.size")
+               "i.taken_at, i.taken_year, i.size, i.imported_at, "
+               f"{creation_date} AS creation_at")
     join = ""
     if semantic:
         join = " JOIN embeddings e ON e.image_id=i.id AND e.model_id=?"
@@ -136,20 +166,28 @@ def search_images(
                 continue
         if not local:
             item.pop("path", None)
+            if item["taken_at"] is None:
+                item.pop("creation_at", None)
         items.append(item)
 
     if semantic and invalid_vectors and not items:
         return _empty("unavailable", "Die vorhandenen Bildvektoren sind mit dem Modell nicht kompatibel.")
+    filename_key = lambda item: (item["filename"].casefold(), item["id"])
     if sort == "relevance" and semantic:
-        items.sort(key=lambda item: (-item["score"], item["id"]))
-    elif sort in ("newest", "oldest"):
-        # Stabile ID als letzter Schlüssel, unbekannte Daten immer zuletzt.
-        items.sort(key=lambda item: item["id"])
-        items.sort(key=lambda item: item["taken_at"] or "", reverse=sort == "newest")
-        items.sort(key=lambda item: item["taken_at"] is None)
+        items.sort(key=lambda item: (-item["score"], *filename_key(item)))
+    elif sort in ("date_asc", "date_desc"):
+        items.sort(key=filename_key)
+        items.sort(key=lambda item: item["creation_at"] or "", reverse=sort == "date_desc")
+        items.sort(key=lambda item: item["creation_at"] is None)
+    elif sort in ("added_asc", "added_desc"):
+        items.sort(key=filename_key)
+        items.sort(key=lambda item: item["imported_at"] or "", reverse=sort == "added_desc")
+        items.sort(key=lambda item: item["imported_at"] is None)
     else:
-        items.sort(key=lambda item: (item["filename"].casefold(), item["id"]))
+        items.sort(key=filename_key)
     total = len(items)
+    for item in items:
+        item.pop("imported_at", None)
     return {"items": items[offset:offset + limit], "total": total,
             "next_offset": offset + limit if offset + limit < total else None,
             "status": "ok", "message": None}

@@ -93,7 +93,7 @@ def test_semantic_year_sort_paging_and_german(ctx, data):
     assert reverse["items"][0]["score"] > reverse["items"][-1]["score"]
     assert client.get("/api/search", params={"q": "a", "year": 2022}).json()["total"] == 1
     assert client.get("/api/search", params={"q": "a", "unknown_year": "true"}).json()["total"] == 1
-    ordered = client.get("/api/search", params={"q": "a", "sort": "oldest"}).json()
+    ordered = client.get("/api/search", params={"q": "a", "sort": "date_asc"}).json()
     assert [i["id"] for i in ordered["items"]] == [
         ids["Äpfel.jpg"], ids["baum.jpg"], ids["strand.jpg"]]
     assert client.get("/api/search?limit=501").status_code == 422
@@ -126,7 +126,7 @@ def test_people_and_ambiguity(ctx, data):
     result = client.get("/api/search", params=[
         ("person_name", "Anna"), ("person_id", "2")]).json()
     assert [i["id"] for i in result["items"]] == [ids["baum.jpg"]]
-    assert TestClient(create_app(ctx)).get("/api/search?person_id=1").json()["status"] == "unavailable"
+    assert TestClient(create_app(ctx)).get("/api/search?person_id=1").status_code == 409
     assert client.get("/api/search?person_name=Unknown").json()["status"] == "unavailable"
 
 
@@ -249,4 +249,6 @@ def test_lan_search_auth_and_sanitization(ctx, data):
                        headers={"Origin": "https://atlas.home:8765"}).status_code == 200
     item = client.get("/api/search?q=test").json()["items"][0]
     assert "path" not in item and "sha256" not in item and "vector" not in item
+    assert "imported_at" not in item
+    assert "creation_at" not in item or item["taken_at"] is not None
     assert client.get("/api/search", headers={"Host": "evil.home"}).status_code == 403

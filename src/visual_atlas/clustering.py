@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any
+from collections.abc import Mapping
+from typing import AbstractSet, Any
 
 import numpy as np
 
@@ -15,6 +16,7 @@ ADAPTIVE_MAX_THRESHOLD = 0.92
 ADAPTIVE_THRESHOLD_SLACK = 0.04
 MAX_CORE_REFERENCES = 64
 MAX_ADAPTIVE_CANDIDATES = 8
+MAX_PERSON_CANDIDATES = 64
 
 
 def _principal_coordinates(vectors: np.ndarray) -> np.ndarray:
@@ -139,6 +141,131 @@ def _nearest_core_score(vector: np.ndarray, core_vectors: np.ndarray) -> float:
     return float(np.mean(nearest))
 
 
+def _jaccard_scores(index: int, candidates: list[int],
+                    person_ids: list[frozenset[str]]) -> dict[int, float]:
+    """Return person similarities only for candidate images with confirmed identities."""
+    people = person_ids[index]
+    if not people:
+        return {}
+    scores = {}
+    for candidate in candidates:
+        other = person_ids[candidate]
+        if other:
+            scores[candidate] = len(people & other) / len(people | other)
+    return scores
+
+
+def _manual_assignment_score(index: int, references: list[int], prototype: np.ndarray,
+                             normalized: np.ndarray, person_ids: list[frozenset[str]],
+                             person_weight: float) -> float:
+    """Adjust the semantic prototype score only by confirmed image-pair evidence."""
+    semantic_score = float(normalized[index] @ prototype)
+    if person_weight <= 0.0 or not person_ids[index] or not references:
+        return semantic_score
+    person_delta = 0.0
+    for reference in references:
+        reference_people = person_ids[reference]
+        if reference_people:
+            pair_semantic = float(normalized[index] @ normalized[reference])
+            jaccard = len(person_ids[index] & reference_people) / len(
+                person_ids[index] | reference_people)
+            person_delta += jaccard - pair_semantic
+    return semantic_score + person_weight * person_delta / len(references)
+
+
+def _blend_scores(scores: np.ndarray, candidate_indices: list[int],
+                  person_scores: dict[int, float], weight: float) -> np.ndarray:
+    """Blend pairwise person similarity while leaving unknown-person pairs untouched."""
+    result = scores.copy()
+    for offset, candidate in enumerate(candidate_indices):
+        if candidate in person_scores:
+            result[offset] = ((1.0 - weight) * result[offset] +
+                              weight * person_scores[candidate])
+    return result
+
+
+def _build_person_postings(person_ids: list[frozenset[str]],
+                           ordered_indices: np.ndarray) -> dict[str, list[int]]:
+    """Build linear-size postings in deterministic image-ID order."""
+    postings: dict[str, list[int]] = {}
+    for index in ordered_indices:
+        image_index = int(index)
+        for person_id in person_ids[image_index]:
+            postings.setdefault(person_id, []).append(image_index)
+    return postings
+
+
+def _build_person_candidate_graph(person_ids: list[frozenset[str]],
+                                  postings: dict[str, list[int]]) -> list[list[int]]:
+    """Build a symmetric, degree-capped graph from confirmed identity postings.
+
+    For each confirmed identity, images link to their adjacent members in
+    image-ID order. Identities are processed in sorted order; each image keeps
+    at most 64 candidates and only mutual selections survive symmetrization.
+    This connects arbitrarily large same-person groups without quadratic edges
+    or assigning any relationship to unknown identities.
+    """
+    candidates: list[list[int]] = [[] for _ in person_ids]
+    candidate_sets: list[set[int]] = [set() for _ in person_ids]
+    for _, members in sorted(postings.items()):
+        for offset, index in enumerate(members):
+            adjacent = []
+            if offset:
+                adjacent.append(members[offset - 1])
+            if offset + 1 < len(members):
+                adjacent.append(members[offset + 1])
+            for candidate in adjacent:
+                if (candidate not in candidate_sets[index] and
+                        len(candidates[index]) < MAX_PERSON_CANDIDATES):
+                    candidates[index].append(candidate)
+                    candidate_sets[index].add(candidate)
+    return [[candidate for candidate in row if index in candidate_sets[candidate]]
+            for index, row in enumerate(candidates)]
+
+
+def _select_neighbor_indices(similarities: np.ndarray, candidate_indices: list[int],
+                             person_candidates: list[int],
+                             limit: int = 64) -> np.ndarray:
+    """Keep eligible person edges before filling remaining slots semantically.
+
+    Person candidates were symmetrized and degree-capped upstream. Reserving
+    their eligible edges here prevents the final top-k truncation from making
+    those edges directional again.
+    """
+    candidates = np.asarray(candidate_indices, dtype=np.int64)
+    eligible = candidates[similarities[candidates] >= 0.72].tolist()
+    person_edges = set(person_candidates)
+    selected = [candidate for candidate in eligible if candidate in person_edges]
+    semantic = [candidate for candidate in eligible if candidate not in person_edges]
+    slots = max(0, limit - len(selected))
+    if len(semantic) > slots:
+        semantic_array = np.asarray(semantic, dtype=np.int64)
+        order = np.argsort(-similarities[semantic_array], kind="stable")[:slots]
+        semantic = semantic_array[order].tolist()
+    return np.asarray(sorted(selected + semantic), dtype=np.int64)
+
+
+def _reference_similarities(references: list[int], normalized: np.ndarray,
+                            person_ids: list[frozenset[str]],
+                            person_weight: float) -> np.ndarray:
+    similarities = normalized[references] @ normalized[references].T
+    if person_weight <= 0.0:
+        return similarities
+    for left_offset, left in enumerate(references):
+        left_people = person_ids[left]
+        if not left_people:
+            continue
+        for right_offset in range(left_offset + 1, len(references)):
+            right_people = person_ids[references[right_offset]]
+            if right_people:
+                jaccard = len(left_people & right_people) / len(left_people | right_people)
+                score = ((1.0 - person_weight) * similarities[left_offset, right_offset] +
+                         person_weight * jaccard)
+                similarities[left_offset, right_offset] = score
+                similarities[right_offset, left_offset] = score
+    return similarities
+
+
 def _distribution(values: list[float], minimum: float, maximum: float) -> dict[str, Any]:
     if not values:
         return {"quantiles": {}, "histogram": {"edges": [], "counts": []}}
@@ -174,8 +301,12 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
                       previous_clusters: list[dict] | None = None,
                       assignment_threshold: float | None = DEFAULT_ASSIGNMENT_THRESHOLD,
                       assignment_margin: float = ASSIGNMENT_MARGIN,
-                      assignment_mode: str | None = None) -> dict[str, Any]:
+                      assignment_mode: str | None = None,
+                      person_ids: Mapping[int, AbstractSet[str]] | None = None,
+                      person_weight: float = 0.0) -> dict[str, Any]:
     """Return deterministic compact islands and separately positioned density outliers."""
+    if not math.isfinite(person_weight) or not 0.0 <= person_weight <= 1.0:
+        raise ValueError("Das Personengewicht muss zwischen 0 und 1 liegen.")
     if assignment_mode is None:
         assignment_mode = "dbscan" if assignment_threshold is None else "manual"
     if assignment_mode not in ("adaptive", "manual", "dbscan"):
@@ -192,13 +323,50 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
         return {"clusters": [], "outliers": []}
     if not np.isfinite(vectors).all():
         raise ValueError("Embeddings enthalten ungültige Werte.")
+    people_by_image = person_ids or {}
+    confirmed_people = ([frozenset(people_by_image.get(int(image_id), ())) for image_id in ids]
+                        if person_weight > 0.0 else [frozenset() for _ in ids])
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     normalized = vectors / np.maximum(norms, 1e-12)
+    person_candidates = [[] for _ in ids]
+    if person_weight > 0.0:
+        person_image_order = np.argsort(ids, kind="stable")
+        person_postings = _build_person_postings(confirmed_people, person_image_order)
+        person_candidates = _build_person_candidate_graph(confirmed_people, person_postings)
     neighbors = []
     for start in range(0, len(ids), 512):
         similarities = np.clip(normalized[start:start + 512] @ normalized.T, -1.0, 1.0)
-        for row in similarities:
-            nearby = np.flatnonzero(row >= 0.72)
+        for row_offset, row in enumerate(similarities):
+            image_index = start + row_offset
+            if person_weight > 0.0 and confirmed_people[image_index]:
+                # Limit semantic comparisons to the top 64 semantic neighbors;
+                # add at most 64 person-overlap candidates to catch person-only
+                # matches. Their union is bounded at 128 before the usual
+                # strongest-64 neighbor truncation below.
+                semantic_candidates = np.flatnonzero(row >= 0.72)
+                if len(semantic_candidates) > MAX_PERSON_CANDIDATES:
+                    semantic_candidates = semantic_candidates[
+                        np.argsort(-row[semantic_candidates], kind="stable")[
+                            :MAX_PERSON_CANDIDATES]]
+                candidate_indices = semantic_candidates.tolist()
+                candidate_set = set(candidate_indices)
+                candidate_indices.extend(candidate for candidate in person_candidates[image_index]
+                                          if candidate not in candidate_set)
+                candidate_indices.sort()
+                for candidate in candidate_indices:
+                    target_people = confirmed_people[image_index]
+                    candidate_people = confirmed_people[candidate]
+                    if target_people and candidate_people:
+                        jaccard = (len(target_people & candidate_people) /
+                                   len(target_people | candidate_people))
+                        row[candidate] = ((1.0 - person_weight) * row[candidate] +
+                                          person_weight * jaccard)
+                nearby = _select_neighbor_indices(
+                    row, candidate_indices, person_candidates[image_index])
+            else:
+                # With no confirmed identity, preserve the original semantic
+                # neighbor search exactly, including its usual top-64 limit.
+                nearby = np.flatnonzero(row >= 0.72)
             if len(nearby) > 64:
                 nearby = nearby[np.argsort(-row[nearby], kind="stable")[:64]]
             neighbors.append(nearby.tolist())
@@ -226,8 +394,8 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
         references = _representative_indices(cores, ids)
         core_references.append(references)
         if assignment_mode == "adaptive" and references:
-            reference_vectors = normalized[references]
-            similarities = reference_vectors @ reference_vectors.T
+            similarities = _reference_similarities(
+                references, normalized, confirmed_people, person_weight)
             intra_cluster = similarities[np.triu_indices(len(references), k=1)]
             adaptive_thresholds.append(_adaptive_threshold(intra_cluster))
         else:
@@ -243,7 +411,12 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
             if assignment_mode == "manual":
                 similarities = normalized[idx] @ prototypes_matrix.T
                 candidate_groups = list(range(len(groups)))
-                scores = [float(similarities[group_index]) for group_index in candidate_groups]
+                scores = []
+                for group_index in candidate_groups:
+                    references = core_references[group_index]
+                    scores.append(_manual_assignment_score(
+                        idx, references, prototypes_matrix[group_index], normalized,
+                        confirmed_people, person_weight))
             else:
                 prototype_scores = normalized[idx] @ prototypes_matrix.T
                 candidate_groups = sorted(
@@ -260,8 +433,15 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
                 scores = []
                 for group_index in candidate_groups:
                     references = core_references[group_index]
-                    scores.append(_nearest_core_score(
-                        normalized[idx], normalized[references]))
+                    semantic_scores = normalized[references] @ normalized[idx]
+                    person_scores = _jaccard_scores(idx, references, confirmed_people)
+                    combined_scores = _blend_scores(
+                        semantic_scores, references, person_scores, person_weight)
+                    if len(combined_scores):
+                        nearest = np.sort(combined_scores)[-min(3, len(combined_scores)):]
+                        scores.append(float(np.mean(nearest)))
+                    else:
+                        scores.append(-1.0)
             ranking = sorted(range(len(candidate_groups)),
                              key=lambda index: (-scores[index],
                                                 cluster_ids[candidate_groups[index]]))
@@ -390,7 +570,9 @@ def _density_groups_from_neighbors(neighbors: list[np.ndarray | list[int]],
 def embedding_fingerprint(model_id: str, model_version: str, image_ids: np.ndarray,
                           matrix: np.ndarray, assignment_threshold: float | None = DEFAULT_ASSIGNMENT_THRESHOLD,
                           assignment_margin: float = ASSIGNMENT_MARGIN,
-                          assignment_mode: str | None = None) -> str:
+                          assignment_mode: str | None = None,
+                          person_ids: Mapping[int, AbstractSet[str]] | None = None,
+                          person_weight: float = 0.0) -> str:
     digest = hashlib.sha256()
     digest.update(LAYOUT_VERSION.encode())
     digest.update(model_id.encode())
@@ -398,6 +580,15 @@ def embedding_fingerprint(model_id: str, model_version: str, image_ids: np.ndarr
     digest.update(repr(assignment_threshold).encode())
     digest.update(repr(assignment_margin).encode())
     digest.update(repr(assignment_mode).encode())
+    if person_weight > 0.0:
+        digest.update(b"person-weight:")
+        digest.update(repr(person_weight).encode())
+        people_by_image = person_ids or {}
+        relevant_people = tuple(
+            (int(image_id), tuple(sorted(people_by_image.get(int(image_id), ()))))
+            for image_id in np.asarray(image_ids, dtype=np.int64)
+        )
+        digest.update(repr(relevant_people).encode())
     digest.update(np.asarray(image_ids, dtype="<i8").tobytes())
     digest.update(np.ascontiguousarray(matrix, dtype="<f4").tobytes())
     return digest.hexdigest()

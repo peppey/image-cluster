@@ -61,10 +61,41 @@ def test_touched_but_identical_content_not_reembedded(ctx, photos, embedder):
     p = make_image(photos / "a.jpg")
     ctx.add_source(str(photos))
     run_sync(ctx)
+    imported_at = ctx.s.repo.get_image(1)["imported_at"]
     os.utime(p, ns=(5, 5_000_000_000))
     job = run_sync(ctx)
     assert (job.stats.updated, job.stats.skipped) == (0, 1)
     assert embedder.images_embedded == 1
+    assert ctx.s.repo.get_image(1)["imported_at"] == imported_at
+
+
+def test_sync_all_sources_continues_after_unreachable_source(ctx, tmp_path):
+    first = tmp_path / "sources" / "a"
+    offline = tmp_path / "sources" / "b"
+    last = tmp_path / "sources" / "c"
+    make_image(first / "one.jpg")
+    offline.mkdir(parents=True)
+    make_image(last / "two.jpg", color=(0, 200, 0))
+    ctx.add_source(str(first))
+    ctx.add_source(str(offline))
+    ctx.add_source(str(last))
+    offline.rmdir()
+
+    job = run_sync(ctx)
+
+    assert job.state == "completed"
+    assert job.source_total == 3 and job.sources_completed == 3
+    assert job.stats.new == 2 and job.stats.unreachable == [str(offline)]
+    assert any(str(offline) in warning and "nicht erreichbar" in warning
+               for warning in job.stats.warnings)
+    assert ctx.s.repo.counts()["available"] == 2
+
+
+def test_sync_all_without_sources_completes(ctx):
+    job = run_sync(ctx)
+
+    assert job.state == "completed"
+    assert job.source_total == job.sources_completed == 0
 
 
 def test_deleted_marked_missing_and_restored(ctx, photos):
