@@ -20,7 +20,7 @@ def confirmed_people(face_client, ctx, photos, monkeypatch):
         "analyze",
         lambda image: [
             Detection((1, 2, 8, 9), 0.99, 0.9, np.array([1.0, 0.0])),
-            Detection((10, 12, 18, 20), 0.98, 0.8, np.array([0.0, 1.0])),
+            Detection((10, 12, 18, 16), 0.98, 0.8, np.array([0.0, 1.0])),
         ],
     )
     records = (
