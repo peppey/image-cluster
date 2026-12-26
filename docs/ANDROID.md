@@ -53,6 +53,14 @@ Requirements: JDK 17 and Android SDK Platform 35. The app supports Android 8.0
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
+The checked-in wrapper JAR matches the official Gradle 8.11.1 release
+(`2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046`).
+The wrapper verifies the distribution against the SHA-256 published by the
+[Gradle version service](https://services.gradle.org/versions/all). CI checks
+wrapper JAR provenance using Gradle's wrapper-validation action before running
+the wrapper; Actions are pinned to full commit IDs. GitHub-hosted CI still
+requires approval if the repository marks a pull request run `action_required`.
+
 The test build is at `app/build/outputs/apk/debug/app-debug.apk`. Check its
 observed size with `stat -c '%s' app/build/outputs/apk/debug/app-debug.apk` and
 its signature with `apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk`.
