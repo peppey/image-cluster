@@ -1,6 +1,7 @@
 package org.peppey.fotoatlas
 
 import java.io.ByteArrayInputStream
+import java.util.concurrent.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -28,6 +29,14 @@ class SourceIdentityTest {
     @Test(expected = IllegalArgumentException::class)
     fun contentHashRejectsOverLimitInput() {
         SourceIdentity.sha256(ByteArrayInputStream(byteArrayOf(1, 2)), 1)
+    }
+
+    @Test(expected = CancellationException::class)
+    fun contentHashChecksCancellationBetweenReads() {
+        var checks = 0
+        SourceIdentity.sha256(ByteArrayInputStream(byteArrayOf(1, 2)), 10) {
+            ++checks >= 3
+        }
     }
 
     @Test(expected = IllegalArgumentException::class)

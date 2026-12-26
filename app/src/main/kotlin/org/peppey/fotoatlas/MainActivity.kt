@@ -55,14 +55,20 @@ class MainActivity : Activity() {
         val screen = createScreen()
         setContentView(screen)
         screen.requestApplyInsets()
+        if (!processCacheCleanupDone) {
+            processCacheCleanupDone = true
+            if (!cleanupAbandonedPreviews()) {
+                status.text = "Temporäre Vorschaudateien konnten nicht vollständig bereinigt werden."
+                status.contentDescription = status.text
+            }
+        }
         reconcilePersistedGrants()
         refreshSources()
         refreshPhotos()
     }
 
     override fun onDestroy() {
-        stopped.set(true)
-        scanCancellation?.cancel()
+        requestStop()
         worker.shutdownNow()
         thumbnailWorker.shutdownNow()
         catalog.close()
@@ -147,7 +153,7 @@ class MainActivity : Activity() {
             }, weighted())
         })
         indexButton = button("Indexieren") {
-            if (scanning.get()) stopped.set(true) else indexSources()
+            if (scanning.get()) requestStop() else indexSources()
         }
         page.addView(indexButton)
         status = TextView(this).apply {
@@ -214,6 +220,11 @@ class MainActivity : Activity() {
                     )
                 }
             }
+    }
+
+    private fun requestStop() {
+        stopped.set(true)
+        scanCancellation?.cancel()
     }
 
     private fun addSelectedSource(uri: Uri, result: Intent, folder: Boolean) {
@@ -285,8 +296,7 @@ class MainActivity : Activity() {
 
     private fun indexSources() {
         if (!scanning.compareAndSet(false, true)) {
-            stopped.set(true)
-            scanCancellation?.cancel()
+            requestStop()
             return
         }
         stopped.set(false)
@@ -351,7 +361,7 @@ class MainActivity : Activity() {
                                 ) ?: throw IllegalStateException("Unavailable document")
                                 val hash = asset.use { descriptor ->
                                     descriptor.createInputStream().use {
-                                        SourceIdentity.sha256(it, MAX_IMAGE_BYTES)
+                                        SourceIdentity.sha256(it, MAX_IMAGE_BYTES) { stopped.get() }
                                     }
                                 }
                                 catalog.addPhoto(
@@ -436,13 +446,15 @@ class MainActivity : Activity() {
                 cancellation,
             ) ?: throw IllegalStateException("Folder provider unavailable")
             cursor.use {
+                requireCompleteProviderResult(cursor)
                 val idColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val mimeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 while (cursor.moveToNext()) {
                     if (stopped.get()) throw android.os.OperationCanceledException()
                     rowsRead++
                     if (rowsRead > MAX_DOCUMENTS) throw IllegalStateException("Folder scan limit reached")
-                    val id = cursor.getString(idColumn) ?: continue
+                    val id = cursor.getString(idColumn)
+                        ?: throw IllegalStateException("Folder provider returned an invalid row")
                     if (!visited.add(id)) continue
                     val mime = cursor.getString(mimeColumn)
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
@@ -452,6 +464,7 @@ class MainActivity : Activity() {
                         result += DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
                     }
                 }
+                requireCompleteProviderResult(cursor)
             }
         }
         return result
@@ -476,13 +489,25 @@ class MainActivity : Activity() {
             contentResolver.query(uri, projection, null, null, null, cancellation)
         }
         return cursor?.use { cursor ->
+            requireCompleteProviderResult(cursor)
             if (!cursor.moveToFirst()) return@use null
-            DocumentMetadata(
+            val metadata = DocumentMetadata(
                 cursor.string(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
                 cursor.long(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
                 cursor.long(DocumentsContract.Document.COLUMN_SIZE),
                 cursor.string(DocumentsContract.Document.COLUMN_MIME_TYPE),
             )
+            requireCompleteProviderResult(cursor)
+            metadata
+        }
+    }
+
+    private fun requireCompleteProviderResult(cursor: Cursor) {
+        val extras = cursor.extras
+        if (extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+            !extras.getString(DocumentsContract.EXTRA_ERROR).isNullOrBlank()
+        ) {
+            throw IllegalStateException("Document provider returned incomplete results")
         }
     }
 
@@ -584,9 +609,23 @@ class MainActivity : Activity() {
             }
             BitmapFactory.decodeFile(snapshot.absolutePath, options)
         } finally {
-            snapshot.delete()
+            if (snapshot.exists() && !snapshot.delete()) reportPreviewCleanupFailure()
         }
     }.getOrNull()
+
+    private fun cleanupAbandonedPreviews(): Boolean {
+        val snapshots = cacheDir.listFiles { file ->
+            file.name.startsWith("fotoatlas-view-") && file.name.endsWith(".image")
+        } ?: return false
+        return snapshots.all { !it.exists() || it.delete() || !it.exists() }
+    }
+
+    private fun reportPreviewCleanupFailure() {
+        if (!isFinishing && !isDestroyed) runOnUiThread {
+            status.text = "Eine temporäre Vorschau konnte nicht bereinigt werden. Die App versucht es beim nächsten Start erneut."
+            status.contentDescription = status.text
+        }
+    }
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
@@ -607,5 +646,6 @@ class MainActivity : Activity() {
         private const val MAX_DOCUMENTS = 50_000
         private const val MAX_DEPTH = 64
         private const val MAX_GRID_PHOTOS = 60
+        @Volatile private var processCacheCleanupDone = false
     }
 }

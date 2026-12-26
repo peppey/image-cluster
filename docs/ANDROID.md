@@ -4,9 +4,9 @@ The `app/` module is a standalone native Kotlin app. It does not use the desktop
 HTTP server or a WebView, requests no broad storage permission, and declares no
 Internet permission. Android's document picker grants read access only to the
 files/folders the user selects. The app stores its index in its private SQLite
-database and does not copy or modify the selected originals. Source identifiers
-are stable hashes of their persisted document URI; URI values and file names are
-not written to application logs.
+database and never modifies selected originals. Source identifiers are stable
+hashes of their persisted document URI; URI values and file names are not written
+to application logs.
 
 The app itself has no network permission or remote service. A selected Android
 document provider may represent remote storage and may need connectivity; that
@@ -26,8 +26,10 @@ permission loss, and provider or file errors preserve existing entries.
 The Android database is independent of the desktop database.
 Scanning is bounded to 50,000 documents and 64 folder levels; individual image
 hash reads are limited to 256 MiB. Preview decoding snapshots at most 32 MiB in
-app-private cache, deletes the temporary copy after decoding, and rejects images
-above 80 million pixels. The gallery queries at most 60 indexed items at a time.
+app-private cache and attempts to delete that temporary copy after decoding.
+Process-death leftovers are removed at the next process start when possible.
+Preview decoding rejects images above 80 million pixels. The gallery queries at
+most 60 indexed items at a time.
 Stop requests are checked between documents and passed to cancellable SAF
 queries/open calls; a provider that ignores cancellation can still delay a stop.
 
