@@ -193,7 +193,7 @@ verwenden keine echten CLIP-Gewichte oder privaten Bilder.
 ### CI und Dependabot
 
 `CI` läuft bei Pull Requests und Pushes auf `main`: Die vollständige Suite läuft unter Linux
-mit Python 3.10, 3.12–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
+mit Python 3.10–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
 API-/UI-Smoke-Test aus; die Face-Integration setzt POSIX-Dateirechte voraus. Node prüft die
 JavaScript-Syntax und führt die bestehenden UI-Tests aus. Es gibt keinen konfigurierten Linter
 oder Type-Checker. Es werden weder Modelle noch private Bilder, NAS oder Secrets benötigt.
