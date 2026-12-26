@@ -20,6 +20,7 @@ CHILD = r"""<!doctype html><meta name="viewport" content="width=device-width, in
 <script>
 let calls = [];
 let confirmResult = true;
+let downloadAttempts = 0;
 window.confirm = () => confirmResult;
 window.fetch = async (path, opts = {}) => {
   const b = opts.body ? JSON.parse(opts.body) : null;
@@ -31,8 +32,12 @@ window.fetch = async (path, opts = {}) => {
   if (path.startsWith("/api/dialog/folder")) data = {path:"/chosen"};
   if (path === "/api/faces/models/import") data = {cancelled:true};
   if (path === "/api/faces/models/download/status") data = {state:"idle"};
-  if (path === "/api/faces/models/download" && b) data = {
-    state:"running",kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"};
+  if (path === "/api/faces/models/download" && b) {
+    downloadAttempts++;
+    data = downloadAttempts === 1
+      ? {state:"running",kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"}
+      : {state:"failed",kind:b.kind,received:0,total:232589,message:"Download nicht möglich. Internetverbindung prüfen."};
+  }
   if (path === "/api/faces/models/download/cancel") data = {
     state:"cancelled",kind:"yunet",received:32768,total:232589,message:"Download abgebrochen"};
   if (path === "/api/faces/settings") data = {enabled:!!window.faceBroken,yunet_available:false,sface_available:false,
@@ -90,6 +95,8 @@ window.fetch = async (path, opts = {}) => {
   await q("#face-download-retry").onclick();
   if (calls.filter(c => c.path === "/api/faces/models/download" && c.b).length !== 2)
     throw Error("download retry missing");
+  if (!el.textContent.includes("Internetverbindung prüfen") || !q("#face-download-retry"))
+    throw Error("download failure guidance missing");
   q("#shared-cache-path").value = " ";
   await q("#shared-cache-save").onclick();
   if (!calls.some(c => c.path === "/api/settings" && c.b?.shared_cache_path === "")) throw Error("cache clear");

@@ -85,6 +85,17 @@ def body(kind="yunet"):
     return {"kind": kind, "trusted": True}
 
 
+def wait_for_face_download(client):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        response = client.get("/api/faces/models/download/status")
+        assert response.headers["cache-control"] == "no-store"
+        if response.json()["state"] not in ("running", "cancelling"):
+            return response.json()
+        time.sleep(0.01)
+    pytest.fail("model download job did not finish")
+
+
 def stub_model_download(monkeypatch, data=b"yunet", *,
                         kind="yunet", advertised_length=True, extra_chunks=()):
     import visual_atlas.faces as faces
@@ -1048,17 +1059,110 @@ def test_download_api_requires_consent_preserves_models_and_never_activates(
                           json={"kind": "sface", "consent": True})
     assert started.status_code == 200
     assert started.headers["cache-control"] == "no-store"
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
-        status = client.get("/api/faces/models/download/status")
-        assert status.headers["cache-control"] == "no-store"
-        if status.json()["state"] not in ("running", "cancelling"):
-            break
-        time.sleep(0.01)
-    assert status.json()["state"] == "completed"
+    assert wait_for_face_download(client)["state"] == "completed"
     assert ctx.config.face_yunet_path == existing_yunet
     assert ctx.config.face_enabled is False
     assert events["request"].data is None
     assert not events["request"].has_header("Cookie")
     assert not events["request"].has_header("Authorization")
     assert client.get("/api/faces/settings").json()["sface_available"] is True
+
+
+def test_download_api_cancel_stops_stream_without_changing_models(
+        ctx, private_root, monkeypatch, cv2_mock):
+    import visual_atlas.faces as faces
+
+    client = TestClient(create_app(ctx))
+    stub_model_download(monkeypatch, b"sface", kind="sface")
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Response:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return faces._PINNED_FACE_DOWNLOADS["sface"]["url"]
+
+        def read(self, _size):
+            entered.set()
+            release.wait(2)
+            return b"sface"
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(faces, "build_opener", lambda *_args: Opener())
+    assert client.post("/api/faces/models/download",
+                       json={"kind": "sface", "consent": True}).status_code == 200
+    assert entered.wait(2)
+    settings_done = threading.Event()
+    settings_response = []
+
+    def read_settings():
+        try:
+            settings_response.append(client.get("/api/faces/settings").status_code)
+        finally:
+            settings_done.set()
+
+    settings_thread = threading.Thread(target=read_settings, daemon=True)
+    settings_thread.start()
+    settings_not_blocked = settings_done.wait(0.75)
+    response = client.post("/api/faces/models/download/cancel")
+    assert response.json()["state"] == "cancelling"
+    release.set()
+    settings_thread.join(2)
+    assert settings_not_blocked and settings_response == [200]
+    result = wait_for_face_download(client)
+    assert result["state"] == "cancelled", result
+    assert ctx.config.face_sface_path is None and ctx.config.face_enabled is False
+    assert not list((private_root / "models" / "faces").glob(".face-download-*"))
+    assert not list((private_root / "models" / "faces").glob("sface-*.onnx"))
+
+
+def test_download_api_offline_failure_is_actionable_and_preserves_existing_models(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    import visual_atlas.faces as faces
+
+    client = TestClient(create_app(ctx))
+    source = tmp_path / "existing-yunet.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    existing_yunet = ctx.config.face_yunet_path
+    stub_model_download(monkeypatch, b"sface", kind="sface")
+
+    class OfflineOpener:
+        def open(self, *_args, **_kwargs):
+            raise OSError("private server detail")
+
+    monkeypatch.setattr(faces, "build_opener", lambda *_args: OfflineOpener())
+    assert client.post("/api/faces/models/download",
+                       json={"kind": "sface", "consent": True}).status_code == 200
+    result = wait_for_face_download(client)
+    assert result["state"] == "failed"
+    assert "Internetverbindung" in result["message"]
+    assert "private server detail" not in str(result)
+    assert ctx.config.face_yunet_path == existing_yunet
+    assert ctx.config.face_sface_path is None and ctx.config.face_enabled is False
+    assert not list((private_root / "models" / "faces").glob(".face-download-*"))
+
+
+def test_rollback_preserves_model_until_trust_record_is_removed(
+        private_root, tmp_path, cv2_mock):
+    from visual_atlas.faces import discard_imported_face_model
+
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    model = import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    register_face_model(private_root, model, "yunet", sha(b"yunet"))
+    with pytest.raises(ValueError):
+        discard_imported_face_model(private_root, model)
+    assert model.exists()
+    assert discover_face_models(private_root)["yunet"] == str(model)

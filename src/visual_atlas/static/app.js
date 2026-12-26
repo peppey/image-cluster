@@ -102,7 +102,9 @@ async function pickFaceModel(kind) {
 }
 
 let faceDownloadPoller = null;
+let faceDownloadGeneration = 0;
 function stopFaceDownloadPolling() {
+  faceDownloadGeneration++;
   clearTimeout(faceDownloadPoller);
   faceDownloadPoller = null;
 }
@@ -1075,8 +1077,9 @@ views.settings = async (el) => {
           aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
           <div style="width:${percent}%"></div></div>
           <p class="small muted">${job.phase === "verifying" ? "Prüfe Modell …" :
-            `${fmtBytes(received)} von ${fmtBytes(total)}`}</p>
-          ${job.phase === "downloading" ? `<button type="button" class="secondary"
+            job.phase === "committing" ? "Speichere geprüftes Modell …" :
+              `${fmtBytes(received)} von ${fmtBytes(total)}`}</p>
+          ${["downloading", "verifying"].includes(job.phase) ? `<button type="button" class="secondary"
             id="face-download-cancel" ${job.state === "cancelling" ? "disabled" : ""}>
             Abbrechen</button>` : ""}` : ""}
         ${["failed", "cancelled"].includes(job.state) ?
@@ -1098,12 +1101,21 @@ views.settings = async (el) => {
             const modelStatus = $(`#face-${kind}-status`, el);
             if (modelStatus) modelStatus.textContent = faces[`${kind}_available`]
               ? "Lokales Modell vorhanden" : "Noch keine lokale Modell-Datei";
+            const downloadButton = $(`#face-${kind}-download`, el);
+            if (downloadButton) {
+              downloadButton.disabled = !!faces[`${kind}_available`];
+              downloadButton.textContent = faces[`${kind}_available`]
+                ? "Vorhandenes Modell behalten"
+                : `${kind === "yunet" ? "YuNet" : "SFace"} herunterladen`;
+            }
           }
         } catch (e) { toast(e.message, true); }
       }
       const cancelButton = $("#face-download-cancel", el);
       if (cancelButton) cancelButton.onclick = guard(async () => {
+        const generation = faceDownloadGeneration;
         const update = await api("/faces/models/download/cancel", { method: "POST" });
+        if (generation !== faceDownloadGeneration || !el.isConnected) return;
         await renderFaceDownload(update);
         if (["running", "cancelling"].includes(update.state)) watchFaceDownload();
       });
@@ -1111,13 +1123,18 @@ views.settings = async (el) => {
       if (retryButton) retryButton.onclick = () => startFaceDownload(job.kind);
     };
     const pollFaceDownload = async () => {
+      const generation = faceDownloadGeneration;
+      if (!el.isConnected) return;
       try {
         const job = await api("/faces/models/download/status");
+        if (generation !== faceDownloadGeneration || !el.isConnected) return;
         await renderFaceDownload(job);
+        if (generation !== faceDownloadGeneration || !el.isConnected) return;
         if (["running", "cancelling"].includes(job.state)) {
           faceDownloadPoller = setTimeout(pollFaceDownload, 500);
         } else faceDownloadPoller = null;
       } catch (e) {
+        if (generation !== faceDownloadGeneration || !el.isConnected) return;
         faceDownloadPoller = null;
         toast(e.message, true);
       }
@@ -1135,10 +1152,12 @@ Version: ${model.version} · Lizenz: ${model.license} · Größe: ${fmtBytes(mod
 Dabei wird ausschließlich dieses Modell abgerufen. Es werden keine Fotos, Gesichter oder persönlichen
 Daten übertragen. Der Anbieter sieht die Download-Anfrage. Gesichtserkennung wird nicht aktiviert.`);
       if (!allowed) return;
+      const generation = faceDownloadGeneration;
       try {
         const job = await api("/faces/models/download", {
           method: "POST", body: { kind, consent: true },
         });
+        if (generation !== faceDownloadGeneration || !el.isConnected) return;
         await renderFaceDownload(job);
         if (["running", "cancelling"].includes(job.state)) watchFaceDownload();
       } catch (e) { toast(e.message, true); }
