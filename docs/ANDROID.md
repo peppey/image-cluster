@@ -6,10 +6,14 @@ Internet permission. Android's document picker grants read access only to the
 files/folders the user selects. The app stores its index in its private SQLite
 database and never modifies selected originals. Source identifiers are stable
 hashes of their persisted document URI; URI values and file names are not written
-to application logs.
+to application logs. This is a device/provider-local handle, not a portable NAS
+identity. SAF does not reliably identify whether a selected URI is physically
+local or remote.
 
-The app itself has no network permission or remote service. A selected Android
-document provider may represent remote storage and may need connectivity; that
+The app itself has no network permission or remote service. The separate
+“Netzwerk/NAS-Anbieter” picker is only a user-intent entry point to Android's
+SAF provider picker; Fotoatlas cannot verify that the selected provider is a NAS
+or that it is remote. A selected provider may need connectivity, and that
 provider behavior is outside the current offline/NAS support contract.
 
 ## Current scope
@@ -55,11 +59,22 @@ parity with desktop OpenCLIP transforms or a particular published CLIP
 checkpoint. Text uses ROOT-locale lowercase, Unicode-word/punctuation
 separation, UTF-8 byte-to-Unicode mapping, BPE merges with `</w>`, then the
 declared start/end/pad tokens. It does not apply desktop `ftfy` or HTML cleanup.
-A trusted, licensed image/text model and its compatible tokenizer
-must be obtained and exported separately; none is included, supplied, or
-downloaded by this repository. No verified exporter or production model bundle
-is currently provided, so semantic results are unavailable until a compatible
-package is independently produced and verified.
+A local-only exporter is provided at `tools/export_android_clip.py`. It accepts
+only an operator-supplied `.safetensors` OpenCLIP checkpoint, requires a
+separately verified checkpoint SHA-256, HTTPS provenance reference, and a
+license expression entered by the operator, and does not download model data.
+Its optional dependencies are version-pinned by the `android-export` extra.
+The exporter rejects model metadata outside the declared ViT-B-32 dimensions,
+input size, tokenizer context, and normalization profile; it emits image and
+text ONNX graphs, tokenizer files, per-file hashes, and a deterministic,
+bounded archive. Those manifest provenance fields are declarations, not
+independent proof of checkpoint origin, license rights, or package integrity.
+The exported Android profile remains distinct from desktop OpenCLIP: Android's
+text cleanup, image decoding/resampling, and preprocessing have not passed
+embedding or ranking parity tests. The exporter has not yet been validated with
+a real licensed checkpoint, and no weights are included or automatically
+downloaded. Therefore it is an offline export tool, not a verified production
+model delivery; no production semantic quality or parity is claimed.
 The fingerprint is an explicit user-supplied trust decision, not a signature
 or a repository-maintained allowlist. Import only from independently trusted
 sources: ONNX graphs are native-runtime inputs and this app does not yet enforce
@@ -85,9 +100,9 @@ cleanup commits rolls back that transaction; cleanup already committed for an
 earlier completed source is retained. A provider that ignores cancellation can
 still delay an active read.
 
-This is **not yet desktop feature parity**. No production ONNX weights,
-tokenizer package, or validated Android exporter is included. Results are
-model-package-specific and cannot be assumed compatible with desktop
+This is **not yet desktop feature parity**. No production ONNX weights or
+validated real-checkpoint export is included. Results are model-package-specific
+and cannot be assumed compatible with desktop
 `ViT-B-32` / `laion2b_s34b_b79k`. Android supports only OS-provided SAF
 providers, which may expose remote storage if configured by the user; direct
 NAS/SMB setup, guaranteed offline NAS behavior, and the desktop
@@ -105,7 +120,11 @@ Requirements: JDK 17 and Android SDK Platform 35. The app supports Android 8.0
 
 ```bash
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
+python -m pytest tests/test_android_clip_export.py
 ```
+
+The Python command requires the repository's development dependencies
+(`python -m pip install -e '.[dev]'`).
 
 The checked-in wrapper JAR matches the official Gradle 8.11.1 release
 (`2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046`).
@@ -116,8 +135,20 @@ the wrapper; Actions are pinned to full commit IDs. GitHub-hosted CI still
 requires approval if the repository marks a pull request run `action_required`.
 
 The test build is at `app/build/outputs/apk/debug/app-debug.apk`. Check its
-observed size with `stat -c '%s' app/build/outputs/apk/debug/app-debug.apk` and
-its signature with `apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk`.
+observed byte size and digest with:
+
+```bash
+stat -c '%s' app/build/outputs/apk/debug/app-debug.apk
+sha256sum app/build/outputs/apk/debug/app-debug.apk
+aapt dump badging app/build/outputs/apk/debug/app-debug.apk | head -1
+apksigner verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk
+```
+
+The `aapt` output reports package name, `versionCode`, and `versionName`;
+`apksigner` reports the signing certificate SHA-256. For an update, compare the
+package name and certificate digest with the installed/prior APK and confirm the
+new `versionCode` is greater. Record the observed APK size and SHA-256; do not
+treat a locally generated debug signature as a stable release identity.
 The debug APK is test-only and is signed with the local Gradle debug key; it is
 not a release artifact. CI uploads the APK as a private, 14-day workflow
 artifact only when the repository is private, with no signing secrets or public
@@ -137,7 +168,8 @@ different machine may use a different debug key and fail to update an existing
 install; uninstalling it removes app-private data. No permanent signing key is
 created or configured here. A signed release requires the owner to provision a
 private key and secure backup process; never put that key in the repository or
-CI logs.
+CI logs. No permanent key, signed release APK, or public binary is provided
+here.
 
 No emulator/device install, real model quality/parity, update-preservation,
 real NAS, or real-photo test is claimed unless separately run and recorded.

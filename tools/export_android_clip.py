@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
+import os
 import tempfile
 import zipfile
 from pathlib import Path
@@ -17,7 +19,7 @@ EXPORTER_VERSION = "fotoatlas-android-export/1.0.0"
 OPEN_CLIP_VERSION = "2.24.0"
 TORCH_VERSION = "2.10.0"
 ONNX_VERSION = "1.21.0"
-MAX_CHECKPOINT_BYTES = 2 * 1024**3
+MAX_CHECKPOINT_BYTES = 1024**3
 MAX_ARTIFACT_BYTES = 512 * 1024**2
 MAX_BUNDLE_BYTES = 1024**3
 ARTIFACTS = ("image.onnx", "text.onnx", "vocab.json", "merges.txt")
@@ -53,12 +55,15 @@ def build_manifest(
     if set(artifacts) != set(ARTIFACTS):
         raise ValueError("Exporter artifact set does not match the Android profile")
     parsed_url = urlparse(source_url)
-    if parsed_url.scheme != "https" or not parsed_url.netloc or parsed_url.username:
+    if (parsed_url.scheme != "https" or not parsed_url.hostname or
+            parsed_url.username is not None or parsed_url.password is not None):
         raise ValueError("Source reference must be an HTTPS URL without credentials")
     if not license_expression.strip() or len(license_expression) > 128:
         raise ValueError("A reviewed model license expression is required")
     if len(source_sha256) != 64 or any(c not in "0123456789abcdef" for c in source_sha256):
         raise ValueError("Invalid checkpoint SHA-256")
+    if (dimensions, context_length, input_size) != (512, 77, 224):
+        raise ValueError("Checkpoint architecture does not match the declared ViT-B-32 profile")
     manifest = {
         "profile": PROFILE,
         "model_id": MODEL_ID,
@@ -99,17 +104,27 @@ def write_bundle(output: Path, artifacts: dict[str, bytes], manifest: bytes) -> 
     files = {"manifest.json": manifest, **artifacts}
     if any(len(content) > MAX_ARTIFACT_BYTES for content in files.values()):
         raise ValueError("An artifact exceeds the Android import size limit; no quantized fallback is used")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as bundle:
-        for name in sorted(files):
-            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.create_system = 3
-            info.external_attr = 0o100600 << 16
-            info.compress_type = zipfile.ZIP_STORED
-            bundle.writestr(info, files[name])
-    if output.stat().st_size > MAX_BUNDLE_BYTES:
-        output.unlink(missing_ok=True)
+    if sum(map(len, files.values())) > MAX_BUNDLE_BYTES:
         raise ValueError("Bundle exceeds the Android import size limit")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".fotoatlas-", suffix=".zip",
+                                         delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        with zipfile.ZipFile(temporary_path, "w", compression=zipfile.ZIP_STORED) as bundle:
+            for name in sorted(files):
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.create_system = 3
+                info.external_attr = 0o100600 << 16
+                info.compress_type = zipfile.ZIP_STORED
+                bundle.writestr(info, files[name])
+        if temporary_path.stat().st_size > MAX_BUNDLE_BYTES:
+            raise ValueError("Bundle exceeds the Android import size limit")
+        os.replace(temporary_path, output)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     return sha256_file(output)
 
 
@@ -145,7 +160,7 @@ def export(args: argparse.Namespace) -> str:
     from safetensors.torch import load_file
     from open_clip.tokenizer import SimpleTokenizer
 
-    if open_clip.__version__ != OPEN_CLIP_VERSION:
+    if importlib.metadata.version("open_clip_torch") != OPEN_CLIP_VERSION:
         raise RuntimeError(f"Expected open_clip_torch {OPEN_CLIP_VERSION}")
     if torch.__version__.split("+")[0] != TORCH_VERSION:
         raise RuntimeError(f"Expected torch {TORCH_VERSION}")
@@ -170,9 +185,16 @@ def export(args: argparse.Namespace) -> str:
     input_size = int(model.visual.image_size[0] if isinstance(model.visual.image_size, tuple)
                      else model.visual.image_size)
     dimensions = int(model.text_projection.shape[-1])
+    if (input_size, dimensions, context_length) != (224, 512, 77):
+        raise RuntimeError("Checkpoint architecture does not match the declared ViT-B-32 profile")
     preprocess = model.visual.preprocess_cfg
     mean = [float(value) for value in preprocess["mean"]]
     std = [float(value) for value in preprocess["std"]]
+    expected_mean = [0.48145466, 0.4578275, 0.40821073]
+    expected_std = [0.26862954, 0.26130258, 0.27577711]
+    if any(abs(actual - expected) > 1e-7 for actual, expected in zip(mean, expected_mean)) or \
+            any(abs(actual - expected) > 1e-7 for actual, expected in zip(std, expected_std)):
+        raise RuntimeError("Checkpoint preprocessing metadata differs from the declared profile")
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -201,6 +223,8 @@ def export(args: argparse.Namespace) -> str:
                 do_constant_folding=True,
                 dynamo=False,
             )
+        onnx.checker.check_model(str(image_path))
+        onnx.checker.check_model(str(text_path))
         tokenizer_vocab = json.dumps(
             tokenizer.encoder, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode()
@@ -225,7 +249,7 @@ def export(args: argparse.Namespace) -> str:
             start_token=int(tokenizer.sot_token_id),
             end_token=int(tokenizer.eot_token_id),
             pad_token=0,
-            torch_version=torch.__version__,
+            torch_version=TORCH_VERSION,
         )
         return write_bundle(output, artifact_data, manifest)
 

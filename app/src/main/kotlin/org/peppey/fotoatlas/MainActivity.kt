@@ -138,7 +138,7 @@ class MainActivity : Activity() {
             text = "Fotoatlas"
             textSize = 28f
             setTextColor(0xff172c36.toInt())
-            contentDescription = "Fotoatlas, lokale Fotos"
+            contentDescription = "Fotoatlas, ausgewählte Fotos"
         })
         page.addView(TextView(this).apply {
             text = "Index der ausgewählten Quelle · nur lesen · Originale bleiben unverändert"
@@ -147,7 +147,7 @@ class MainActivity : Activity() {
         })
         page.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(button("Geräteordner") {
+            addView(button("Ordner wählen (SAF)") {
                 startActivityForResult(
                     Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -229,7 +229,7 @@ class MainActivity : Activity() {
         page.addView(sourceList)
 
         page.addView(TextView(this).apply {
-            text = "Lokale Bilder"
+            text = "Ausgewählte Bilder"
             textSize = 20f
             setTextColor(0xff172c36.toInt())
             setPadding(0, dp(12), 0, dp(4))
@@ -315,7 +315,7 @@ class MainActivity : Activity() {
         uri: Uri,
         result: Intent,
         folder: Boolean,
-        providerMayBeRemote: Boolean,
+        providerMayBeRemote: Boolean = false,
     ) {
         val readGrant = result.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
         if (readGrant == 0 ||
@@ -356,7 +356,7 @@ class MainActivity : Activity() {
         status.text = if (providerMayBeRemote) {
             "Android-Dokumentanbieter hinzugefügt. Er kann Netzwerkzugriff benötigen; Fotoatlas garantiert keinen Offlinezugriff."
         } else {
-            "Gerätequelle hinzugefügt. Indexierung startet erst nach Ihrer Auswahl."
+            "SAF-Auswahl hinzugefügt. Der Speicherort wird nicht verifiziert; Indexierung startet erst nach Ihrer Auswahl."
         }
         status.contentDescription = status.text
     }
@@ -371,8 +371,8 @@ class MainActivity : Activity() {
             row.addView(TextView(this).apply {
                 text = when (source.type) {
                     LocalCatalog.SOURCE_DOCUMENT_PROVIDER ->
-                        "${source.name} · Android-Anbieter (kann remote sein) · ${source.photoCount} Bilder"
-                    else -> "${source.name} · Gerät · ${source.photoCount} Bilder"
+                        "${source.name} · Anbieter gewählt (Netzwerk nicht verifiziert) · ${source.photoCount} Bilder"
+                    else -> "${source.name} · SAF-Auswahl (Speicherort nicht verifiziert) · ${source.photoCount} Bilder"
                 }
                 textSize = 14f
                 contentDescription = text
