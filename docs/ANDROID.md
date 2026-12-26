@@ -20,7 +20,9 @@ filename filtering, a modified-year filter, and a thumbnail/detail grid. When a
 provider supplies size and modification time, unchanged items are skipped;
 otherwise the app hashes the content. Index updates are committed per image so
 interruption preserves completed work.
-Provider failures are counted; incomplete scans do not delete catalog entries.
+After a complete, error-free source scan, entries no longer present in that
+source are removed from the local catalog. Cancellation, traversal limits,
+permission loss, and provider or file errors preserve existing entries.
 The Android database is independent of the desktop database.
 Scanning is bounded to 50,000 documents and 64 folder levels; individual image
 hash reads are limited to 256 MiB. Preview decoding snapshots at most 32 MiB in

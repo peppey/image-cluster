@@ -298,6 +298,7 @@ class MainActivity : Activity() {
         worker.execute {
             var indexed = 0
             var skipped = 0
+            var removed = 0
             var failed = 0
             var cancelled = false
             try {
@@ -307,6 +308,8 @@ class MainActivity : Activity() {
                         break
                     }
                     val uri = Uri.parse(source.uri)
+                    var sourceComplete = true
+                    val seenPhotos = mutableSetOf<String>()
                     try {
                         queryName(uri, cancellation)?.takeIf { it.isNotBlank() }
                             ?.let { catalog.renameSource(uri, it) }
@@ -318,20 +321,24 @@ class MainActivity : Activity() {
                         for (document in documents) {
                             if (stopped.get()) {
                                 cancelled = true
+                                sourceComplete = false
                                 break
                             }
                             try {
                                 val metadata = queryMetadata(document, cancellation)
                                 if (metadata == null) {
                                     failed++
+                                    sourceComplete = false
                                     continue
                                 }
                                 val mimeType = metadata.mimeType
                                 if (mimeType == null) {
                                     failed++
+                                    sourceComplete = false
                                     continue
                                 }
                                 if (!mimeType.startsWith("image/")) continue
+                                seenPhotos += document.toString()
                                 val name = metadata.name?.takeIf { it.isNotBlank() } ?: "Bild"
                                 if (catalog.unchanged(document, metadata.size, metadata.modified, name)) {
                                     skipped++
@@ -360,6 +367,7 @@ class MainActivity : Activity() {
                                 indexed++
                             } catch (_: Exception) {
                                 failed++
+                                sourceComplete = false
                             }
                             if ((indexed + skipped + failed) % 10 == 0) {
                                 val done = indexed
@@ -371,8 +379,16 @@ class MainActivity : Activity() {
                                 }
                             }
                         }
+                        if (stopped.get()) {
+                            cancelled = true
+                            sourceComplete = false
+                        }
+                        if (SyncPolicy.shouldPruneMissingPhotos(sourceComplete, cancelled)) {
+                            removed += catalog.removeMissingPhotos(uri, seenPhotos)
+                        }
                     } catch (_: Exception) {
                         failed++
+                        sourceComplete = false
                     }
                     if (cancelled) break
                 }
@@ -385,8 +401,8 @@ class MainActivity : Activity() {
                 if (!isFinishing && !isDestroyed) runOnUiThread {
                     status.text = when {
                         wasCancelled -> "Angehalten. Bereits gespeicherte Einträge bleiben erhalten."
-                        failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · nicht lesbar oder unvollständig: $failed. Bestehende Einträge wurden nicht entfernt."
-                        else -> "Fertig · indexiert: $indexed · unverändert: $skipped. Nicht erreichbare Bilder wurden nicht gelöscht."
+                        failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · nicht lesbar oder unvollständig: $failed. Unvollständige Quellen wurden nicht bereinigt."
+                        else -> "Fertig · indexiert: $indexed · unverändert: $skipped · entfernt: $removed."
                     }
                     status.contentDescription = status.text
                     indexButton.text = "Indexieren"

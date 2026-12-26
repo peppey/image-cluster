@@ -118,6 +118,29 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
+    fun removeMissingPhotos(sourceUri: Uri, seenUris: Set<String>): Int {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val missing = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT uri FROM photos WHERE source_uri=?",
+                arrayOf(sourceUri.toString()),
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val photoUri = cursor.getString(0)
+                    if (photoUri !in seenUris) missing += photoUri
+                }
+            }
+            missing.forEach { db.delete("photos", "uri=?", arrayOf(it)) }
+            db.setTransactionSuccessful()
+            return missing.size
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
     fun sources(): List<SourceRecord> {
         val records = mutableListOf<SourceRecord>()
         readableDatabase.rawQuery(
