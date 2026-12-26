@@ -147,7 +147,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     face_download_lock = threading.Lock()
     face_download_cancel: threading.Event | None = None
     face_download_job: dict[str, object] = {
-        "state": "idle", "kind": None, "received": 0, "total": 0,
+        "id": None, "state": "idle", "kind": None, "received": 0, "total": 0,
         "message": "", "phase": None,
     }
 
@@ -185,6 +185,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             or (path.rstrip("/") == "/api/search"
                 and ("person_id" in request.query_params or "person_name" in request.query_params))
             or path in {"/api/dialog/folder", "/api/dialog/file", "/api/faces/models/import",
+                     "/api/faces/models/download", "/api/faces/models/download/status",
+                     "/api/faces/models/download/cancel",
                      "/api/storage", "/api/storage/check", "/api/storage/set",
                      "/api/settings", "/api/embeddings/rebuild", "/api/lan", "/api/lan/password",
                      "/api/sources", "/api/sync", "/api/sync/status", "/api/sync/cancel",
@@ -534,11 +536,12 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         with face_download_lock:
             return dict(face_download_job)
 
-    def update_face_download(**values):
+    def update_face_download(job_id: str, **values):
         with face_download_lock:
-            face_download_job.update(values)
+            if face_download_job["id"] == job_id:
+                face_download_job.update(values)
 
-    def run_face_model_download(kind: str, cancel: threading.Event) -> None:
+    def run_face_model_download(job_id: str, kind: str, cancel: threading.Event) -> None:
         from .faces import (FaceModelDownloadCancelled, discard_face_registration,
                             discard_imported_face_model, discover_face_models,
                             download_face_model,
@@ -548,29 +551,32 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         target = None
         target_root = None
         registration = None
+        outcome = "failed"
+        outcome_message = "Modell konnte nicht verifiziert oder gespeichert werden."
         try:
-            update_face_download(state="running", phase="downloading", received=0,
+            update_face_download(job_id, state="running", phase="downloading", received=0,
                                  message="Verbindung zu OpenCV Zoo wird hergestellt.")
             with face_access(enabled=False, load=False) as service:
                 target_root = service.root
                 if (getattr(ctx.config, f"face_{kind}_path")
                         or discover_face_models(target_root)[kind]):
-                    update_face_download(state="failed", phase=None,
-                                         message="Ein lokales Modell wurde inzwischen gefunden "
-                                                 "und bleibt unverändert.")
+                    outcome = "failed"
+                    outcome_message = ("Ein lokales Modell wurde inzwischen gefunden "
+                                       "und bleibt unverändert.")
                     return
 
             model_info = face_model_download_info()[kind]
 
             def progress(received, total):
-                update_face_download(received=received, total=total)
+                update_face_download(job_id, received=received, total=total)
 
             target = download_face_model(target_root, kind, cancelled=cancel,
                                         progress=progress)
             with face_download_lock:
                 cancelled_before_verify = cancel.is_set()
                 if not cancelled_before_verify:
-                    face_download_job.update(
+                    if face_download_job["id"] == job_id:
+                        face_download_job.update(
                         phase="verifying",
                         message="Modellintegrität und OpenCV-Kompatibilität geprüft.")
             if cancelled_before_verify:
@@ -587,7 +593,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 with face_download_lock:
                     cancelled_before_commit = cancel.is_set()
                     if not cancelled_before_commit:
-                        face_download_job.update(
+                        if face_download_job["id"] == job_id:
+                            face_download_job.update(
                             phase="committing",
                             message="Speichere das geprüfte Modell lokal.")
                 if cancelled_before_commit:
@@ -619,39 +626,45 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     setattr(ctx.config, attribute, old_path)
                     service._face_store = old_store
                     raise
-                update_face_download(state="completed", phase=None,
-                                     received=model_info["size"], total=model_info["size"],
-                                     message="Modell geprüft und lokal gespeichert. Gesichtserkennung bleibt unverändert.")
+                outcome = "completed"
+                outcome_message = ("Modell geprüft und lokal gespeichert. "
+                                   "Gesichtserkennung bleibt unverändert.")
                 return
         except FaceModelDownloadCancelled:
-            update_face_download(state="cancelled", phase=None,
-                                 message="Download abgebrochen; vorhandene Modelle bleiben erhalten.")
+            outcome = "cancelled"
+            outcome_message = "Download abgebrochen; vorhandene Modelle bleiben erhalten."
         except FileExistsError:
             if cancel.is_set():
-                update_face_download(state="cancelled", phase=None,
-                                     message="Download abgebrochen; vorhandene Modelle bleiben erhalten.")
+                outcome = "cancelled"
+                outcome_message = "Download abgebrochen; vorhandene Modelle bleiben erhalten."
             else:
-                update_face_download(state="failed", phase=None,
-                                     message="Ein lokales Modell wurde inzwischen importiert "
-                                             "und bleibt unverändert.")
+                outcome = "failed"
+                outcome_message = ("Ein lokales Modell wurde inzwischen importiert "
+                                   "und bleibt unverändert.")
         except (OSError, TimeoutError):
             if cancel.is_set():
-                update_face_download(state="cancelled", phase=None,
-                                     message="Download abgebrochen; vorhandene Modelle bleiben erhalten.")
+                outcome = "cancelled"
+                outcome_message = "Download abgebrochen; vorhandene Modelle bleiben erhalten."
             else:
-                update_face_download(state="failed", phase=None,
-                                     message="Download nicht möglich oder Zeitlimit erreicht. "
-                                             "Internetverbindung prüfen oder Modell manuell importieren.")
+                outcome = "failed"
+                outcome_message = ("Download nicht möglich oder Zeitlimit erreicht. "
+                                   "Internetverbindung prüfen oder Modell manuell importieren.")
         except Exception:
             if cancel.is_set():
-                update_face_download(state="cancelled", phase=None,
-                                     message="Download abgebrochen; vorhandene Modelle bleiben erhalten.")
+                outcome = "cancelled"
+                outcome_message = "Download abgebrochen; vorhandene Modelle bleiben erhalten."
             else:
-                update_face_download(state="failed", phase=None,
-                                     message="Modell konnte nicht verifiziert oder gespeichert werden. "
-                                             "Vorhandene Modelle bleiben erhalten; erneut versuchen oder manuell importieren.")
+                outcome = "failed"
+                outcome_message = ("Modell konnte nicht verifiziert oder gespeichert werden. "
+                                   "Vorhandene Modelle bleiben erhalten; erneut versuchen oder manuell importieren.")
         finally:
-            if target is not None and face_download_snapshot()["state"] != "completed":
+            with face_download_lock:
+                if face_download_job["id"] == job_id:
+                    face_download_job.update(
+                        state="cleaning", phase="cleanup",
+                        message="Download abschließen und temporäre Dateien bereinigen.")
+            cleanup_failed = False
+            if target is not None and outcome != "completed":
                 cleanup_failed = False
                 registration_removed = registration is None
                 if target_root is not None and registration:
@@ -666,11 +679,19 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     except Exception:
                         cleanup_failed = True
                 if cleanup_failed:
-                    update_face_download(
-                        state="failed", phase=None,
-                        message="Download fehlgeschlagen; ein geprüftes Modell konnte nicht sicher "
-                                "zurückgerollt werden und kann lokal vorhanden sein. Die "
-                                "Gesichtserkennung bleibt unverändert.")
+                    outcome = "failed"
+                    outcome_message = ("Download fehlgeschlagen; ein geprüftes Modell konnte nicht sicher "
+                                       "zurückgerollt werden und kann lokal vorhanden sein. Die "
+                                       "Gesichtserkennung bleibt unverändert.")
+            with face_download_lock:
+                if face_download_job["id"] == job_id:
+                    face_download_job.update(
+                        state=outcome, kind=kind, phase=None,
+                        received=(model_info["size"] if "model_info" in locals() else
+                                  face_download_job["received"]),
+                        total=(model_info["size"] if "model_info" in locals() else
+                               face_download_job["total"]),
+                        message=outcome_message)
 
     @app.post("/api/faces/models/download")
     def start_face_model_download(body: FaceModelDownloadBody):
@@ -683,18 +704,19 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     or discover_face_models(service.root)[body.kind]):
                 raise ConflictError("Ein lokales Modell ist bereits vorhanden und bleibt unverändert.")
         with face_download_lock:
-            if face_download_job["state"] in ("running", "cancelling"):
+            if face_download_job["state"] in ("running", "cancelling", "cleaning"):
                 raise ConflictError("Ein Modell-Download läuft bereits.")
             cancel = threading.Event()
             face_download_cancel = cancel
+            job_id = secrets.token_hex(16)
             from .faces import face_model_download_info
             model_info = face_model_download_info()[body.kind]
             face_download_job.update({
-                "state": "running", "kind": body.kind, "received": 0,
+                "id": job_id, "state": "running", "kind": body.kind, "received": 0,
                 "total": model_info["size"], "phase": "downloading",
                 "message": "Download wird vorbereitet.",
             })
-            threading.Thread(target=run_face_model_download, args=(body.kind, cancel),
+            threading.Thread(target=run_face_model_download, args=(job_id, body.kind, cancel),
                              daemon=True).start()
             return dict(face_download_job)
 
