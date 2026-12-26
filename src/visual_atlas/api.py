@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 from . import __version__, storage
 from .app import AppContext
 from .auth import hash_password, verify_password
-from .clustering import embedding_fingerprint, layout_embeddings
+from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
+                         embedding_fingerprint, layout_embeddings)
 from .embeddings import openclip
 from .errors import AtlasError, NotFoundError
 from .semantic_labels import cached_labels_are_current, label_clusters
@@ -52,6 +53,11 @@ class SettingsBody(BaseModel):
 class RebuildBody(BaseModel):
     model_id: str | None = None
     start: bool = True
+
+
+class ClusterRecalculateBody(BaseModel):
+    assignment_threshold: float | None = Field(
+        default=DEFAULT_ASSIGNMENT_THRESHOLD, ge=0.80, le=0.98)
 
 
 class LanPasswordBody(BaseModel):
@@ -340,7 +346,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         hist, unknown = ctx.s.repo.year_histogram()
         return {"years": [{"year": y, "count": n} for y, n in hist], "unknown": unknown}
 
-    def _cluster_data(force: bool = False, year: int | None = None,
+    def _cluster_data(force: bool = False, assignment_threshold: float | None = None,
+                      year: int | None = None,
                       year_from: int | None = None, year_to: int | None = None,
                       unknown_year: bool | None = None, offset: int = 0, limit: int = 500):
         from .embeddings import resolve_model_key
@@ -348,19 +355,23 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         model_id = resolve_model_key(ctx.config.model)
         if not model_id.startswith("open_clip:"):
             return {"semantic": False, "model_id": model_id, "clusters": [], "outliers": [],
-                    "outlier_count": 0, "cluster_total": 0, "next_offset": None,
+                    "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
+                    "core_count": 0, "cluster_total": 0, "next_offset": None,
                     "reason": "Der Farb-Fallback ermöglicht keine semantische Clusterung."}
         repo = ctx.s.repo
         model = next((m for m in repo.list_models() if m["id"] == model_id), None)
         if not model or model["backend"] != "open_clip":
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
-                    "outlier_count": 0, "cluster_total": 0, "next_offset": None,
+                    "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
+                    "core_count": 0, "cluster_total": 0, "next_offset": None,
                     "reason": "Für dieses Modell sind noch keine Embeddings vorhanden."}
         ids, matrix = repo.load_matrix(model_id)
         if not len(ids):
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
-                    "outlier_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None}
-        fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix)
+                    "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
+                    "core_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None}
+        fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix,
+                                            assignment_threshold, ASSIGNMENT_MARGIN)
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
         cached_clusters = json.loads(cached["clusters_json"]) if cached else None
         text_encoder_available = openclip.is_available()
@@ -371,7 +382,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         else:
             previous = repo.get_latest_cluster_layout(model_id)
             previous_clusters = json.loads(previous["clusters_json"]) if previous else None
-            layout = layout_embeddings(ids, matrix, previous_clusters=previous_clusters)
+            layout = layout_embeddings(ids, matrix, previous_clusters=previous_clusters,
+                                       assignment_threshold=assignment_threshold)
             clusters = layout["clusters"]
             embedder = ctx.s.sync.embedder_factory()
             label_clusters(clusters, ids, matrix, model_id, model["version"], embedder,
@@ -383,8 +395,12 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             unknown_year = False
         counts = repo.cluster_image_counts(model_id, year_from=year_from, year_to=year_to,
                                            unknown_year=unknown_year)
+        assigned_counts = repo.cluster_assignment_counts(
+            model_id, year_from=year_from, year_to=year_to, unknown_year=unknown_year)
         for cluster in clusters:
             cluster["count"] = counts.get(cluster["id"], 0)
+            cluster["assigned_count"] = assigned_counts.get(cluster["id"], 0)
+            cluster["core_count"] = cluster["count"] - cluster["assigned_count"]
         visible = [cluster for cluster in clusters if cluster["count"]]
         cluster_total = len(visible)
         selected_clusters = visible[offset:offset + limit]
@@ -403,21 +419,30 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             model_id, year_from=year_from, year_to=year_to, unknown_year=unknown_year)
         outliers = [dict(row) for row in repo.cluster_outliers(
             model_id, limit=300, year_from=year_from, year_to=year_to, unknown_year=unknown_year)]
+        assigned_count = sum(cluster["assigned_count"] for cluster in visible)
+        core_count = sum(cluster["core_count"] for cluster in visible)
         next_offset = offset + len(selected_clusters) if offset + len(selected_clusters) < cluster_total else None
         return {"semantic": True, "model_id": model_id, "clusters": selected_clusters,
                 "cluster_total": cluster_total, "next_offset": next_offset,
-                "outliers": outliers, "outlier_count": outlier_count, "computed_at": computed_at}
+                "outliers": outliers, "outlier_count": outlier_count,
+                "initial_outlier_count": outlier_count + assigned_count,
+                "assigned_count": assigned_count, "core_count": core_count,
+                "assignment_threshold": assignment_threshold, "computed_at": computed_at}
 
     @app.get("/api/clusters")
     def clusters(year: int | None = None, year_from: int | None = None,
                  year_to: int | None = None, unknown_year: bool | None = None,
                  offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
-        return _cluster_data(year=year, year_from=year_from, year_to=year_to,
+        return _cluster_data(assignment_threshold=ctx.config.cluster_assignment_threshold,
+                             year=year, year_from=year_from, year_to=year_to,
                              unknown_year=unknown_year, offset=offset, limit=limit)
 
     @app.post("/api/clusters/recalculate")
-    def recalculate_clusters():
-        return _cluster_data(force=True)
+    def recalculate_clusters(body: ClusterRecalculateBody | None = None):
+        if body is not None:
+            ctx.config.cluster_assignment_threshold = body.assignment_threshold
+            ctx.store.save()
+        return _cluster_data(force=True, assignment_threshold=ctx.config.cluster_assignment_threshold)
 
     @app.get("/api/clusters/{cluster_id}/images")
     def cluster_images(cluster_id: str, request: Request, offset: int = Query(0, ge=0),

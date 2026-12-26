@@ -55,6 +55,9 @@ button { min-height:40px; }
 .cluster-svg-label { fill:var(--text); font-size:.12px; text-anchor:middle; pointer-events:none; }
 .cluster-point { fill:#f2c879; opacity:.8; pointer-events:none; }
 .cluster-member-point { fill:#e6e9f0; opacity:.58; pointer-events:none; }
+.cluster-threshold { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.cluster-threshold input[type=range] { width:min(180px,40vw); accent-color:var(--accent); }
+.cluster-threshold output { font-variant-numeric:tabular-nums; }
 .login { width:min(100%,440px); margin:10vh auto; }
 .sources-table { overflow-wrap:anywhere; }
 @media (max-width:760px){
@@ -96,5 +99,8 @@ button { min-height:40px; }
   #lb-next { right:6px; }
   #lb-info { bottom:8px; padding:0 8px; font-size:12px; overflow-wrap:anywhere; }
   .cluster-map { height:58vh; min-height:300px; }
+  .cluster-threshold { width:100%; }
+  .cluster-threshold label { width:auto; justify-content:flex-start; gap:6px; }
+  .cluster-threshold button { flex:1 0 100%; }
   #toast { left:10px; right:10px; bottom:10px; max-width:none; }
 }
