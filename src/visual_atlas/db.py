@@ -12,7 +12,7 @@ from typing import Iterable, Iterator, Sequence
 
 import numpy as np
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS cluster_layouts (
     model_id       TEXT PRIMARY KEY,
     fingerprint    TEXT NOT NULL,
     clusters_json  TEXT NOT NULL,
-    computed_at    TEXT NOT NULL
+    computed_at    TEXT NOT NULL,
+    diagnostics_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS cluster_points (
     model_id   TEXT NOT NULL,
@@ -115,6 +116,14 @@ class Database:
         if "assigned" not in columns:
             self.conn().execute(
                 "ALTER TABLE cluster_points ADD COLUMN assigned INTEGER NOT NULL DEFAULT 0"
+            )
+        layout_columns = {row["name"] for row in self.conn().execute(
+            "PRAGMA table_info(cluster_layouts)"
+        )}
+        if "diagnostics_json" not in layout_columns:
+            self.conn().execute(
+                "ALTER TABLE cluster_layouts ADD COLUMN diagnostics_json "
+                "TEXT NOT NULL DEFAULT '{}'"
             )
         self.conn().execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
@@ -402,7 +411,7 @@ class Repository:
 
     def get_cluster_layout(self, model_id: str, fingerprint: str) -> sqlite3.Row | None:
         return self.db.conn().execute(
-            "SELECT clusters_json, computed_at FROM cluster_layouts "
+            "SELECT clusters_json, computed_at, diagnostics_json FROM cluster_layouts "
             "WHERE model_id=? AND fingerprint=?", (model_id, fingerprint)
         ).fetchone()
 
@@ -413,15 +422,19 @@ class Repository:
         ).fetchone()
 
     def store_cluster_layout(self, model_id: str, fingerprint: str, clusters: list[dict],
-                             points: dict[int, tuple[str | None, float | None, float | None, bool]]) -> None:
+                             points: dict[int, tuple[str | None, float | None, float | None, bool]],
+                             diagnostics: dict | None = None) -> None:
         summary = [{k: v for k, v in cluster.items() if k != "member_ids"} for cluster in clusters]
         with self.db.tx() as c:
             c.execute(
-                """INSERT INTO cluster_layouts(model_id, fingerprint, clusters_json, computed_at)
-                   VALUES (?, ?, ?, ?)
+                """INSERT INTO cluster_layouts(
+                       model_id, fingerprint, clusters_json, computed_at, diagnostics_json)
+                   VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(model_id) DO UPDATE SET fingerprint=excluded.fingerprint,
-                     clusters_json=excluded.clusters_json, computed_at=excluded.computed_at""",
-                (model_id, fingerprint, json.dumps(summary, separators=(",", ":")), now_iso()),
+                     clusters_json=excluded.clusters_json, computed_at=excluded.computed_at,
+                     diagnostics_json=excluded.diagnostics_json""",
+                (model_id, fingerprint, json.dumps(summary, separators=(",", ":")), now_iso(),
+                 json.dumps(diagnostics or {}, separators=(",", ":"))),
             )
             c.execute("DELETE FROM cluster_points WHERE model_id=?", (model_id,))
             c.executemany(

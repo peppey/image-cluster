@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Query, Request
@@ -55,7 +56,8 @@ class RebuildBody(BaseModel):
 
 class ClusterRecalculateBody(BaseModel):
     assignment_threshold: float | None = Field(
-        default=DEFAULT_ASSIGNMENT_THRESHOLD, ge=0.80, le=0.98)
+        default=DEFAULT_ASSIGNMENT_THRESHOLD, ge=0.50, le=0.98)
+    assignment_mode: Literal["adaptive", "manual", "dbscan"] | None = None
 
 
 class LanPasswordBody(BaseModel):
@@ -345,6 +347,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         return {"years": [{"year": y, "count": n} for y, n in hist], "unknown": unknown}
 
     def _cluster_data(force: bool = False, assignment_threshold: float | None = None,
+                      assignment_mode: str = "adaptive", diagnostics: bool = False,
                       year: int | None = None,
                       year_from: int | None = None, year_to: int | None = None,
                       unknown_year: bool | None = None, offset: int = 0, limit: int = 500):
@@ -355,6 +358,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             return {"semantic": False, "model_id": model_id, "clusters": [], "outliers": [],
                     "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
                     "core_count": 0, "cluster_total": 0, "next_offset": None,
+                    "assignment_mode": assignment_mode,
+                    "assignment_threshold": assignment_threshold,
                     "reason": "Der Farb-Fallback ermöglicht keine semantische Clusterung."}
         repo = ctx.s.repo
         model = next((m for m in repo.list_models() if m["id"] == model_id), None)
@@ -362,25 +367,33 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
                     "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
                     "core_count": 0, "cluster_total": 0, "next_offset": None,
+                    "assignment_mode": assignment_mode,
+                    "assignment_threshold": assignment_threshold,
                     "reason": "Für dieses Modell sind noch keine Embeddings vorhanden."}
         ids, matrix = repo.load_matrix(model_id)
         if not len(ids):
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
                     "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
-                    "core_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None}
+                    "core_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None,
+                    "assignment_mode": assignment_mode, "assignment_threshold": assignment_threshold}
+        active_threshold = assignment_threshold if assignment_mode == "manual" else None
         fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix,
-                                            assignment_threshold, ASSIGNMENT_MARGIN)
+                                            active_threshold, ASSIGNMENT_MARGIN, assignment_mode)
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
         if cached:
             clusters = json.loads(cached["clusters_json"])
+            layout_diagnostics = json.loads(cached["diagnostics_json"])
             computed_at = cached["computed_at"]
         else:
             previous = repo.get_latest_cluster_layout(model_id)
             previous_clusters = json.loads(previous["clusters_json"]) if previous else None
             layout = layout_embeddings(ids, matrix, previous_clusters=previous_clusters,
-                                       assignment_threshold=assignment_threshold)
+                                       assignment_threshold=active_threshold,
+                                       assignment_mode=assignment_mode)
             clusters = layout["clusters"]
-            repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"])
+            layout_diagnostics = layout["diagnostics"]
+            repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"],
+                                      layout_diagnostics)
             computed_at = repo.get_cluster_layout(model_id, fingerprint)["computed_at"]
         if year is not None:
             year_from = year_to = year
@@ -414,27 +427,57 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         assigned_count = sum(cluster["assigned_count"] for cluster in visible)
         core_count = sum(cluster["core_count"] for cluster in visible)
         next_offset = offset + len(selected_clusters) if offset + len(selected_clusters) < cluster_total else None
-        return {"semantic": True, "model_id": model_id, "clusters": selected_clusters,
-                "cluster_total": cluster_total, "next_offset": next_offset,
-                "outliers": outliers, "outlier_count": outlier_count,
-                "initial_outlier_count": outlier_count + assigned_count,
-                "assigned_count": assigned_count, "core_count": core_count,
-                "assignment_threshold": assignment_threshold, "computed_at": computed_at}
+        response = {"semantic": True, "model_id": model_id, "clusters": selected_clusters,
+                    "cluster_total": cluster_total, "next_offset": next_offset,
+                    "outliers": outliers, "outlier_count": outlier_count,
+                    "initial_outlier_count": outlier_count + assigned_count,
+                    "assigned_count": assigned_count, "core_count": core_count,
+                    "assignment_mode": assignment_mode,
+                    "assignment_threshold": active_threshold,
+                    "manual_assignment_threshold": assignment_threshold or DEFAULT_ASSIGNMENT_THRESHOLD,
+                    "computed_at": computed_at}
+        if diagnostics:
+            response["diagnostics"] = layout_diagnostics
+        return response
 
     @app.get("/api/clusters")
-    def clusters(year: int | None = None, year_from: int | None = None,
+    def clusters(request: Request, year: int | None = None, year_from: int | None = None,
                  year_to: int | None = None, unknown_year: bool | None = None,
-                 offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
-        return _cluster_data(assignment_threshold=ctx.config.cluster_assignment_threshold,
+                 diagnostics: bool = False, offset: int = Query(0, ge=0),
+                 limit: int = Query(500, ge=1, le=500)):
+        mode = ctx.config.cluster_assignment_mode
+        threshold = ctx.config.cluster_assignment_threshold
+        return _cluster_data(assignment_threshold=threshold, assignment_mode=mode,
+                             diagnostics=diagnostics and request.state.is_local,
                              year=year, year_from=year_from, year_to=year_to,
                              unknown_year=unknown_year, offset=offset, limit=limit)
 
     @app.post("/api/clusters/recalculate")
     def recalculate_clusters(body: ClusterRecalculateBody | None = None):
         if body is not None:
-            ctx.config.cluster_assignment_threshold = body.assignment_threshold
+            if body.assignment_mode is not None:
+                ctx.config.cluster_assignment_mode = body.assignment_mode
+                if "assignment_threshold" in body.model_fields_set:
+                    if body.assignment_threshold is not None:
+                        ctx.config.cluster_assignment_threshold = body.assignment_threshold
+                elif (body.assignment_mode == "manual"
+                      and ctx.config.cluster_assignment_threshold is None):
+                    ctx.config.cluster_assignment_threshold = DEFAULT_ASSIGNMENT_THRESHOLD
+            else:
+                if "assignment_threshold" not in body.model_fields_set:
+                    ctx.config.cluster_assignment_mode = "manual"
+                    ctx.config.cluster_assignment_threshold = DEFAULT_ASSIGNMENT_THRESHOLD
+                elif body.assignment_threshold is None:
+                    ctx.config.cluster_assignment_mode = "dbscan"
+                    ctx.config.cluster_assignment_threshold = None
+                else:
+                    ctx.config.cluster_assignment_mode = "manual"
+                    ctx.config.cluster_assignment_threshold = body.assignment_threshold
             ctx.store.save()
-        return _cluster_data(force=True, assignment_threshold=ctx.config.cluster_assignment_threshold)
+        mode = ctx.config.cluster_assignment_mode
+        threshold = ctx.config.cluster_assignment_threshold
+        return _cluster_data(force=True, assignment_threshold=threshold,
+                             assignment_mode=mode)
 
     @app.get("/api/clusters/{cluster_id}/images")
     def cluster_images(cluster_id: str, request: Request, offset: int = Query(0, ge=0),

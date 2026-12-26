@@ -60,13 +60,18 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
 * **Bildquellen:** Ordner hinzufügen/entfernen (nur Index wird gelöscht), einzeln synchronisieren.
 * **Bilder:** Thumbnail-Grid (Nachladen beim Scrollen), Filter nach Jahr/„Unbekannt“ und Dateiname, Lightbox.
 * **Cluster:** semantische Inselkarte aus lokalen CLIP/SigLIP-Embeddings, Jahresfilter, Zoom/Schwenken und
-  Auswahl einer Insel mit paginierten Fotos. Ein konservativer zweiter Schritt ordnet ursprüngliche DBSCAN-
-  Ausreißer anhand eingefrorener, hochdimensionaler Kerncluster-Prototypen zu (Standard-Kosinusähnlichkeit
-  0,92, Abstand zum zweitbesten Cluster mindestens 0,03). Der Regler „großzügiger ↔ strenger“ steuert die
-  Mindestähnlichkeit, „Nur DBSCAN“ schaltet die Zuordnung aus; ein Zurücksetzen stellt 0,92 wieder her.
-  Die Einstellung wird lokal gespeichert. Die Anzeige zählt Kernbilder, nachträgliche Zuordnungen sowie
-  Ausreißer vor und nach der zweiten Stufe. Die Karte lädt Inseln seitenweise und zeigt repräsentative Bilder
-  sowie lokale Bildpunkte als Level-of-Detail. Beim Farb-Fallback wird ausdrücklich keine semantische Karte gezeigt.
+  Auswahl einer Insel mit paginierten Fotos. Der adaptive Modus (Standard) schätzt pro Insel einen robusten
+  Mindestwert aus dem 10%-Quantil der Ähnlichkeiten echter DBSCAN-Kernbilder und vergleicht Ausreißer mit
+  höchstens 64 deterministisch gewählten Kernbildern statt nur mit einem globalen Mittelpunkt. Pro Kandidat
+  werden die bis zu acht nächstgelegenen Inseln geprüft; die Ähnlichkeit ist der Mittelwert der drei nächsten
+  Kernbilder. Der adaptive Grenzwert wird auf 0,65–0,92 begrenzt (bei kleinen Inseln Fallback 0,72), und bei
+  mehreren passenden Inseln muss der beste Treffer mindestens 0,03 besser sein. Bereits zugeordnete Bilder
+  werden nie als neue Referenzen verwendet. Alternativ gibt es „Manueller Grenzwert“ (0,50–0,98) und „Nur
+  DBSCAN“; Modus und Einstellung werden lokal gespeichert. Die Zähler zeigen Kernbilder, neue Zuordnungen
+  sowie Ausreißer vor und nach der Zuordnung. Eine optionale, nur lokal verfügbare Diagnose zeigt aggregierte
+  Quantile/Histogramme der Top-1-/Top-2-Ähnlichkeiten und Margins sowie Ablehnungsgründe; sie enthält keine
+  Pfade, Bilder oder Rohvektoren. Die Karte lädt Inseln seitenweise und zeigt repräsentative Bilder sowie lokale
+  Bildpunkte als Level-of-Detail. Beim Farb-Fallback wird ausdrücklich keine semantische Karte gezeigt.
 * **Einstellungen:** Speicherort ändern (Kopieren mit Verifikation oder Verknüpfen), Speicherplatz, Modell,
   Gerät, Batchgröße, gezieltes Neu-Erstellen der Embeddings und optionales LAN-Passwort.
 
@@ -124,6 +129,9 @@ private Netz gestreamt. Sie können die Cluster-Karte, Suche, Jahresfilter und L
 
 ```bash
 pip install -e '.[dev]' && pytest
+# gezielte Cluster-/API-Regressionen und JavaScript-Syntax
+pytest -q tests/test_clustering.py tests/test_api.py
+node --check src/visual_atlas/static/app.js
 ```
 
 Tests decken Import, Idempotenz, Änderungs-/Lösch-/Verschiebe-/Duplikaterkennung, Abbruch/Wiederaufnahme,
@@ -135,12 +143,14 @@ synthetische semantische Cluster ab. Sie benötigen weder torch noch Netzwerk.
 * Ohne `[clip]` wird das nicht-semantische Fallback-Modell `builtin-color` genutzt (UI warnt; keine semantischen
   Cluster). Das CLIP-Backend ist implementiert, wurde in dieser Umgebung aber nicht mit echten Gewichten ausgeführt.
 * Cluster verwenden deterministisches DBSCAN auf Kosinusdistanz (Schwelle 0,72; mindestens 3 Bilder
-  einschließlich des jeweiligen Bildes, für sehr kleine Stichproben 2). Erst danach werden ursprüngliche
-  Ausreißer genau einmal gegen normalisierte Mittelwert-Prototypen der DBSCAN-Kernmitglieder bewertet.
-  Prototypen bleiben währenddessen eingefroren: eine Zuordnung verändert keine spätere Entscheidung. Bei
-  mehreren Clustern muss der beste Treffer den zweitbesten um mindestens 0,03 übertreffen; sonst bleibt das
-  Bild Ausreißer. „Nur DBSCAN“ deaktiviert die zweite Stufe. Das Ergebnis ist kein Qualitätsversprechen und
-  kann mit dem Schwellenwert konservativer oder großzügiger eingestellt werden. Für Punkte innerhalb der Inseln
+  einschließlich des jeweiligen Bildes, für sehr kleine Stichproben 2). Danach werden ursprüngliche
+  Ausreißer im adaptiven Modus gegen wenige eingefrorene DBSCAN-Kernbilder bewertet. Der robuste Grenzwert
+  basiert auf einem intra-cluster Quantil, ist begrenzt und fällt für kleine Cluster auf 0,72 zurück; es gibt
+  keine Kettenbildung durch bereits zugeordnete Ausreißer. Mehrdeutige Bilder mit weniger als 0,03 Abstand
+  zum zweitbesten Kandidaten und isolierte Bilder bleiben Ausreißer. Im manuellen Modus gilt der einstellbare
+  Cosinus-Grenzwert 0,50–0,98 und derselbe Margin; „Nur DBSCAN“ deaktiviert die zweite Stufe. Das Ergebnis
+  ist kein Qualitätsversprechen; Diagnosewerte beschreiben nur die lokale Sammlung und garantieren keine
+  semantische Zuordnungsqualität. Für Punkte innerhalb der Inseln
   wird PCA, für Cluster-Prototypen MDS und für globale Inselzentren kollisionsfreie Kreispackung genutzt. Ab mehr als
   512 Inseln nutzt die globale Projektion PCA als skalierbareren Fallback. Nicht zugeordnete Bilder bleiben
   einzelne Ausreißer. Die Dichte- und PCA-Heuristik kann bei stark überlappenden oder sehr ungleich dichten

@@ -7,9 +7,14 @@ from typing import Any
 
 import numpy as np
 
-LAYOUT_VERSION = "3"
+LAYOUT_VERSION = "4"
 DEFAULT_ASSIGNMENT_THRESHOLD = 0.92
 ASSIGNMENT_MARGIN = 0.03
+ADAPTIVE_MIN_THRESHOLD = 0.65
+ADAPTIVE_MAX_THRESHOLD = 0.92
+ADAPTIVE_THRESHOLD_SLACK = 0.04
+MAX_CORE_REFERENCES = 64
+MAX_ADAPTIVE_CANDIDATES = 8
 
 
 def _principal_coordinates(vectors: np.ndarray) -> np.ndarray:
@@ -110,11 +115,74 @@ def _pack_islands(desired: np.ndarray, radii: np.ndarray, cluster_ids: list[str]
     return np.asarray([positions[index] for index in range(len(radii))])
 
 
+def _representative_indices(indices: list[int], ids: np.ndarray,
+                            limit: int = MAX_CORE_REFERENCES) -> list[int]:
+    ordered = sorted(indices, key=lambda index: int(ids[index]))
+    if len(ordered) <= limit:
+        return ordered
+    positions = np.linspace(0, len(ordered) - 1, limit, dtype=np.int64)
+    return [ordered[int(position)] for position in positions]
+
+
+def _adaptive_threshold(references: np.ndarray) -> float:
+    if len(references) < 4:
+        return 0.72
+    return float(np.clip(np.quantile(references, 0.10) - ADAPTIVE_THRESHOLD_SLACK,
+                         ADAPTIVE_MIN_THRESHOLD, ADAPTIVE_MAX_THRESHOLD))
+
+
+def _nearest_core_score(vector: np.ndarray, core_vectors: np.ndarray,
+                        reference_indices: list[int], image_index: int | None = None) -> float:
+    similarities = np.clip(core_vectors @ vector, -1.0, 1.0)
+    if image_index is not None:
+        similarities = np.delete(similarities, reference_indices.index(image_index))
+    if not len(similarities):
+        return -1.0
+    nearest = np.sort(similarities)[-min(3, len(similarities)):]
+    return float(np.mean(nearest))
+
+
+def _distribution(values: list[float], minimum: float, maximum: float) -> dict[str, Any]:
+    if not values:
+        return {"quantiles": {}, "histogram": {"edges": [], "counts": []}}
+    array = np.asarray(values, dtype=np.float64)
+    levels = (0, 10, 25, 50, 75, 90, 100)
+    quantiles = {f"p{level}": float(np.quantile(array, level / 100))
+                 for level in levels}
+    counts, edges = np.histogram(array, bins=10, range=(minimum, maximum))
+    return {"quantiles": quantiles, "histogram": {
+        "edges": [float(edge) for edge in edges],
+        "counts": [int(count) for count in counts],
+    }}
+
+
+def _assignment_diagnostics(cluster_count: int, core_count: int, initial_outlier_count: int,
+                            assigned_count: int, outlier_count: int,
+                            top1: list[float], top2: list[float], margins: list[float],
+                            rejections: dict[str, int]) -> dict[str, Any]:
+    return {
+        "cluster_count": cluster_count,
+        "core_count": core_count,
+        "initial_outlier_count": initial_outlier_count,
+        "assigned_count": assigned_count,
+        "outlier_count": outlier_count,
+        "top1": _distribution(top1, -1.0, 1.0),
+        "top2": _distribution(top2, -1.0, 1.0),
+        "margins": _distribution(margins, 0.0, 2.0),
+        "rejections": rejections,
+    }
+
+
 def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
                       previous_clusters: list[dict] | None = None,
                       assignment_threshold: float | None = DEFAULT_ASSIGNMENT_THRESHOLD,
-                      assignment_margin: float = ASSIGNMENT_MARGIN) -> dict[str, Any]:
+                      assignment_margin: float = ASSIGNMENT_MARGIN,
+                      assignment_mode: str | None = None) -> dict[str, Any]:
     """Return deterministic compact islands and separately positioned density outliers."""
+    if assignment_mode is None:
+        assignment_mode = "dbscan" if assignment_threshold is None else "manual"
+    if assignment_mode not in ("adaptive", "manual", "dbscan"):
+        raise ValueError("Unbekannter Ausreißer-Zuordnungsmodus.")
     if assignment_threshold is not None and not 0.0 <= assignment_threshold <= 1.0:
         raise ValueError("Die Mindestähnlichkeit muss zwischen 0 und 1 liegen.")
     if not 0.0 <= assignment_margin <= 1.0:
@@ -154,22 +222,81 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
         cluster_ids.append(f"cluster-{int(np.min(ids[group]))}")
     prototypes_matrix = (np.asarray(prototypes, dtype=np.float32).reshape((len(groups), -1))
                          if groups else np.zeros((0, vectors.shape[1]), dtype=np.float32))
+    core_references = []
+    adaptive_thresholds = []
+    for group in groups:
+        cores = [index for index in group if len(neighbors[index]) >= min_samples]
+        references = _representative_indices(cores, ids)
+        core_references.append(references)
+        if assignment_mode == "adaptive" and references:
+            reference_vectors = normalized[references]
+            similarities = reference_vectors @ reference_vectors.T
+            intra_cluster = similarities[np.triu_indices(len(references), k=1)]
+            adaptive_thresholds.append(_adaptive_threshold(intra_cluster))
+        else:
+            adaptive_thresholds.append(assignment_threshold if assignment_threshold is not None else 0.0)
     assigned: list[list[int]] = [[] for _ in groups]
     unassigned = []
-    if assignment_threshold is not None and len(groups):
+    top1_scores: list[float] = []
+    top2_scores: list[float] = []
+    score_margins: list[float] = []
+    rejections = {"threshold": 0, "margin": 0, "no_candidates": 0}
+    if assignment_mode != "dbscan" and len(groups):
         for idx in sorted(noise, key=lambda i: int(ids[i])):
-            similarities = normalized[idx] @ prototypes_matrix.T
-            ranking = sorted(range(len(groups)),
-                             key=lambda n: (-float(similarities[n]), cluster_ids[n]))
-            best = ranking[0]
-            if (float(similarities[best]) >= assignment_threshold
-                    and (len(ranking) == 1 or
-                         float(similarities[best] - similarities[ranking[1]]) >= assignment_margin)):
-                assigned[best].append(idx)
+            if assignment_mode == "manual":
+                similarities = normalized[idx] @ prototypes_matrix.T
+                candidate_groups = list(range(len(groups)))
+                scores = [float(similarities[group_index]) for group_index in candidate_groups]
             else:
+                prototype_scores = normalized[idx] @ prototypes_matrix.T
+                candidate_groups = sorted(
+                    range(len(groups)),
+                    key=lambda group_index: (-float(prototype_scores[group_index]),
+                                             cluster_ids[group_index]),
+                )
+                candidate_groups = [group_index for group_index in candidate_groups
+                                    if core_references[group_index]][:MAX_ADAPTIVE_CANDIDATES]
+                if not candidate_groups:
+                    unassigned.append(idx)
+                    rejections["no_candidates"] += 1
+                    continue
+                scores = []
+                for group_index in candidate_groups:
+                    references = core_references[group_index]
+                    scores.append(_nearest_core_score(
+                        normalized[idx], normalized[references], references))
+            ranking = sorted(range(len(candidate_groups)),
+                             key=lambda index: (-scores[index],
+                                                cluster_ids[candidate_groups[index]]))
+            if not ranking:
                 unassigned.append(idx)
+                rejections["no_candidates"] += 1
+                continue
+            best = ranking[0]
+            best_group = candidate_groups[best]
+            best_score = scores[best]
+            second_score = scores[ranking[1]] if len(ranking) > 1 else None
+            top1_scores.append(best_score)
+            if second_score is not None:
+                top2_scores.append(second_score)
+                margin = best_score - second_score
+                score_margins.append(margin)
+            else:
+                margin = None
+            required_threshold = (assignment_threshold if assignment_mode == "manual"
+                                  else adaptive_thresholds[best_group])
+            if required_threshold is None or best_score < required_threshold:
+                unassigned.append(idx)
+                rejections["threshold"] += 1
+            elif margin is not None and margin < assignment_margin:
+                unassigned.append(idx)
+                rejections["margin"] += 1
+            else:
+                assigned[best_group].append(idx)
     else:
         unassigned = noise
+        if assignment_mode != "dbscan":
+            rejections["no_candidates"] = len(noise)
     groups = [group + assigned[index] for index, group in enumerate(groups)]
     assigned_count = sum(map(len, assigned))
     noise = unassigned
@@ -217,8 +344,13 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
         for ordinal, idx in enumerate(sorted(noise, key=lambda i: int(ids[i]))):
             positions[int(ids[idx])] = (None, right + (ordinal % 12) * 0.06,
                                         (ordinal // 12) * 0.06, False)
+    diagnostics = _assignment_diagnostics(
+        len(groups), sum(core_counts), len(noise) + assigned_count, assigned_count, len(noise),
+        top1_scores, top2_scores, score_margins, rejections,
+    )
     return {"clusters": clusters, "outliers": [int(ids[i]) for i in noise], "points": positions,
-            "core_count": sum(core_counts), "assigned_count": assigned_count}
+            "core_count": sum(core_counts), "assigned_count": assigned_count,
+            "diagnostics": diagnostics}
 
 
 def _density_groups_from_neighbors(neighbors: list[np.ndarray | list[int]],
@@ -260,13 +392,15 @@ def _density_groups_from_neighbors(neighbors: list[np.ndarray | list[int]],
 
 def embedding_fingerprint(model_id: str, model_version: str, image_ids: np.ndarray,
                           matrix: np.ndarray, assignment_threshold: float | None = DEFAULT_ASSIGNMENT_THRESHOLD,
-                          assignment_margin: float = ASSIGNMENT_MARGIN) -> str:
+                          assignment_margin: float = ASSIGNMENT_MARGIN,
+                          assignment_mode: str | None = None) -> str:
     digest = hashlib.sha256()
     digest.update(LAYOUT_VERSION.encode())
     digest.update(model_id.encode())
     digest.update(model_version.encode())
     digest.update(repr(assignment_threshold).encode())
     digest.update(repr(assignment_margin).encode())
+    digest.update(repr(assignment_mode).encode())
     digest.update(np.asarray(image_ids, dtype="<i8").tobytes())
     digest.update(np.ascontiguousarray(matrix, dtype="<f4").tobytes())
     return digest.hexdigest()

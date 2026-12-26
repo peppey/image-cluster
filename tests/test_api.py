@@ -1,6 +1,7 @@
 import pytest
 import numpy as np
 from fastapi.testclient import TestClient
+from pathlib import Path
 
 from conftest import make_image
 from visual_atlas.api import create_app
@@ -78,8 +79,17 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    assert data["assignment_mode"] == "adaptive"
     assert data["core_count"] == 18 and data["assigned_count"] == 0
     assert data["initial_outlier_count"] == data["outlier_count"] == 2
+    assert "diagnostics" not in data
+    diagnostic_data = client.get("/api/clusters?diagnostics=true").json()
+    assert diagnostic_data["diagnostics"]["cluster_count"] == 3
+    assert diagnostic_data["diagnostics"]["initial_outlier_count"] == 2
+    assert diagnostic_data["computed_at"] == data["computed_at"]
+    assert set(diagnostic_data["diagnostics"]["rejections"]) == {
+        "threshold", "margin", "no_candidates",
+    }
     assert data["clusters"][0]["map_points"]
     first_page = client.get("/api/clusters?limit=2").json()
     second_page = client.get("/api/clusters?limit=2&offset=2").json()
@@ -103,6 +113,16 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert client.post("/api/clusters/recalculate").status_code == 200
 
     original_fingerprint = current_fingerprint
+    assert client.post("/api/clusters/recalculate", json={
+        "assignment_mode": "manual", "assignment_threshold": 0.75,
+    }).status_code == 200
+    assert ctx.config.cluster_assignment_threshold == 0.75
+    assert client.get("/api/clusters").json()["assignment_threshold"] == 0.75
+    low_threshold_fingerprint = ctx.s.db.conn().execute(
+        "SELECT fingerprint FROM cluster_layouts WHERE model_id=?", (model_id,)
+    ).fetchone()["fingerprint"]
+    assert low_threshold_fingerprint != original_fingerprint
+
     assert client.post("/api/clusters/recalculate",
                        json={"assignment_threshold": 0.88}).status_code == 200
     assert ctx.config.cluster_assignment_threshold == 0.88
@@ -114,11 +134,23 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert client.post("/api/clusters/recalculate",
                        json={"assignment_threshold": None}).status_code == 200
     assert client.get("/api/clusters").json()["assignment_threshold"] is None
+    assert client.get("/api/clusters").json()["assignment_mode"] == "dbscan"
     assert ctx.config.cluster_assignment_threshold is None
     assert client.post("/api/clusters/recalculate",
-                       json={"assignment_threshold": 0.79}).status_code == 422
+                       json={"assignment_threshold": 0.79}).status_code == 200
+    assert client.get("/api/clusters").json()["assignment_threshold"] == 0.79
+    assert client.post("/api/clusters/recalculate",
+                       json={"assignment_threshold": 0.49}).status_code == 422
     assert client.post("/api/clusters/recalculate",
                        json={"assignment_threshold": 0.99}).status_code == 422
+
+
+def test_manual_slider_exposes_expanded_range_and_three_modes():
+    app_js = Path(__file__).parents[1] / "src" / "visual_atlas" / "static" / "app.js"
+    source = app_js.read_text(encoding="utf-8")
+    assert 'min="0.50" max="0.98"' in source
+    assert 'value="adaptive"' in source and 'value="manual"' in source
+    assert 'value="dbscan"' in source
 
 
 def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
@@ -156,6 +188,8 @@ def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
     assert remote.post("/api/settings", json={}, headers=headers).status_code == 403
     assert remote.post("/api/clusters/recalculate", headers=headers).status_code == 403
     assert remote.get("/api/dashboard").status_code == 200
+    remote_clusters = remote.get("/api/clusters?diagnostics=true").json()
+    assert "diagnostics" not in remote_clusters
     assert remote.post("/api/logout").status_code == 403
 
 
