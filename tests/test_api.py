@@ -283,6 +283,7 @@ def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
     assert remote.get("/api/state").json()["storage_path"] is None
     image = remote.get("/api/images").json()["items"][0]
     assert "path" not in image
+    assert "creation_at" not in image
     detail = remote.get(f"/api/images/{image['id']}").json()
     assert "path" not in detail and "sha256" not in detail
     assert remote.get("/api/sources").status_code == 403

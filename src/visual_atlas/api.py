@@ -342,6 +342,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         if not request.state.is_local:
             for item in items:
                 item.pop("path", None)
+                if item["taken_at"] is None:
+                    item.pop("creation_at", None)
         return {"total": total, "items": items}
 
     @app.get("/api/years")

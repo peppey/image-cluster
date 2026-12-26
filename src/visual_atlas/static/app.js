@@ -192,7 +192,7 @@ views.images = async (el) => {
       const base = items.length; items.push(...r.items); offset += r.items.length;
       grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
         <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${i.id}/thumbnail"></div>
-        <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.creation_at))}</div></div></div>`).join(""));
+        <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.creation_at || i.taken_at))}</div></div></div>`).join(""));
       $("#count").textContent = `${total} Bilder`;
       if (!total) grid.innerHTML = `<div class="empty" style="grid-column:1/-1">Keine Bilder gefunden.</div>`;
     } catch (e) { toast(e.message, true); } finally { loading = false; }
