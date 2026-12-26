@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from conftest import make_image
 from visual_atlas.api import create_app
 from visual_atlas.auth import hash_password
 from visual_atlas.config import ConfigStore
+from visual_atlas.sync import scan_source
 
 
 @pytest.fixture
@@ -45,6 +48,67 @@ def test_api_flow(client, ctx, photos):
     assert client.get("/api/sources").json()[0]["image_count"] == 1
     assert client.delete(f"/api/sources/{sid}").status_code == 200
     assert (photos / "a.jpg").exists()
+
+
+def test_images_sort_server_side_with_filters_and_pagination(client, ctx, photos):
+    make_image(photos / "early.jpg", exif_date="2010:01:01 00:00:00")
+    fallback = make_image(photos / "fallback.jpg")
+    os.utime(fallback, (1420070400, 1420070400))
+    pair_a = make_image(photos / "one" / "Pair.jpg", exif_date="2020:01:01 00:00:00")
+    pair_b = make_image(photos / "two" / "pair.JPG", exif_date="2020:01:01 00:00:00")
+    make_image(photos / "unicode-one" / "Äpfel.jpg", exif_date="2020:01:01 00:00:00")
+    make_image(photos / "unicode-two" / "äPFEL.jpg", exif_date="2020:01:01 00:00:00")
+    ctx.add_source(str(photos))
+    ctx.s.sync.start()
+    ctx.s.sync.wait(30)
+
+    early_id = next(row["id"] for row in ctx.s.repo.query_images(limit=20)[0]
+                    if row["filename"] == "early.jpg")
+    fallback_id = next(row["id"] for row in ctx.s.repo.query_images(limit=20)[0]
+                       if row["filename"] == "fallback.jpg")
+    pair_ids = sorted(
+        row["id"] for row in ctx.s.repo.query_images(limit=20)[0]
+        if row["filename"].lower() == "pair.jpg"
+    )
+    unicode_ids = sorted(
+        row["id"] for row in ctx.s.repo.query_images(limit=20)[0]
+        if row["filename"].casefold() == "äpfel.jpg"
+    )
+    assert pair_a.exists() and pair_b.exists()
+
+    ascending = client.get("/api/images?sort=date_asc&limit=2").json()
+    assert [item["id"] for item in ascending["items"]] == [early_id, fallback_id]
+    assert ascending["items"][1]["creation_at"].startswith("2015-01-01")
+    assert client.get("/api/images?sort=date_asc&offset=2&limit=2").json()["items"][0]["id"] == pair_ids[0]
+    descending = client.get("/api/images?sort=date_desc&limit=2").json()["items"]
+    assert [item["id"] for item in descending] == pair_ids
+    assert [item["id"] for item in client.get("/api/images?sort=added_asc&q=pair").json()["items"]] == pair_ids
+    assert [item["id"] for item in client.get(
+        "/api/images?sort=added_desc&year=2020&q=pair").json()["items"]] == pair_ids
+    assert [item["id"] for item in client.get("/api/images?sort=date_asc&q=pfel").json()["items"]] == unicode_ids
+    filtered_page = client.get("/api/images?sort=date_asc&year=2020&q=pair&offset=1&limit=1").json()
+    assert filtered_page["total"] == 2 and filtered_page["items"][0]["id"] == pair_ids[1]
+    assert client.get("/api/images?sort=invalid").status_code == 422
+
+
+def test_sync_all_api_reports_progress_and_only_one_job_runs(client, ctx, photos, monkeypatch):
+    make_image(photos / "a.jpg")
+    ctx.add_source(str(photos))
+    entered, release = threading.Event(), threading.Event()
+    def blocked_scan(root, should_stop):
+        entered.set()
+        release.wait(5)
+        return scan_source(root, should_stop)
+
+    monkeypatch.setattr("visual_atlas.sync.scan_source", blocked_scan)
+    started = client.post("/api/sync", json={})
+    assert started.status_code == 200
+    assert started.json()["source_total"] == 1
+    assert entered.wait(5)
+    assert client.post("/api/sync", json={}).status_code == 409
+    release.set()
+    ctx.s.sync.wait(30)
+    assert ctx.s.sync.job.state == "completed"
 
 
 def test_errors_are_readable_json(client):
@@ -183,6 +247,14 @@ def test_manual_slider_exposes_expanded_range_and_three_modes():
     assert 'value="dbscan"' in source
 
 
+def test_cluster_is_default_without_bypassing_onboarding_or_direct_navigation():
+    app_js = Path(__file__).parents[1] / "src" / "visual_atlas" / "static" / "app.js"
+    source = app_js.read_text(encoding="utf-8")
+    assert 'if (!state?.configured) { $("#nav").hidden = true; return views.setup(el); }' in source
+    assert 'let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "clusters";' in source
+    assert 'location.hash = "#clusters"; name = "clusters";' in source
+
+
 def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
     make_image(photos / "private.jpg")
     source_id = ctx.add_source(str(photos))
@@ -217,6 +289,7 @@ def test_lan_mode_requires_https_session_and_keeps_admin_local(ctx, photos):
     assert remote.get("/api/sync/status").status_code == 403
     assert remote.post("/api/settings", json={}, headers=headers).status_code == 403
     assert remote.post("/api/clusters/recalculate", headers=headers).status_code == 403
+    assert remote.post("/api/sync", json={}, headers=headers).status_code == 403
     assert remote.get("/api/dashboard").status_code == 200
     remote_clusters = remote.get("/api/clusters?diagnostics=true").json()
     assert "diagnostics" not in remote_clusters

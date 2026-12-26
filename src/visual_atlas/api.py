@@ -333,10 +333,11 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     @app.get("/api/images")
     def images(request: Request, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500), year: int | None = None,
                year_from: int | None = None, year_to: int | None = None, unknown_year: bool | None = None,
-               source_id: int | None = None, q: str | None = None):
+               source_id: int | None = None, q: str | None = None,
+               sort: Literal["date_asc", "date_desc", "added_asc", "added_desc"] = "date_desc"):
         rows, total = ctx.s.repo.query_images(offset=offset, limit=limit, year=year, year_from=year_from,
                                               year_to=year_to, unknown_year=unknown_year,
-                                              source_id=source_id, q=q)
+                                              source_id=source_id, q=q, sort=sort)
         items = [dict(r) for r in rows]
         if not request.state.is_local:
             for item in items:

@@ -92,6 +92,11 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 
 
+def _compare_casefolded(left: str, right: str) -> int:
+    a, b = left.casefold(), right.casefold()
+    return (a > b) - (a < b)
+
+
 @dataclass(frozen=True)
 class ImageRow:
     id: int
@@ -142,6 +147,7 @@ class Database:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA foreign_keys=ON")
             c.execute("PRAGMA synchronous=NORMAL")
+            c.create_collation("UNICODE_NOCASE", _compare_casefolded)
             self._local.conn = c
             with self._lock:
                 self._conns.append(c)
@@ -284,7 +290,7 @@ class Repository:
     def query_images(self, *, offset: int = 0, limit: int = 100, year: int | None = None,
                      year_from: int | None = None, year_to: int | None = None,
                      unknown_year: bool | None = None, source_id: int | None = None,
-                     q: str | None = None) -> tuple[list[sqlite3.Row], int]:
+                     q: str | None = None, sort: str = "date_desc") -> tuple[list[sqlite3.Row], int]:
         where, args = ["status='available'"], []
         if year is not None:
             where.append("taken_year=?"); args.append(year)
@@ -302,12 +308,23 @@ class Repository:
             esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("filename LIKE ? ESCAPE '\\'"); args.append(f"%{esc}%")
         clause = " AND ".join(where)
+        creation_date = "COALESCE(datetime(taken_at), datetime(mtime_ns / 1000000000.0, 'unixepoch'))"
+        sort_columns = {
+            "date_asc": f"({creation_date}) IS NULL, {creation_date} ASC",
+            "date_desc": f"({creation_date}) IS NULL, {creation_date} DESC",
+            "added_asc": "imported_at IS NULL, imported_at ASC",
+            "added_desc": "imported_at IS NULL, imported_at DESC",
+        }
+        if sort not in sort_columns:
+            raise ValueError(f"Unbekannte Bildsortierung: {sort}")
         c = self.db.conn()
         total = c.execute(f"SELECT COUNT(*) FROM images WHERE {clause}", args).fetchone()[0]
         rows = c.execute(
-            f"""SELECT id, filename, path, width, height, format, taken_at, taken_year, size
+            f"""SELECT id, filename, path, width, height, format, taken_at, taken_year, size,
+                       {creation_date} AS creation_at
                 FROM images WHERE {clause}
-                ORDER BY taken_at IS NULL, taken_at DESC, id DESC LIMIT ? OFFSET ?""",
+                ORDER BY {sort_columns[sort]}, filename COLLATE UNICODE_NOCASE ASC, id ASC
+                LIMIT ? OFFSET ?""",
             [*args, limit, offset]).fetchall()
         return rows, total
 
