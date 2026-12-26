@@ -2,7 +2,8 @@ import sqlite3
 
 import numpy as np
 
-from visual_atlas.clustering import (DEFAULT_ASSIGNMENT_THRESHOLD, embedding_fingerprint,
+from visual_atlas.clustering import (DEFAULT_ASSIGNMENT_THRESHOLD, MAX_CORE_REFERENCES,
+                                     _representative_indices, embedding_fingerprint,
                                      layout_embeddings)
 from visual_atlas.db import Database
 
@@ -45,10 +46,13 @@ def test_density_groups_are_deterministic_compact_and_separate():
 def test_empty_and_small_embedding_sets_have_defined_results():
     empty = layout_embeddings(np.array([], dtype=np.int64), np.zeros((0, 0), dtype=np.float32))
     single = layout_embeddings(np.array([10]), np.array([[1.0, 0.0]], dtype=np.float32))
+    adaptive_single = layout_embeddings(np.array([10]), np.array([[1.0, 0.0]], dtype=np.float32),
+                                        assignment_mode="adaptive")
     pair = layout_embeddings(np.array([10, 11]), np.array([[1.0, 0.0], [0.99, 0.01]], dtype=np.float32))
 
     assert empty["clusters"] == [] and empty["outliers"] == []
     assert single["clusters"] == [] and single["outliers"] == [10]
+    assert adaptive_single["diagnostics"]["rejections"]["no_candidates"] == 1
     assert len(pair["clusters"]) == 1 and pair["clusters"][0]["count"] == 2
 
 
@@ -87,6 +91,42 @@ def test_second_stage_assigns_similar_noise_to_frozen_prototypes_only():
     dbscan_only = layout_embeddings(ids, matrix, assignment_threshold=None)
     assert dbscan_only["outliers"] == [19, 20]
     assert dbscan_only["assigned_count"] == 0
+
+
+def test_adaptive_assignment_uses_local_core_neighbors_and_keeps_isolated_images_out():
+    rng = np.random.default_rng(77)
+    center = np.eye(8, dtype=np.float32)[0]
+    core = center + rng.normal(0, 0.25, (20, 8))
+    core /= np.linalg.norm(core, axis=1, keepdims=True)
+    candidates = rng.normal(size=(10_000, 8))
+    candidates /= np.linalg.norm(candidates, axis=1, keepdims=True)
+    candidate = candidates[416]
+    isolated = np.eye(8, dtype=np.float32)[7]
+    matrix = np.vstack([core, candidate, isolated]).astype(np.float32)
+    ids = np.arange(1, len(matrix) + 1)
+
+    dbscan = layout_embeddings(ids, matrix, assignment_threshold=None)
+    adaptive = layout_embeddings(ids, matrix, assignment_mode="adaptive")
+
+    assert dbscan["outliers"] == [14, 21, 22]
+    assert adaptive["assigned_count"] == 2
+    assert adaptive["outliers"] == [22]
+    assert adaptive["diagnostics"]["rejections"] == {
+        "threshold": 1, "margin": 0, "no_candidates": 0,
+    }
+    assert adaptive["diagnostics"]["top1"]["quantiles"]["p50"] < 0.80
+    assert adaptive["diagnostics"]["top1"]["histogram"]["counts"]
+    assert adaptive["diagnostics"]["margins"]["quantiles"] == {}
+
+
+def test_adaptive_core_reference_sampling_is_deterministic_and_bounded():
+    ids = np.arange(10_000, dtype=np.int64)
+    first = _representative_indices(list(range(len(ids))), ids)
+    second = _representative_indices(list(range(len(ids))), ids)
+
+    assert first == second
+    assert len(first) == MAX_CORE_REFERENCES == 64
+    assert first[0] == 0 and first[-1] == len(ids) - 1
 
 
 def test_ambiguous_noise_and_invalid_thresholds_are_rejected():
@@ -138,12 +178,14 @@ def test_embedding_fingerprint_changes_with_model_version_or_vectors():
     original = embedding_fingerprint("model", "1", ids, matrix)
     stricter = embedding_fingerprint("model", "1", ids, matrix, 0.95)
     dbscan_only = embedding_fingerprint("model", "1", ids, matrix, None)
+    adaptive = embedding_fingerprint("model", "1", ids, matrix,
+                                     assignment_mode="adaptive")
     changed = matrix.copy()
     changed[0, 0] += 0.1
 
     assert embedding_fingerprint("model", "1", ids, changed) != original
     assert embedding_fingerprint("model", "2", ids, matrix) != original
-    assert stricter != original and dbscan_only != original
+    assert stricter != original and dbscan_only != original and adaptive != original
     assert DEFAULT_ASSIGNMENT_THRESHOLD == 0.92
 
 
@@ -159,6 +201,14 @@ def test_existing_cluster_point_cache_gets_default_core_marker(tmp_path):
             "INSERT INTO cluster_points(model_id, image_id, cluster_id, x, y) "
             "VALUES ('model', 1, 'cluster-1', 0, 0)"
         )
+        connection.execute(
+            """CREATE TABLE cluster_layouts (
+                model_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                clusters_json TEXT NOT NULL, computed_at TEXT NOT NULL)"""
+        )
+        connection.execute(
+            "INSERT INTO cluster_layouts VALUES ('model', 'fingerprint', '[]', 'now')"
+        )
 
     database = Database(database_path)
     try:
@@ -166,5 +216,13 @@ def test_existing_cluster_point_cache_gets_default_core_marker(tmp_path):
             "SELECT assigned FROM cluster_points WHERE model_id='model' AND image_id=1"
         ).fetchone()
         assert point["assigned"] == 0
+        diagnostics = database.conn().execute(
+            "SELECT diagnostics_json FROM cluster_layouts WHERE model_id='model'"
+        ).fetchone()
+        assert diagnostics["diagnostics_json"] == "{}"
+        columns = {row["name"] for row in database.conn().execute(
+            "PRAGMA table_info(cluster_layouts)"
+        )}
+        assert "diagnostics_json" in columns
     finally:
         database.close()

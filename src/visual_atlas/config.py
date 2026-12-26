@@ -25,6 +25,7 @@ class AppConfig:
     min_free_mb: int = 500
     lan_password_hash: str | None = None
     cluster_assignment_threshold: float | None = 0.92
+    cluster_assignment_mode: str = "adaptive"
 
 
 def default_config_dir() -> Path:
@@ -55,7 +56,15 @@ class ConfigStore:
             log.warning("Konfiguration unlesbar (%s) – starte mit Standardwerten", exc)
             return AppConfig()
         known = {f.name for f in fields(AppConfig)}
-        return AppConfig(**{k: v for k, v in raw.items() if k in known})
+        config = AppConfig(**{k: v for k, v in raw.items() if k in known})
+        if "cluster_assignment_mode" not in raw:
+            config.cluster_assignment_mode = (
+                "dbscan" if config.cluster_assignment_threshold is None else "manual"
+            )
+        elif config.cluster_assignment_mode not in ("adaptive", "manual", "dbscan"):
+            log.warning("Unbekannter Cluster-Zuordnungsmodus – nutze adaptive Zuordnung")
+            config.cluster_assignment_mode = "adaptive"
+        return config
 
     def save(self) -> None:
         with self._lock:

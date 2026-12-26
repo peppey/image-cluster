@@ -201,6 +201,7 @@ views.clusters = async (el) => {
   const PAGE_CLUSTERS = 100;
   const yearsQuery = () => filter.year === "unknown" ? "unknown_year=true"
     : filter.year ? `year=${encodeURIComponent(filter.year)}` : "";
+  let diagnosticsEnabled = false;
   let mapRequest = 0, memberRequest = 0;
   let selected = null, memberItems = [], memberOffset = 0, memberTotal = 0, memberLoading = false;
   let detail = null;
@@ -214,6 +215,7 @@ views.clusters = async (el) => {
     const params = new URLSearchParams({ offset, limit: PAGE_CLUSTERS });
     const query = yearsQuery();
     if (query) new URLSearchParams(query).forEach((value, key) => params.set(key, value));
+    if (diagnosticsEnabled && sessionInfo.local) params.set("diagnostics", "true");
     const data = await api("/clusters?" + params);
     if (requestId !== mapRequest || year !== filter.year) return;
     if (!data.semantic) {
@@ -228,17 +230,28 @@ views.clusters = async (el) => {
         ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
         <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
         </select></label>
-        ${sessionInfo.admin ? `<div class="cluster-threshold"><span>Ausreißer-Zuordnung</span>
-          <span class="small muted">großzügiger</span>
-          <input id="cluster-threshold" type="range" min="0.80" max="0.98" step="0.01"
-            value="${data.assignment_threshold ?? 0.92}" ${data.assignment_threshold === null ? "disabled" : ""}>
-          <span class="small muted">strenger</span>
-          <output id="cluster-threshold-value">${data.assignment_threshold === null ? "Nur DBSCAN" : Number(data.assignment_threshold).toFixed(2)}</output>
-          <label class="small"><input id="cluster-dbscan-only" type="checkbox" ${data.assignment_threshold === null ? "checked" : ""}> Nur DBSCAN</label>
-          <button class="secondary" id="cluster-threshold-reset">Standardwert zurücksetzen</button>
+        ${sessionInfo.admin ? `<div class="cluster-threshold">
+          <label>Ausreißer-Zuordnung
+            <select id="cluster-assignment-mode">
+              <option value="adaptive" ${data.assignment_mode === "adaptive" ? "selected" : ""}>Adaptiv (empfohlen)</option>
+              <option value="manual" ${data.assignment_mode === "manual" ? "selected" : ""}>Manueller Grenzwert</option>
+              <option value="dbscan" ${data.assignment_mode === "dbscan" ? "selected" : ""}>Nur DBSCAN</option>
+            </select>
+          </label>
+          <div id="cluster-manual-threshold" ${data.assignment_mode === "manual" ? "" : "hidden"}>
+            <span class="small muted">großzügiger</span>
+            <input id="cluster-threshold" type="range" min="0.50" max="0.98" step="0.01"
+              value="${Number(data.manual_assignment_threshold ?? 0.92).toFixed(2)}">
+            <span class="small muted">strenger</span>
+            <output id="cluster-threshold-value">${Number(data.manual_assignment_threshold ?? 0.92).toFixed(2)}</output>
+            <button class="secondary" id="cluster-threshold-reset">Manuellen Standardwert (0,92)</button>
+          </div>
+          <label class="small"><input id="cluster-diagnostics" type="checkbox" ${diagnosticsEnabled ? "checked" : ""}>
+            Erweiterte lokale Diagnose</label>
         </div>` : ""}
         <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
           ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span></div>
+      ${sessionInfo.admin ? `<section id="cluster-diagnostic-results"></section>` : ""}
       ${data.clusters.length || data.outlier_count ? `<div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
         aria-label="Interaktive Karte semantischer Cluster" viewBox="0 0 10 7" preserveAspectRatio="xMidYMid meet"></svg>
         <div class="cluster-selectors">${data.clusters.map(c => `<button class="secondary"
@@ -253,32 +266,76 @@ views.clusters = async (el) => {
       <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Nicht zugeordnete Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
       <section id="cluster-detail"></section>`;
     $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
-    const threshold = $("#cluster-threshold"), dbscanOnly = $("#cluster-dbscan-only");
-    if (threshold && dbscanOnly) {
-      const applyThreshold = guard(async value => {
-        await api("/clusters/recalculate", { method: "POST", body: { assignment_threshold: value } });
+    const threshold = $("#cluster-threshold"), assignmentMode = $("#cluster-assignment-mode");
+    const manualThreshold = $("#cluster-manual-threshold");
+    if (threshold && assignmentMode) {
+      const applyAssignment = guard(async (mode, value) => {
+        const body = mode === "dbscan" ? { assignment_mode: mode }
+          : { assignment_mode: mode, assignment_threshold: value };
+        await api("/clusters/recalculate", { method: "POST", body });
         toast("Cluster-Zuordnung aktualisiert."); loadMap(0);
       });
       let thresholdTimer;
       const scheduleThreshold = value => {
         clearTimeout(thresholdTimer);
-        thresholdTimer = setTimeout(() => applyThreshold(value), 600);
+        thresholdTimer = setTimeout(() => applyAssignment("manual", value), 600);
       };
       threshold.oninput = () => {
         $("#cluster-threshold-value").textContent = Number(threshold.value).toFixed(2);
-        if (!dbscanOnly.checked) scheduleThreshold(Number(threshold.value));
+        scheduleThreshold(Number(threshold.value));
       };
-      dbscanOnly.onchange = () => {
-        threshold.disabled = dbscanOnly.checked;
-        scheduleThreshold(dbscanOnly.checked ? null : Number(threshold.value));
+      assignmentMode.onchange = () => {
+        manualThreshold.hidden = assignmentMode.value !== "manual";
+        applyAssignment(assignmentMode.value, Number(threshold.value));
       };
       $("#cluster-threshold-reset").onclick = () => {
-        dbscanOnly.checked = false;
-        threshold.disabled = false;
+        assignmentMode.value = "manual";
+        manualThreshold.hidden = false;
         threshold.value = "0.92";
         $("#cluster-threshold-value").textContent = "0.92";
-        scheduleThreshold(0.92);
+        applyAssignment("manual", 0.92);
       };
+    }
+    const diagnostics = $("#cluster-diagnostics");
+    if (diagnostics) diagnostics.onchange = () => {
+      diagnosticsEnabled = diagnostics.checked;
+      loadMap(0);
+    };
+    const diagnosticData = data.diagnostics;
+    if (diagnosticsEnabled && diagnosticData) {
+      const distText = (label, distribution) => {
+        const qs = distribution.quantiles;
+        const summary = Object.keys(qs).length
+          ? `p10 ${qs.p10.toFixed(2)} · p50 ${qs.p50.toFixed(2)} · p90 ${qs.p90.toFixed(2)}`
+          : "keine Kandidaten";
+        const histogram = distribution.histogram.counts.map((count, index) =>
+          `${distribution.histogram.edges[index].toFixed(1)}–${distribution.histogram.edges[index + 1].toFixed(1)}: ${count}`).join(" · ");
+        return `<p><b>${label}:</b> ${summary}<br><span class="small muted">Histogramm: ${histogram || "keine Kandidaten"}</span></p>`;
+      };
+      const reasons = diagnosticData.rejections;
+      let explanation = "";
+      if (data.assignment_mode === "dbscan" && diagnosticData.initial_outlier_count) {
+        explanation = "Nur DBSCAN ist aktiv; die zweite Zuordnungsstufe ist ausgeschaltet.";
+      } else if (diagnosticData.initial_outlier_count && !diagnosticData.assigned_count) {
+        if (reasons.no_candidates === diagnosticData.initial_outlier_count) {
+          explanation = "Es gab keine Kerncluster als Zuordnungsziel.";
+        } else if (reasons.threshold) {
+          explanation = "Alle geprüften Kandidaten lagen unter dem erforderlichen Ähnlichkeitsgrenzwert.";
+        } else if (reasons.margin) {
+          explanation = "Die besten Kandidaten waren nicht eindeutig genug (zu kleiner Abstand).";
+        }
+      }
+      $("#cluster-diagnostic-results").innerHTML = `<div class="panel small">
+        <b>Lokale Diagnose · ${diagnosticData.cluster_count} Cluster · ${diagnosticData.core_count} Kernbilder</b>
+        <p>${diagnosticData.assigned_count} zugeordnet · ${diagnosticData.outlier_count} Ausreißer ·
+          Ablehnungen: Grenzwert ${reasons.threshold}, Mehrdeutigkeit ${reasons.margin},
+          keine Kandidaten ${reasons.no_candidates}</p>
+        ${distText("Top-1-Ähnlichkeit", diagnosticData.top1)}
+        ${distText("Top-2-Ähnlichkeit", diagnosticData.top2)}
+        ${distText("Top-1/Top-2-Margin", diagnosticData.margins)}
+        ${explanation ? `<p>${explanation}</p>` : ""}
+        <p class="muted">Aggregierte lokale Statistik; keine Pfade, Bilder oder Rohvektoren.</p>
+      </div>`;
     }
     const rebuild = $("#cluster-rebuild");
     if (rebuild) rebuild.onclick = guard(async () => {
