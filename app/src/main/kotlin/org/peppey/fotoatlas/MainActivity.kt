@@ -434,7 +434,7 @@ class MainActivity : Activity() {
                 }
                 if (!isFinishing && !isDestroyed) runOnUiThread {
                     status.text = when {
-                        wasCancelled -> "Angehalten. Bereits indizierte Bilder bleiben gespeichert; unvollständige Quellen wurden nicht bereinigt."
+                        wasCancelled -> "Angehalten · indexiert: $indexed · unverändert: $skipped · entfernt: $removed. Unvollständige Quellen wurden nicht bereinigt."
                         failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · nicht lesbar oder unvollständig: $failed. Unvollständige Quellen wurden nicht bereinigt."
                         else -> "Fertig · indexiert: $indexed · unverändert: $skipped · entfernt: $removed."
                     }
