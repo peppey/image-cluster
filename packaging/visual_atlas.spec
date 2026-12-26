@@ -20,5 +20,5 @@ pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="VisualAtlas", console=not gui)
 coll = COLLECT(exe, a.binaries, a.datas, name="VisualAtlas")
 if sys.platform == "darwin":
-    app = BUNDLE(coll, name="Visual Atlas.app", bundle_identifier="de.peppey.visualatlas",
+    app = BUNDLE(coll, name="Fotoatlas.app", bundle_identifier="de.peppey.fotoatlas",
                  info_plist={"NSHighResolutionCapable": True})

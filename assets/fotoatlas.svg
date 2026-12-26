@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Fotoatlas App-Icon: drei farbige Fotoinseln">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#19263c"/><stop offset="1" stop-color="#101522"/></linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#46e0c3"/><stop offset="1" stop-color="#2692c3"/></linearGradient>
+    <linearGradient id="purple" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#bd9bff"/><stop offset="1" stop-color="#7468ed"/></linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffd18a"/><stop offset="1" stop-color="#ec906f"/></linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#background)"/>
+  <g transform="translate(0 3)">
+    <path d="M518 349 C577 314 624 304 673 320 M550 632 C593 671 620 688 664 684" fill="none" stroke="#7186a1" stroke-width="14" stroke-dasharray="1 29" stroke-linecap="round" opacity=".8"/>
+    <path d="M325 270 C405 225 518 258 569 338 C613 407 601 481 571 553 C545 625 488 687 409 701 C316 719 229 671 201 599 C169 515 183 436 218 362 C241 313 281 292 325 270 Z" fill="#204451" stroke="url(#teal)" stroke-width="24" stroke-linejoin="round"/>
+    <path d="M233 443 C239 372 299 308 369 305" stroke="#91f7de" stroke-width="8" stroke-linecap="round" fill="none" opacity=".38"/>
+    <rect x="258" y="367" width="270" height="232" rx="37" fill="#102f40" stroke="#e1fff6" stroke-width="18"/>
+    <clipPath id="photo"><rect x="267" y="376" width="252" height="214" rx="28"/></clipPath>
+    <g clip-path="url(#photo)"><circle cx="455" cy="428" r="29" fill="#ffd38a"/><path d="M262 566 L337 470 Q344 461 352 472 L394 521 L435 485 Q443 478 450 489 L525 568 V610 H262Z" fill="#6ae2be"/><path d="M262 576 L337 507 L389 570 L438 523 L525 576 V610 H262Z" fill="#289abd"/></g>
+    <path d="M664 224 C710 192 775 202 816 242 C853 279 857 338 828 383 C792 439 730 444 683 422 C628 398 610 351 620 299 C626 266 639 243 664 224Z" fill="#39314d" stroke="url(#purple)" stroke-width="20"/>
+    <rect x="662" y="269" width="151" height="105" rx="23" fill="#28213d" stroke="#ede6ff" stroke-width="12"/>
+    <circle cx="775" cy="294" r="15" fill="#e1cdff"/>
+    <path d="M671 352 L711 309 Q716 304 722 310 L748 339 L774 320 L804 353 V365 H671Z" fill="#bba0ff"/>
+    <path d="M689 563 C748 543 816 570 834 627 C856 695 822 760 761 787 C710 809 650 793 622 753 C586 704 602 645 625 608 C641 584 666 571 689 563Z" fill="#503b35" stroke="url(#amber)" stroke-width="20"/>
+    <g fill="#ffd5a0"><circle cx="721" cy="626" r="29"/><circle cx="763" cy="655" r="29"/><circle cx="747" cy="701" r="29"/><circle cx="696" cy="701" r="29"/><circle cx="680" cy="655" r="29"/></g>
+    <circle cx="721" cy="669" r="26" fill="#f2a061"/>
+    <g fill="#a5f8e1"><circle cx="230" cy="554" r="7"/><circle cx="504" cy="639" r="7"/></g><g fill="#dfceff"><circle cx="800" cy="400" r="6"/></g><g fill="#ffe1ae"><circle cx="808" cy="672" r="6"/></g>
+  </g>
+</svg>

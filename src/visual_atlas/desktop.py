@@ -35,16 +35,19 @@ def main() -> None:
     for name in ("stdout", "stderr"):  # Windows-GUI-Build hat keine Konsole
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w"))
-    if len(sys.argv) > 1 and sys.argv[1] == "--pick-folder":  # Ordnerdialog im eingefrorenen Build
+    if len(sys.argv) > 1 and sys.argv[1] in ("--pick-folder", "--pick-file"):  # Dialog im eingefrorenen Build
         from . import dialog
-        sys.argv = [sys.argv[0], *sys.argv[2:]]
+        if sys.argv[1] == "--pick-file":
+            sys.argv = [sys.argv[0], "--file", *sys.argv[2:]]
+        else:
+            sys.argv = [sys.argv[0], *sys.argv[2:]]
         raise SystemExit(dialog.main())
 
     logging.basicConfig(level=logging.INFO)
     server, url = _serve()
     try:
         import webview  # optional: pywebview
-        webview.create_window("Visual Atlas", url, width=1280, height=840)
+        webview.create_window("Fotoatlas", url, width=1280, height=840)
         webview.start()  # blockiert bis das Fenster geschlossen wird
     except Exception as exc:  # noqa: BLE001 – kein natives Webview verfügbar
         logging.getLogger(__name__).info("Kein natives Fenster (%s) – öffne Browser", exc)

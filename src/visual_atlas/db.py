@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 import json
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Iterable, Iterator, Sequence
 
 import numpy as np
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -20,7 +21,9 @@ CREATE TABLE IF NOT EXISTS sources (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     path         TEXT NOT NULL UNIQUE,
     added_at     TEXT NOT NULL,
-    last_sync_at TEXT
+    last_sync_at TEXT,
+    source_type  TEXT NOT NULL DEFAULT 'local',
+    source_id    TEXT
 );
 CREATE TABLE IF NOT EXISTS images (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,6 +133,20 @@ class Database:
                 "ALTER TABLE cluster_layouts ADD COLUMN diagnostics_json "
                 "TEXT NOT NULL DEFAULT '{}'"
             )
+        source_columns = {row["name"] for row in self.conn().execute("PRAGMA table_info(sources)")}
+        if "source_type" not in source_columns:
+            self.conn().execute(
+                "ALTER TABLE sources ADD COLUMN source_type TEXT NOT NULL DEFAULT 'local'"
+            )
+        if "source_id" not in source_columns:
+            self.conn().execute("ALTER TABLE sources ADD COLUMN source_id TEXT")
+        for row in self.conn().execute(
+            "SELECT id FROM sources WHERE source_id IS NULL OR source_id=''"
+        ):
+            self.conn().execute(
+                "UPDATE sources SET source_id=? WHERE id=?",
+                (str(uuid.uuid5(uuid.NAMESPACE_URL, f"local-source:{row['id']}")), row["id"]),
+            )
         self.conn().execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
@@ -192,10 +209,15 @@ class Repository:
         self.db = db
 
     # ---------- Quellen ----------
-    def add_source(self, path: str) -> int:
+    def add_source(self, path: str, source_type: str = "local", source_id: str | None = None) -> int:
+        if source_type not in ("local", "shared", "nas"):
+            raise ValueError("Unbekannter Quellentyp")
+        stable_id = source_id or str(uuid.uuid4())
         with self.db.tx() as c:
             return c.execute(
-                "INSERT INTO sources(path, added_at) VALUES (?, ?)", (path, now_iso())
+                "INSERT INTO sources(path, added_at, source_type, source_id) "
+                "VALUES (?, ?, ?, ?)",
+                (path, now_iso(), source_type, stable_id)
             ).lastrowid
 
     def list_sources(self) -> list[sqlite3.Row]:

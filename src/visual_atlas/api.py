@@ -39,6 +39,8 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
 class PathBody(BaseModel):
     path: str
+    source_type: Literal["local", "shared", "nas"] = "local"
+    source_id: str | None = None
 
 
 class StorageBody(BaseModel):
@@ -55,6 +57,8 @@ class SettingsBody(BaseModel):
     model: str | None = None
     batch_size: int | None = None
     workers: int | None = None
+    shared_cache_path: str | None = None
+    shared_cache_writer: bool | None = None
 
 
 class RebuildBody(BaseModel):
@@ -73,6 +77,11 @@ class FaceSettingsBody(BaseModel):
     enabled: bool
     yunet_path: str | None = None
     sface_path: str | None = None
+
+
+class FaceModelImportBody(BaseModel):
+    kind: Literal["yunet", "sface"]
+    path: str
 
 
 class PersonBody(BaseModel):
@@ -115,7 +124,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             if (not parsed.hostname or parsed.netloc != configured_host or parsed.path
                     or parsed.username or parsed.password or not valid_port):
                 raise ValueError(f"Ungültiger erlaubter LAN-Host: {configured_host}")
-    app = FastAPI(title="Visual Atlas", version=__version__)
+    app = FastAPI(title="Fotoatlas", version=__version__)
     app.state.ctx = ctx
     app.state.lan_enabled = lan_enabled
     sessions: dict[str, float] = {}
@@ -158,7 +167,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             face_metadata_path(path)
             or (path.rstrip("/") == "/api/search"
                 and ("person_id" in request.query_params or "person_name" in request.query_params))
-            or path in {"/api/dialog/folder", "/api/storage", "/api/storage/check", "/api/storage/set",
+            or path in {"/api/dialog/folder", "/api/dialog/file", "/api/faces/models/import",
+                     "/api/storage", "/api/storage/check", "/api/storage/set",
                      "/api/settings", "/api/embeddings/rebuild", "/api/lan", "/api/lan/password",
                      "/api/sources", "/api/sync", "/api/sync/status", "/api/sync/cancel",
                      "/api/clusters/recalculate"}
@@ -359,6 +369,18 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             raise AtlasError("Ordnerdialog nicht verfügbar (kein Display?). Bitte den Pfad manuell eingeben.")
         return {"path": r.stdout.strip() or None}
 
+    @app.post("/api/dialog/file")
+    async def pick_file(title: str = "ONNX-Modell wählen"):
+        cmd = ([sys.executable, "--pick-file", title] if getattr(sys, "frozen", False)
+               else [sys.executable, "-m", "visual_atlas.dialog", "--file", title])
+
+        def run():
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        r = await asyncio.get_running_loop().run_in_executor(None, run)
+        if r.returncode != 0:
+            raise AtlasError("Dateiauswahl nicht verfügbar (kein Display).")
+        return {"path": r.stdout.strip() or None}
+
     @app.post("/api/storage/check")
     def storage_check(body: PathBody):
         return ctx.check_storage(body.path)
@@ -379,7 +401,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     @app.post("/api/sources")
     def add_source(body: PathBody):
-        return {"id": ctx.add_source(body.path)}
+        return {"id": ctx.add_source(body.path, body.source_type, body.source_id)}
 
     @app.delete("/api/sources/{source_id}")
     def remove_source(source_id: int):
@@ -403,27 +425,63 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     # ---------- Gesichter (nur lokal) ----------
     def face_settings_data():
-        return {"enabled": ctx.config.face_enabled, "yunet_path": ctx.config.face_yunet_path,
-                "sface_path": ctx.config.face_sface_path}
+        from .faces import discover_face_models
+        discovered = discover_face_models(ctx.s.root) if ctx.configured else {"yunet": None, "sface": None}
+        yunet = ctx.config.face_yunet_path or discovered["yunet"]
+        sface = ctx.config.face_sface_path or discovered["sface"]
+        return {"enabled": ctx.config.face_enabled, "yunet_path": yunet,
+                "sface_path": sface, "yunet_available": bool(yunet),
+                "sface_available": bool(sface),
+                "license": {"yunet": "OpenCV Zoo: MIT", "sface": "OpenCV Zoo: Apache-2.0",
+                            "notice": "Rechte/Trainerdaten selbst prüfen; keine Gewichte gebündelt."}}
 
     @app.get("/api/faces/settings")
     def face_settings():
         with face_access(enabled=False, load=False):
             return face_settings_data()
 
+    @app.post("/api/faces/models/import")
+    def import_face_model(body: FaceModelImportBody):
+        with face_access(enabled=False, load=False):
+            from .faces import import_face_model
+            source = Path(body.path).expanduser()
+            if "\x00" in str(source) or not source.is_absolute():
+                raise AtlasError("Bitte eine absolute lokale ONNX-Datei auswählen.")
+            try:
+                source = source.resolve(strict=True)
+            except (OSError, RuntimeError):
+                raise AtlasError("Die gewählte ONNX-Datei ist nicht erreichbar.") from None
+            if source.is_symlink() or not source.is_file():
+                raise AtlasError("Bitte eine reguläre lokale ONNX-Datei auswählen.")
+            name = "yunet.onnx" if body.kind == "yunet" else "sface.onnx"
+            try:
+                target = import_face_model(source, ctx.s.root / "models" / "faces" / name)
+            except (OSError, ValueError) as exc:
+                raise AtlasError("Die lokale ONNX-Datei konnte nicht sicher importiert werden.") from exc
+            if body.kind == "yunet":
+                ctx.config.face_yunet_path = str(target)
+            else:
+                ctx.config.face_sface_path = str(target)
+            ctx.store.save()
+            return face_settings_data()
+
     @app.put("/api/faces/settings")
     def put_face_settings(body: FaceSettingsBody):
         with face_access(enabled=False, load=False) as service:
-            if body.enabled and (not body.yunet_path or not body.sface_path
-                                 or not Path(body.yunet_path).is_absolute()
-                                 or not Path(body.sface_path).is_absolute()):
-                raise AtlasError("Zwei absolute lokale Modellpfade sind erforderlich.")
+            from .faces import discover_face_models
+            discovered = discover_face_models(ctx.s.root)
+            yunet_path = body.yunet_path or discovered["yunet"]
+            sface_path = body.sface_path or discovered["sface"]
+            if body.enabled and (not yunet_path or not sface_path
+                                  or not Path(yunet_path or "").is_absolute()
+                                  or not Path(sface_path or "").is_absolute()):
+                raise AtlasError("Bitte YuNet- und SFace-ONNX-Dateien auswählen.")
             old = (ctx.config.face_enabled, ctx.config.face_yunet_path,
                    ctx.config.face_sface_path, service._face_store,
                    ctx.config.cluster_person_weight)
             ctx.config.face_enabled = body.enabled
-            ctx.config.face_yunet_path = body.yunet_path
-            ctx.config.face_sface_path = body.sface_path
+            ctx.config.face_yunet_path = yunet_path
+            ctx.config.face_sface_path = sface_path
             service._face_store = None
             try:
                 if body.enabled:
@@ -899,11 +957,14 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         c = ctx.config
         return {"storage_path": c.storage_path, "device": c.device, "model": c.model,
                 "batch_size": c.batch_size, "workers": c.workers, "model_status": ctx.model_status(),
+                "shared_cache_path": c.shared_cache_path,
+                "shared_cache_writer": c.shared_cache_writer,
                 "usage": storage.usage(Path(c.storage_path))}
 
     @app.put("/api/settings")
     def put_settings(body: SettingsBody):
-        ctx.update_settings(body.device, body.model, body.batch_size, body.workers)
+        ctx.update_settings(body.device, body.model, body.batch_size, body.workers,
+                            body.shared_cache_path, body.shared_cache_writer)
         return settings()
 
     @app.post("/api/embeddings/rebuild")

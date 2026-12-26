@@ -96,6 +96,21 @@ hochdimensionalen Nachbarschaften. Das Layout ist keine automatisch vergebene Bi
 semantische lokale CLIP/SigLIP-Vektoren werden verwendet; `builtin-color` wird explizit als nicht semantischer
 Fallback behandelt.
 
+## Mehrere Geräte und optionaler NAS-Cache
+
+Jedes Gerät behält SQLite, Gesichter, Namen, Clusterlayouts, private Bildquellen und private Einstellungen
+lokal. Bestehende Quellen werden beim Datenbankschema-Upgrade standardmäßig als `local` migriert. Eine NAS-
+Quelle muss ausdrücklich als `shared`/`nas` angelegt werden. NAS-Originale werden ausschließlich gelesen.
+
+Der gemeinsame Cache ist optional und standardmäßig schreibgeschützt. Ein einzelnes Gerät kann ihn explizit
+als Writer setzen. Das dateibasierte Format heißt `fotoatlas.shared-cache`, Version 1. `manifest.json`
+enthält ausschließlich stabile Quell-ID, normalisierten relativen Pfad, Datei-SHA-256, Modell-ID/-Hash,
+Preprocessing-ID und Dimensionszahl. Embeddings liegen als inhaltsadressierte Objekte unter `objects/`.
+Ein Leser kombiniert einen Eintrag nur bei identischem Datei- und Modell-/Preprocessing-/Dimensions-Hash.
+Abwesenheit, beschädigte Objekte, abgebrochene Dateien und veraltete Bilder werden ignoriert oder neu
+erstellt; keine Originaldateien werden verändert. Gesichtsvektoren, Namen, Clusterlayouts und absolute
+Gerätepfade werden niemals in den gemeinsamen Cache geschrieben.
+
 ## Sicherheit
 
 Der CLI-Standard bindet an `127.0.0.1`; Host-/Origin-Prüfungen schützen zusätzlich gegen DNS-Rebinding/CSRF.

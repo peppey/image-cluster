@@ -177,7 +177,8 @@ class AppContext:
             return {"path": self.config.storage_path, "old_path": str(old) if old else None}
 
     def update_settings(self, device: str | None, model: str | None, batch_size: int | None,
-                        workers: int | None) -> None:
+                        workers: int | None, shared_cache_path: str | None = None,
+                        shared_cache_writer: bool | None = None) -> None:
         if self._services and self._services.sync.running:
             raise ConflictError("Einstellungen können während einer Synchronisation nicht geändert werden.")
         c = self.config
@@ -193,13 +194,17 @@ class AppContext:
             c.batch_size = max(1, min(512, batch_size))
         if workers is not None:
             c.workers = max(1, min(32, workers))
+        if shared_cache_path is not None:
+            c.shared_cache_path = shared_cache_path.strip() or None
+        if shared_cache_writer is not None:
+            c.shared_cache_writer = shared_cache_writer
         self.store.save()
         if self._services:
             sync = self._services.sync
             sync.batch_size, sync.workers = c.batch_size, c.workers
 
     # ----- Quellen -----
-    def add_source(self, path: str) -> int:
+    def add_source(self, path: str, source_type: str = "local", source_id: str | None = None) -> int:
         p = os.path.abspath(os.path.expanduser(path))
         if not os.path.isdir(p):
             raise AtlasError(f"Ordner nicht erreichbar oder nicht vorhanden: {p}")
@@ -214,7 +219,8 @@ class AppContext:
                 raise AtlasError(f"Der Ordner überschneidet sich mit der vorhandenen Quelle '{q}'.")
         if storage_root and (Path(p).resolve() == storage_root or storage_root in Path(p).resolve().parents):
             raise AtlasError("Der Datenordner der Anwendung kann keine Bildquelle sein.")
-        return self.s.repo.add_source(p)
+        kind = "shared" if source_type in ("shared", "nas") else "local"
+        return self.s.repo.add_source(p, kind, source_id)
 
     def remove_source(self, source_id: int) -> None:
         with self._lock:

@@ -1,4 +1,4 @@
-# Visual Atlas
+# Fotoatlas
 
 Lokale, datenschutzfreundliche Verwaltung großer Bildsammlungen: Import mit inkrementeller Synchronisation,
 lokale Bild-Embeddings, Bilderübersicht und semantische 2D-Cluster-Inseln.
@@ -89,6 +89,10 @@ Für die optionale Funktion werden das Extra `faces` und zwei **lokal vorhandene
 und SFace benötigt. Visual Atlas liefert keine Gesichtsmodellgewichte mit und lädt keine herunter. Die Dateien
 müssen ausdrücklich in den lokalen Einstellungen gewählt und die Erkennung aktiviert werden; anschließend
 werden Bilder bei der Synchronisation lokal verarbeitet.
+Bereits in den app-eigenen Ordnern `models/faces` bzw. `models` abgelegte YuNet/SFace-Dateien werden
+automatisch erkannt. Die Einstellungen bieten außerdem eine native Datei-Auswahl zum Import; der
+gewählte Import wird atomar in den privaten Modellordner kopiert. Es werden keine Gewichte automatisch
+heruntergeladen oder Pfade zwingend manuell eingegeben.
 Der Datenordner muss unter Unix dem aktuellen Benutzer gehören und für andere Benutzer gesperrt sein;
 vorhandene Rechte werden nicht automatisch geändert. Unter Windows ist die Funktion derzeit nicht
 verfügbar, da die Zugriffsrechte dort noch nicht geprüft werden können.
@@ -122,6 +126,19 @@ wieder erkannt werden.
 In dieser Umgebung wurden keine echten Modellgewichte getestet; die synthetischen Tests belegen keine
 Erkennungsqualität oder Fehlerraten für reale Personen. Für die Gesichtsanalyse sind einzelne Dateien
 auf 128 MiB und 40 Millionen Pixel begrenzt.
+
+## Mehrere Geräte und NAS
+
+Fotoatlas speichert SQLite, Gesichter, Namen, Clusterlayouts, private Bildquellen und Einstellungen
+auf jedem Gerät lokal. Bestehende Quellen werden beim Upgrade als lokale Quelle weitergeführt. NAS-
+Ordner müssen ausdrücklich als gemeinsame Quelle angelegt werden. NAS-Originale werden nur gelesen.
+
+Ein optionaler gemeinsamer Cache kann auf einer NAS-Freigabe liegen, ist aber standardmäßig read-only.
+Nur ein ausdrücklich als Writer eingestelltes Gerät darf ihn beschreiben. Das Format
+`fotoatlas.shared-cache` Version 1 enthält relative Quellpfade, stabile Quell-ID, Datei-SHA-256,
+Modell-/Preprocessing-/Dimensions-ID und inhaltsadressierte Embedding-/Thumbnail-Objekte. Nur
+vollständig kompatible Einträge werden wiederverwendet. Gesichter, Namen und Clusterlayouts bleiben
+ausgeschlossen; private Gerätedaten verlassen nie das jeweilige lokale Datenverzeichnis.
 
 ## Smartphone im selben Heimnetz (optional)
 

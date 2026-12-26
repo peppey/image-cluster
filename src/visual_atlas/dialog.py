@@ -10,7 +10,13 @@ def main() -> int:
         root = tkinter.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
-        path = filedialog.askdirectory(title=sys.argv[1] if len(sys.argv) > 1 else "Ordner wählen")
+        if len(sys.argv) > 1 and sys.argv[1] in ("--file", "--pick-file"):
+            path = filedialog.askopenfilename(
+                title=sys.argv[2] if len(sys.argv) > 2 else "ONNX-Modell wählen",
+                filetypes=[("ONNX-Modell", "*.onnx"), ("Alle Dateien", "*.*")]
+            )
+        else:
+            path = filedialog.askdirectory(title=sys.argv[1] if len(sys.argv) > 1 else "Ordner wählen")
         root.destroy()
     except Exception as exc:  # kein Display / kein tkinter
         print(f"ERROR:{exc}", file=sys.stderr)

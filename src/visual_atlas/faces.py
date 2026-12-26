@@ -37,6 +37,7 @@ import math
 import os
 import sqlite3
 import stat
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -83,6 +84,51 @@ _SCHEMA = (
 )
 _MAX_FILE_BYTES = 128 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
+
+
+def discover_face_models(root: Path) -> dict[str, str | None]:
+    """Findet ohne Download gültig benannte lokale ONNX-Dateien im App-Datenordner."""
+    result: dict[str, str | None] = {"yunet": None, "sface": None}
+    for directory in (root / "models" / "faces", root / "models"):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.onnx")):
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+                    continue
+                name = path.name.casefold()
+                if result["yunet"] is None and ("yunet" in name or "face_detection" in name):
+                    result["yunet"] = str(path.resolve())
+                if result["sface"] is None and ("sface" in name or "face_recognition" in name):
+                    result["sface"] = str(path.resolve())
+            except OSError:
+                continue
+    return result
+
+
+def import_face_model(source: Path, destination: Path) -> Path:
+    """Importiert eine ONNX-Datei atomar in den app-privaten Modellordner."""
+    source = source.expanduser().resolve()
+    if source.is_symlink() or not source.is_file() or source.stat().st_nlink != 1:
+        raise ValueError("Nur eine reguläre lokale Datei ohne Symlink kann importiert werden.")
+    if source.suffix.casefold() != ".onnx":
+        raise ValueError("Bitte eine ONNX-Modell-Datei wählen.")
+    if source.stat().st_size <= 0 or source.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError("Die Modelldatei ist leer oder zu groß.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    target = destination.parent / destination.name
+    fd, temp_name = tempfile.mkstemp(prefix=".face-model-", dir=destination.parent)
+    try:
+        with source.open("rb") as src, os.fdopen(fd, "wb") as dst:
+            while chunk := src.read(1024 * 1024):
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(temp_name, target)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return target
 
 
 @dataclass(frozen=True)
