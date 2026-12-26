@@ -10,10 +10,14 @@ def main() -> int:
         root = tkinter.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
-        if len(sys.argv) > 1 and sys.argv[1] in ("--file", "--pick-file"):
+        if len(sys.argv) > 1 and sys.argv[1] in ("--file", "--pick-file", "--checksum"):
+            checksum = sys.argv[1] == "--checksum"
             path = filedialog.askopenfilename(
                 title=sys.argv[2] if len(sys.argv) > 2 else "ONNX-Modell wählen",
-                filetypes=[("ONNX-Modell", "*.onnx"), ("Alle Dateien", "*.*")]
+                filetypes=([("SHA-256-Prüfsumme", "*.sha256"), ("Textdatei", "*.txt"),
+                            ("Alle Dateien", "*.*")]
+                           if checksum else
+                           [("ONNX-Modell", "*.onnx"), ("Alle Dateien", "*.*")])
             )
         else:
             path = filedialog.askdirectory(title=sys.argv[1] if len(sys.argv) > 1 else "Ordner wählen")

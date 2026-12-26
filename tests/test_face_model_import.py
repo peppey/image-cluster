@@ -17,7 +17,8 @@ from visual_atlas.api import create_app
 from visual_atlas.app import AppContext
 from visual_atlas.config import ConfigStore
 from visual_atlas.faces import (YuNetSFace, discover_face_models, import_face_model,
-                                register_face_model)
+                                pinned_face_model_sha256, register_face_model,
+                                selected_checksum_sha256)
 
 
 def sha(data: bytes) -> str:
@@ -28,9 +29,9 @@ def sha(data: bytes) -> str:
 def cv2_mock(monkeypatch):
     class Detector:
         @staticmethod
-        def create(path, *_args):
-            if Path(path).read_bytes() != b"yunet":
-                raise ValueError("private path")
+        def create(_framework, model_bytes, *_args):
+            if model_bytes != b"yunet":
+                raise ValueError("unexpected model buffer")
             return Detector()
 
         def detect(self, _image):
@@ -38,9 +39,9 @@ def cv2_mock(monkeypatch):
 
     class Recognizer:
         @staticmethod
-        def create(path, *_args):
-            if Path(path).read_bytes() != b"sface":
-                raise ValueError("private path")
+        def create(_framework, model_bytes, *_args):
+            if model_bytes != b"sface":
+                raise ValueError("unexpected model buffer")
             return Recognizer()
 
         def feature(self, _image):
@@ -60,12 +61,70 @@ def private_root(ctx):
 
 
 def select(monkeypatch, path):
-    monkeypatch.setattr("visual_atlas.api.subprocess.run", lambda *a, **k:
-                        subprocess.CompletedProcess(a[0], 0, str(path) + "\n", ""))
+    if path:
+        path = Path(path)
+        checksum_dir = path.parent / "checksums"
+        checksum_dir.mkdir(exist_ok=True)
+        checksum = checksum_dir / (path.name + ".sha256")
+        checksum.write_text(f"{sha(path.read_bytes())} *{path.name}\n")
+    else:
+        checksum = None
+
+    def run(*args, **kwargs):
+        checksum_dialog = "--checksum" in args[0] or "--pick-checksum" in args[0]
+        chosen = checksum if checksum_dialog else path
+        return subprocess.CompletedProcess(args[0], 0, (str(chosen) if chosen else "") + "\n", "")
+
+    monkeypatch.setattr("visual_atlas.api.subprocess.run", run)
 
 
-def body(kind="yunet", data=b"yunet"):
-    return {"kind": kind, "expected_sha256": sha(data), "trusted": True}
+def body(kind="yunet"):
+    return {"kind": kind, "trusted": True}
+
+
+def test_verified_open_cv_zoo_lfs_pins():
+    assert pinned_face_model_sha256("yunet", "face_detection_yunet_2023mar.onnx") == (
+        "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    )
+    assert pinned_face_model_sha256("sface", "face_recognition_sface_2021dec.onnx") == (
+        "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+    )
+    assert pinned_face_model_sha256("yunet", "renamed.onnx") is None
+
+
+def test_selected_checksum_is_bound_to_selected_filename(tmp_path):
+    model = tmp_path / "trusted-model.onnx"
+    model.write_bytes(b"synthetic")
+    checksum_dir = tmp_path / "checksums"
+    checksum_dir.mkdir()
+    checksum = checksum_dir / "trusted-model.sha256"
+    checksum.write_text(f"{sha(model.read_bytes())} *{model.name}\n")
+    assert selected_checksum_sha256(checksum, model) == sha(b"synthetic")
+    checksum.write_text(f"{sha(b'other')} *{model.name}\n")
+    assert selected_checksum_sha256(checksum, model) == sha(b"other")
+    checksum.write_text(f"{sha(b'other')} *different.onnx\n")
+    with pytest.raises(ValueError):
+        selected_checksum_sha256(checksum, model)
+    checksum.write_text(f"{sha(b'other')}  {model.name}\n{sha(b'other')}  {model.name}\n")
+    with pytest.raises(ValueError):
+        selected_checksum_sha256(checksum, model)
+    with pytest.raises(ValueError):
+        selected_checksum_sha256(tmp_path / (model.name + ".sha256"), model)
+
+
+def test_selected_checksum_rejects_links(tmp_path):
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"model")
+    checksums = tmp_path / "checksums"
+    checksums.mkdir()
+    target = checksums / "target.sha256"
+    target.write_text(f"{sha(b'model')} *model.onnx\n")
+    for name, link in (("symlink", lambda path: path.symlink_to(target)),
+                       ("hardlink", lambda path: os.link(target, path))):
+        path = checksums / name
+        link(path)
+        with pytest.raises((OSError, ValueError)):
+            selected_checksum_sha256(path, model)
 
 
 @pytest.mark.parametrize(("kind", "digest"), [
@@ -132,6 +191,24 @@ def test_import_destination_collision_preserves_existing_file(
     assert list(target.parent.glob(".face-model-*.onnx")) == []
 
 
+def test_import_and_loader_do_not_depend_on_procfs(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(
+        Path, "is_dir",
+        lambda path: False if str(path) == "/proc/self/fd" else real_is_dir(path),
+    )
+    models = []
+    for kind, data in (("yunet", b"yunet"), ("sface", b"sface")):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(data)
+        digest = sha(data)
+        imported = import_face_model(source, private_root, kind, digest)
+        register_face_model(private_root, imported, kind, digest)
+        models.append(imported)
+    assert YuNetSFace(*models).model_hash
+
+
 @pytest.mark.parametrize(("kind", "digest", "filename"), [
     ("yunet|sface", "a" * 64, "yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
     ("yunet", "a" * 63 + ")", "yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
@@ -165,7 +242,7 @@ def test_import_replacement_and_activation_integrity(ctx, private_root, tmp_path
     sface = tmp_path / "other.onnx"
     sface.write_bytes(b"sface")
     select(monkeypatch, sface)
-    assert client.post("/api/faces/models/import", json=body("sface", b"sface")).status_code == 200
+    assert client.post("/api/faces/models/import", json=body("sface")).status_code == 200
     second = Path(ctx.config.face_sface_path)
     YuNetSFace(first, second)
     first.write_bytes(b"altered")
@@ -179,6 +256,26 @@ def test_import_replacement_and_activation_integrity(ctx, private_root, tmp_path
     assert first.read_bytes() == b"yunet"
 
 
+def test_pinned_model_import_skips_checksum_dialog(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "face_detection_yunet_2023mar.onnx"
+    source.write_bytes(b"yunet")
+    monkeypatch.setattr(
+        "visual_atlas.faces.pinned_face_model_sha256",
+        lambda kind, filename: sha(b"yunet")
+        if (kind, filename) == ("yunet", source.name) else None,
+    )
+
+    def run(args, **kwargs):
+        assert "--checksum" not in args and "--pick-checksum" not in args
+        return subprocess.CompletedProcess(args, 0, str(source) + "\n", "")
+
+    monkeypatch.setattr("visual_atlas.api.subprocess.run", run)
+    response = TestClient(create_app(ctx)).post("/api/faces/models/import", json=body())
+    assert response.status_code == 200
+    assert Path(ctx.config.face_yunet_path).read_bytes() == b"yunet"
+
+
 def test_failed_import_never_replaces_configured_model(ctx, private_root, tmp_path, monkeypatch, cv2_mock):
     client = TestClient(create_app(ctx))
     source = tmp_path / "source.onnx"
@@ -187,10 +284,10 @@ def test_failed_import_never_replaces_configured_model(ctx, private_root, tmp_pa
     assert client.post("/api/faces/models/import", json=body()).status_code == 200
     previous = Path(ctx.config.face_yunet_path)
     source.write_bytes(b"sface")
-    for request in (body(), body("yunet", b"sface")):
+    for request in (body(), body()):
         response = client.post("/api/faces/models/import", json=request)
         assert response.status_code == 400
-        assert "private path" not in response.text and str(source) not in response.text
+        assert "unexpected model buffer" not in response.text and str(source) not in response.text
         assert Path(ctx.config.face_yunet_path) == previous
         assert previous.read_bytes() == b"yunet"
     source.write_bytes(b"yunet")
@@ -198,6 +295,27 @@ def test_failed_import_never_replaces_configured_model(ctx, private_root, tmp_pa
     response = client.post("/api/faces/models/import", json=body())
     assert response.status_code == 400 and "secret" not in response.text
     assert Path(ctx.config.face_yunet_path) == previous and previous.exists()
+
+
+def test_import_rejects_checksum_for_another_filename(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    checksum_dir = tmp_path / "checksums"
+    checksum_dir.mkdir()
+    checksum = checksum_dir / "source.sha256"
+    checksum.write_text(f"{sha(b'yunet')} *different-model.onnx\n")
+    results = [str(source) + "\n", str(checksum) + "\n"]
+    monkeypatch.setattr(
+        "visual_atlas.api.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, results.pop(0), ""),
+    )
+    response = client.post("/api/faces/models/import", json=body())
+    assert response.status_code == 400
+    assert "different-model" not in response.text and str(tmp_path) not in response.text
+    assert ctx.config.face_yunet_path is None
+    assert not (private_root / "models" / "faces").exists()
 
 
 def test_cancel_invalid_body_and_native_failure(ctx, private_root, monkeypatch):
@@ -259,7 +377,7 @@ def test_missing_opencv_fails_closed(private_root, tmp_path, monkeypatch):
     source.write_bytes(b"yunet")
     with pytest.raises(ImportError):
         import_face_model(source, private_root, "yunet", sha(b"yunet"))
-    assert not list((private_root / "models" / "faces").iterdir())
+    assert not (private_root / "models" / "faces").exists()
 
 
 def test_private_root_allows_readable_but_not_writable_models_dir(
@@ -296,7 +414,7 @@ def test_source_changed_during_copy_is_rejected(private_root, tmp_path, monkeypa
     monkeypatch.setattr("visual_atlas.faces.os.read", racing_read)
     with pytest.raises(ValueError):
         import_face_model(source, private_root, "yunet", sha(b"yunet"))
-    assert not list((private_root / "models" / "faces").iterdir())
+    assert not (private_root / "models" / "faces").exists()
 
 
 def test_imported_model_hardlink_rejected_on_activation(private_root, tmp_path, cv2_mock):
@@ -317,7 +435,7 @@ def test_imported_digest_is_checked_after_restart(ctx, private_root, tmp_path, m
         source = tmp_path / f"{kind}.onnx"
         source.write_bytes(data)
         select(monkeypatch, source)
-        assert client.post("/api/faces/models/import", json=body(kind, data)).status_code == 200
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
     assert client.put("/api/faces/settings", json={"enabled": True}).status_code == 200
     model = Path(ctx.config.face_yunet_path)
     ctx.close()
@@ -383,7 +501,7 @@ def test_enabled_legacy_configuration_requires_and_allows_sequential_reimport(
         source = tmp_path / f"{kind}.onnx"
         source.write_bytes(kind.encode())
         select(monkeypatch, source)
-        assert client.post("/api/faces/models/import", json=body(kind, kind.encode())).status_code == 200
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
         assert ctx.config.face_enabled
         if kind == "yunet":
             assert ctx.config.face_sface_path.endswith("legacy-sface.onnx")
@@ -401,7 +519,7 @@ def test_backend_reload_rejects_modified_registration(
         source = tmp_path / f"{kind}.onnx"
         source.write_bytes(kind.encode())
         select(monkeypatch, source)
-        assert client.post("/api/faces/models/import", json=body(kind, kind.encode())).status_code == 200
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
     assert client.put("/api/faces/settings", json={"enabled": True}).status_code == 200
     paths = (Path(ctx.config.face_yunet_path), Path(ctx.config.face_sface_path))
     ctx.close()
@@ -483,7 +601,7 @@ def test_cached_backend_is_invalidated_after_model_or_trust_change(
         source = tmp_path / f"{kind}.onnx"
         source.write_bytes(kind.encode())
         select(monkeypatch, source)
-        assert client.post("/api/faces/models/import", json=body(kind, kind.encode())).status_code == 200
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
     assert client.put("/api/faces/settings", json={"enabled": True}).status_code == 200
     assert client.get("/api/people").status_code == 200
     model = Path(ctx.config.face_yunet_path)
@@ -513,7 +631,7 @@ def test_registered_backend_hash_covers_model_configuration(
         source = tmp_path / f"{kind}.onnx"
         source.write_bytes(kind.encode())
         select(monkeypatch, source)
-        assert client.post("/api/faces/models/import", json=body(kind, kind.encode())).status_code == 200
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
     paths = (Path(ctx.config.face_yunet_path), Path(ctx.config.face_sface_path))
     assert YuNetSFace(*paths).model_hash != YuNetSFace(*paths, score_threshold=0.95).model_hash
 
@@ -526,7 +644,7 @@ def test_registered_models_are_rediscovered_after_restart_and_can_be_enabled(
         source = tmp_path / f"{kind}.onnx"
         source.write_bytes(kind.encode())
         select(monkeypatch, source)
-        assert client.post("/api/faces/models/import", json=body(kind, kind.encode())).status_code == 200
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
         expected[kind] = getattr(ctx.config, f"face_{kind}_path")
     ctx.config.face_yunet_path = ctx.config.face_sface_path = None
     ctx.store.save()

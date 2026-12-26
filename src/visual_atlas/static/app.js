@@ -94,12 +94,8 @@ async function pickFolder(title) {
 async function pickFaceModel(kind) {
   try {
     const label = kind === "yunet" ? "YuNet" : "SFace";
-    if (!confirm(`Nur ein vertrauenswürdiges ${label}-Modell importieren. Die SHA-256-Prüfsumme muss unabhängig aus einer vertrauenswürdigen Quelle stammen. OpenCV lädt die Datei lokal. Bestätigen?`)) return;
-    const expected = prompt(`Unabhängig bezogene SHA-256-Prüfsumme für ${label}:`);
-    if (expected === null) return;
-    const expected_sha256 = expected.trim();
-    if (!/^[a-fA-F0-9]{64}$/.test(expected_sha256)) return toast("Bitte 64 hexadezimale SHA-256-Zeichen eingeben.", true);
-    const result = await api("/faces/models/import", { method: "POST", body: { kind, expected_sha256, trusted: true } });
+    if (!confirm(`Nur ein vertrauenswürdiges ${label}-Modell importieren. Bekannte OpenCV-Zoo-Modelle werden automatisch geprüft. Für andere Modelle wählen Sie anschließend eine SHA-256-Datei aus einem separaten Ordner, die Sie unabhängig aus einer vertrauenswürdigen Quelle bezogen haben. Keine mitgelieferte Prüfsummen-Sidecar-Datei verwenden. Eine Prüfsumme beweist weder Herkunft noch Lizenz; es werden keine Dateien heruntergeladen. Fortfahren?`)) return;
+    const result = await api("/faces/models/import", { method: "POST", body: { kind, trusted: true } });
     if (result.cancelled) return;
     toast(kind === "yunet" ? "YuNet-Modell lokal importiert." : "SFace-Modell lokal importiert.");
   } catch (e) { toast(e.message, true); }

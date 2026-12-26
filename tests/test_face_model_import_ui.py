@@ -20,7 +20,6 @@ CHILD = r"""<!doctype html><meta name="viewport" content="width=device-width, in
 <script>
 let calls = [];
 window.confirm = () => true;
-window.prompt = () => "a".repeat(64);
 window.fetch = async (path, opts = {}) => {
   const b = opts.body ? JSON.parse(opts.body) : null;
   calls.push({path, b});
@@ -66,12 +65,13 @@ window.fetch = async (path, opts = {}) => {
   q("#shared-cache-path").value = " ";
   await q("#shared-cache-save").onclick();
   if (!calls.some(c => c.path === "/api/settings" && c.b?.shared_cache_path === "")) throw Error("cache clear");
-  window.prompt = () => null;
+  window.confirm = () => false;
   await pickFaceModel("yunet");
-  if (calls.some(c => c.path === "/api/faces/models/import")) throw Error("cancelled prompt imported");
-  window.prompt = () => "a".repeat(64);
+  if (calls.some(c => c.path === "/api/faces/models/import")) throw Error("cancelled confirmation imported");
+  window.confirm = () => true;
   await pickFaceModel("yunet");
-  if (!calls.some(c => c.path === "/api/faces/models/import" && c.b?.trusted === true && !("path" in c.b))) throw Error("import contract");
+  if (!calls.some(c => c.path === "/api/faces/models/import" && c.b?.trusted === true &&
+      !("path" in c.b) && !("expected_sha256" in c.b))) throw Error("import contract");
   window.faceBroken = true;
   await views.settings(el);
   if (!el.textContent.includes("Bitte Modelle erneut importieren.") || q("#face-yunet-import").disabled ||

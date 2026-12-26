@@ -35,10 +35,11 @@ def main() -> None:
     for name in ("stdout", "stderr"):  # Windows-GUI-Build hat keine Konsole
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w"))
-    if len(sys.argv) > 1 and sys.argv[1] in ("--pick-folder", "--pick-file"):  # Dialog im eingefrorenen Build
+    if len(sys.argv) > 1 and sys.argv[1] in ("--pick-folder", "--pick-file", "--pick-checksum"):  # Dialog im eingefrorenen Build
         from . import dialog
-        if sys.argv[1] == "--pick-file":
-            sys.argv = [sys.argv[0], "--file", *sys.argv[2:]]
+        if sys.argv[1] in ("--pick-file", "--pick-checksum"):
+            mode = "--checksum" if sys.argv[1] == "--pick-checksum" else "--file"
+            sys.argv = [sys.argv[0], mode, *sys.argv[2:]]
         else:
             sys.argv = [sys.argv[0], *sys.argv[2:]]
         raise SystemExit(dialog.main())

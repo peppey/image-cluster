@@ -81,7 +81,6 @@ class FaceSettingsBody(BaseModel):
 
 class FaceModelImportBody(BaseModel):
     kind: Literal["yunet", "sface"]
-    expected_sha256: str = Field(min_length=64, max_length=64)
     trusted: StrictBool
 
     class Config:
@@ -438,8 +437,6 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     def import_face_model(body: FaceModelImportBody):
         if not body.trusted:
             raise AtlasError("Die vertrauenswürdige Modellherkunft muss bestätigt werden.")
-        if not re.fullmatch(r"[a-fA-F0-9]{64}", body.expected_sha256):
-            raise AtlasError("Bitte eine gültige SHA-256-Prüfsumme angeben.")
         with face_access(enabled=False, load=False):
             pass
         title = "Vertrauenswürdiges YuNet-ONNX wählen" if body.kind == "yunet" else "Vertrauenswürdiges SFace-ONNX wählen"
@@ -454,12 +451,36 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         selected = result.stdout.rstrip("\r\n")
         if not selected:
             return {"cancelled": True}
-        with face_access(enabled=False, load=False) as service:
-            from .faces import (discard_face_registration, import_face_model,
-                                register_face_model, verify_face_model)
+        from .faces import (discard_face_registration, import_face_model,
+                            pinned_face_model_sha256, register_face_model,
+                            selected_checksum_sha256, verify_face_model)
+        model_path = Path(selected)
+        expected_sha256 = pinned_face_model_sha256(body.kind, model_path.name)
+        if expected_sha256 is None:
+            checksum_title = "Vertrauenswürdige SHA-256-Datei wählen"
+            checksum_cmd = (
+                [sys.executable, "--pick-checksum", checksum_title]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "visual_atlas.dialog", "--checksum", checksum_title]
+            )
             try:
-                target = import_face_model(Path(selected), service.root, body.kind, body.expected_sha256)
-                registration = register_face_model(service.root, target, body.kind, body.expected_sha256)
+                checksum_result = subprocess.run(
+                    checksum_cmd, capture_output=True, text=True, timeout=600)
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                raise AtlasError("Dateiauswahl der Prüfsumme nicht verfügbar.") from None
+            if checksum_result.returncode != 0:
+                raise AtlasError("Dateiauswahl der Prüfsumme nicht verfügbar.") from None
+            checksum_path = checksum_result.stdout.rstrip("\r\n")
+            if not checksum_path:
+                return {"cancelled": True}
+            try:
+                expected_sha256 = selected_checksum_sha256(Path(checksum_path), model_path)
+            except (OSError, ValueError):
+                raise AtlasError("Prüfsummendatei muss unabhängig gewählt sein und exakt zum Modell passen.") from None
+        with face_access(enabled=False, load=False) as service:
+            try:
+                target = import_face_model(model_path, service.root, body.kind, expected_sha256)
+                registration = register_face_model(service.root, target, body.kind, expected_sha256)
                 attribute = "face_yunet_path" if body.kind == "yunet" else "face_sface_path"
                 old_path, old_store = getattr(ctx.config, attribute), service._face_store
                 setattr(ctx.config, attribute, str(target))
