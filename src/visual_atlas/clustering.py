@@ -131,11 +131,8 @@ def _adaptive_threshold(references: np.ndarray) -> float:
                          ADAPTIVE_MIN_THRESHOLD, ADAPTIVE_MAX_THRESHOLD))
 
 
-def _nearest_core_score(vector: np.ndarray, core_vectors: np.ndarray,
-                        reference_indices: list[int], image_index: int | None = None) -> float:
+def _nearest_core_score(vector: np.ndarray, core_vectors: np.ndarray) -> float:
     similarities = np.clip(core_vectors @ vector, -1.0, 1.0)
-    if image_index is not None:
-        similarities = np.delete(similarities, reference_indices.index(image_index))
     if not len(similarities):
         return -1.0
     nearest = np.sort(similarities)[-min(3, len(similarities)):]
@@ -264,7 +261,7 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
                 for group_index in candidate_groups:
                     references = core_references[group_index]
                     scores.append(_nearest_core_score(
-                        normalized[idx], normalized[references], references))
+                        normalized[idx], normalized[references]))
             ranking = sorted(range(len(candidate_groups)),
                              key=lambda index: (-scores[index],
                                                 cluster_ids[candidate_groups[index]]))

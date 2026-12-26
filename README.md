@@ -63,10 +63,10 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
   Auswahl einer Insel mit paginierten Fotos. Der adaptive Modus (Standard) schätzt pro Insel einen robusten
   Mindestwert aus dem 10%-Quantil der Ähnlichkeiten echter DBSCAN-Kernbilder und vergleicht Ausreißer mit
   höchstens 64 deterministisch gewählten Kernbildern statt nur mit einem globalen Mittelpunkt. Pro Kandidat
-  werden die bis zu acht nächstgelegenen Inseln geprüft; die Ähnlichkeit ist der Mittelwert der drei nächsten
-  Kernbilder. Der adaptive Grenzwert wird auf 0,65–0,92 begrenzt (bei kleinen Inseln Fallback 0,72), und bei
-  mehreren passenden Inseln muss der beste Treffer mindestens 0,03 besser sein. Bereits zugeordnete Bilder
-  werden nie als neue Referenzen verwendet. Alternativ gibt es „Manueller Grenzwert“ (0,50–0,98) und „Nur
+  werden die bis zu acht nächstgelegenen Inseln geprüft; die Ähnlichkeit ist der Mittelwert der bis zu drei
+  nächsten Kernbilder. Der adaptive Grenzwert wird auf 0,65–0,92 begrenzt (bei kleinen Inseln Fallback 0,72);
+  bei mehreren passenden Inseln muss der beste Treffer mindestens 0,03 besser sein. Bereits zugeordnete
+  Bilder werden nie als neue Referenzen verwendet. Alternativ gibt es „Manueller Grenzwert“ (0,50–0,98) und „Nur
   DBSCAN“; Modus und Einstellung werden lokal gespeichert. Die Zähler zeigen Kernbilder, neue Zuordnungen
   sowie Ausreißer vor und nach der Zuordnung. Eine optionale, nur lokal verfügbare Diagnose zeigt aggregierte
   Quantile/Histogramme der Top-1-/Top-2-Ähnlichkeiten und Margins sowie Ablehnungsgründe; sie enthält keine

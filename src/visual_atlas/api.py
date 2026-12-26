@@ -455,16 +455,19 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     @app.post("/api/clusters/recalculate")
     def recalculate_clusters(body: ClusterRecalculateBody | None = None):
         if body is not None:
+            fields_set = getattr(body, "model_fields_set", None)
+            if fields_set is None:
+                fields_set = getattr(body, "__fields_set__", set())
             if body.assignment_mode is not None:
                 ctx.config.cluster_assignment_mode = body.assignment_mode
-                if "assignment_threshold" in body.model_fields_set:
+                if "assignment_threshold" in fields_set:
                     if body.assignment_threshold is not None:
                         ctx.config.cluster_assignment_threshold = body.assignment_threshold
                 elif (body.assignment_mode == "manual"
                       and ctx.config.cluster_assignment_threshold is None):
                     ctx.config.cluster_assignment_threshold = DEFAULT_ASSIGNMENT_THRESHOLD
             else:
-                if "assignment_threshold" not in body.model_fields_set:
+                if "assignment_threshold" not in fields_set:
                     ctx.config.cluster_assignment_mode = "manual"
                     ctx.config.cluster_assignment_threshold = DEFAULT_ASSIGNMENT_THRESHOLD
                 elif body.assignment_threshold is None:

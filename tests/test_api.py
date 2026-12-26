@@ -1,16 +1,31 @@
+import json
+from pathlib import Path
+
 import pytest
 import numpy as np
 from fastapi.testclient import TestClient
-from pathlib import Path
 
 from conftest import make_image
 from visual_atlas.api import create_app
 from visual_atlas.auth import hash_password
+from visual_atlas.config import ConfigStore
 
 
 @pytest.fixture
 def client(ctx):
     return TestClient(create_app(ctx))
+
+
+def test_legacy_cluster_settings_keep_their_existing_mode(tmp_path):
+    config_path = tmp_path / "config"
+    config_path.mkdir()
+    (config_path / "config.json").write_text(
+        json.dumps({"cluster_assignment_threshold": 0.87}), encoding="utf-8")
+    assert ConfigStore(config_path).config.cluster_assignment_mode == "manual"
+
+    (config_path / "config.json").write_text(
+        json.dumps({"cluster_assignment_threshold": None}), encoding="utf-8")
+    assert ConfigStore(config_path).config.cluster_assignment_mode == "dbscan"
 
 
 def test_api_flow(client, ctx, photos):
@@ -140,9 +155,23 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
                        json={"assignment_threshold": 0.79}).status_code == 200
     assert client.get("/api/clusters").json()["assignment_threshold"] == 0.79
     assert client.post("/api/clusters/recalculate",
+                       json={"assignment_mode": "adaptive"}).status_code == 200
+    adaptive_settings = client.get("/api/clusters").json()
+    assert adaptive_settings["assignment_mode"] == "adaptive"
+    assert adaptive_settings["manual_assignment_threshold"] == 0.79
+    assert ctx.config.cluster_assignment_threshold == 0.79
+    assert client.post("/api/clusters/recalculate",
                        json={"assignment_threshold": 0.49}).status_code == 422
     assert client.post("/api/clusters/recalculate",
                        json={"assignment_threshold": 0.99}).status_code == 422
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.home:8765"]),
+                        base_url="https://atlas.home:8765")
+    headers = {"Origin": "https://atlas.home:8765"}
+    assert remote.post("/api/login", json={"password": "correct horse battery"},
+                       headers=headers).status_code == 200
+    remote_data = remote.get("/api/clusters?diagnostics=true").json()
+    assert "diagnostics" not in remote_data
 
 
 def test_manual_slider_exposes_expanded_range_and_three_modes():

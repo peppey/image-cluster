@@ -307,11 +307,15 @@ views.clusters = async (el) => {
         const summary = Object.keys(qs).length
           ? `p10 ${qs.p10.toFixed(2)} · p50 ${qs.p50.toFixed(2)} · p90 ${qs.p90.toFixed(2)}`
           : "keine Kandidaten";
-        return `<p><b>${label}:</b> ${summary}<br><span class="small muted">Histogramm (10 Bins): ${distribution.histogram.counts.join(" · ")}</span></p>`;
+        const histogram = distribution.histogram.counts.map((count, index) =>
+          `${distribution.histogram.edges[index].toFixed(1)}–${distribution.histogram.edges[index + 1].toFixed(1)}: ${count}`).join(" · ");
+        return `<p><b>${label}:</b> ${summary}<br><span class="small muted">Histogramm: ${histogram || "keine Kandidaten"}</span></p>`;
       };
       const reasons = diagnosticData.rejections;
       let explanation = "";
-      if (diagnosticData.initial_outlier_count && !diagnosticData.assigned_count) {
+      if (data.assignment_mode === "dbscan" && diagnosticData.initial_outlier_count) {
+        explanation = "Nur DBSCAN ist aktiv; die zweite Zuordnungsstufe ist ausgeschaltet.";
+      } else if (diagnosticData.initial_outlier_count && !diagnosticData.assigned_count) {
         if (reasons.no_candidates === diagnosticData.initial_outlier_count) {
           explanation = "Es gab keine Kerncluster als Zuordnungsziel.";
         } else if (reasons.threshold) {

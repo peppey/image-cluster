@@ -61,6 +61,9 @@ class ConfigStore:
             config.cluster_assignment_mode = (
                 "dbscan" if config.cluster_assignment_threshold is None else "manual"
             )
+        elif config.cluster_assignment_mode not in ("adaptive", "manual", "dbscan"):
+            log.warning("Unbekannter Cluster-Zuordnungsmodus – nutze adaptive Zuordnung")
+            config.cluster_assignment_mode = "adaptive"
         return config
 
     def save(self) -> None:
