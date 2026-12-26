@@ -1,0 +1,574 @@
+package org.peppey.fotoatlas
+
+import ai.onnxruntime.NodeInfo
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import android.graphics.Bitmap
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.zip.ZipInputStream
+import java.util.Locale
+
+internal data class ModelManifest(
+    val name: String,
+    val version: String,
+    val embeddingDimensions: Int,
+    val imageInput: String,
+    val imageOutput: String,
+    val imageShape: LongArray,
+    val textInput: String,
+    val textOutput: String,
+    val textShape: LongArray,
+    val contextLength: Int,
+    val startToken: Long,
+    val endToken: Long,
+    val padToken: Long,
+    val inputSize: Int,
+    val mean: FloatArray,
+    val std: FloatArray,
+    val digests: Map<String, String>,
+    val profileHash: String,
+) {
+    companion object {
+        private const val PROFILE = "fotoatlas.android-onnx.v1"
+        private const val PREPROCESSING = "rgb-white-short-edge-bilinear-center-crop-mean-std-v1"
+        private const val TOKENIZER = "fotoatlas.byte-bpe-lowercase-whitespace-v1"
+        internal const val MAX_MANIFEST_BYTES = 64 * 1024
+        private const val MAX_IMAGE_ELEMENTS = 3L * 1024 * 1024
+        private val allowedArtifacts = setOf(
+            "image.onnx",
+            "text.onnx",
+            "vocab.json",
+            "merges.txt",
+        )
+
+        fun parse(bytes: ByteArray): ModelManifest {
+            require(bytes.size <= MAX_MANIFEST_BYTES)
+            val json = JSONObject(bytes.toString(Charsets.UTF_8))
+            require(json.getString("profile") == PROFILE) { "Unbekanntes Modellprofil" }
+            require(json.getString("image_preprocessing") == PREPROCESSING) {
+                "Unbekannte Bildvorverarbeitung"
+            }
+            require(json.getString("tokenizer_profile") == TOKENIZER) {
+                "Unbekanntes Tokenizer-Profil"
+            }
+            require(json.getString("text_normalization") == "unicode-lowercase-whitespace-delimited-v1") {
+                "Unbekannte Textnormalisierung"
+            }
+            val digestsObject = json.getJSONObject("sha256")
+            val digests = allowedArtifacts.associateWith { file ->
+                digestsObject.getString(file).also {
+                    require(it.matches(Regex("[0-9a-f]{64}"))) { "Ungültiger Artefakt-Hash" }
+                }
+            }
+            require(digestsObject.length() == allowedArtifacts.size)
+            val dimensions = json.getInt("embedding_dimensions")
+            val contextLength = json.getInt("context_length")
+            val inputSize = json.getInt("input_size")
+            require(dimensions in 1..4096 && contextLength in 2..256 && inputSize in 32..1024)
+            val mean = json.getJSONArray("mean").let { values ->
+                require(values.length() == 3)
+                FloatArray(3) { values.getDouble(it).toFloat().also { value -> require(value.isFinite()) } }
+            }
+            val std = json.getJSONArray("std").let { values ->
+                require(values.length() == 3)
+                FloatArray(3) { values.getDouble(it).toFloat().also { value -> require(value > 0f) } }
+            }
+            val imageShape = shape(json.getJSONArray("image_shape"), MAX_IMAGE_ELEMENTS)
+            val textShape = shape(json.getJSONArray("text_shape"), 256)
+            require(imageShape.size == 4 && imageShape[0] == 1L &&
+                imageShape[1] == 3L && imageShape[2] == inputSize.toLong() &&
+                imageShape[3] == inputSize.toLong())
+            require(textShape.contentEquals(longArrayOf(1L, contextLength.toLong())))
+            val identityBytes = buildString {
+                append(PROFILE).append('\n')
+                append(json.toString()).append('\n')
+                digests.toSortedMap().forEach { (name, hash) -> append(name).append(':').append(hash).append('\n') }
+            }.toByteArray(Charsets.UTF_8)
+            return ModelManifest(
+                name = json.getString("name").take(80).also { require(it.isNotBlank()) },
+                version = json.getString("version").take(80).also { require(it.isNotBlank()) },
+                embeddingDimensions = dimensions,
+                imageInput = json.getString("image_input").also { require(it.isNotBlank() && it.length <= 128) },
+                imageOutput = json.getString("image_output").also { require(it.isNotBlank() && it.length <= 128) },
+                imageShape = imageShape,
+                textInput = json.getString("text_input").also { require(it.isNotBlank() && it.length <= 128) },
+                textOutput = json.getString("text_output").also { require(it.isNotBlank() && it.length <= 128) },
+                textShape = textShape,
+                contextLength = contextLength,
+                startToken = json.getLong("start_token").also { require(it >= 0) },
+                endToken = json.getLong("end_token").also { require(it >= 0) },
+                padToken = json.getLong("pad_token").also { require(it >= 0) },
+                inputSize = inputSize,
+                mean = mean,
+                std = std,
+                digests = digests,
+                profileHash = sha256(identityBytes),
+            )
+        }
+
+        private fun shape(values: org.json.JSONArray, maxElements: Long): LongArray {
+            require(values.length() in 1..8)
+            val result = LongArray(values.length()) { index ->
+                values.getLong(index).also { require(it in 1..maxElements) }
+            }
+            require(result.fold(1L) { product, size -> Math.multiplyExact(product, size) } <= maxElements)
+            return result
+        }
+
+        private fun sha256(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+}
+
+internal data class InstalledModel(val root: File, val manifest: ModelManifest)
+
+internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseable {
+    private val environment = OrtEnvironment.getEnvironment()
+    private val sessionOptions = OrtSession.SessionOptions().apply { setIntraOpNumThreads(1) }
+    private val imageSession = environment.createSession(
+        File(model.root, "image.onnx").path,
+        sessionOptions,
+    )
+    private val textSession = environment.createSession(
+        File(model.root, "text.onnx").path,
+        sessionOptions,
+    )
+    private val tokenizer = ClipBpeTokenizer(
+        File(model.root, "vocab.json").readBytes(),
+        File(model.root, "merges.txt").readBytes(),
+        model.manifest,
+    )
+
+    fun encodeImage(bitmap: android.graphics.Bitmap): FloatArray {
+        val manifest = model.manifest
+        val scale = manifest.inputSize.toFloat() / minOf(bitmap.width, bitmap.height)
+        val scaledWidth = (bitmap.width * scale).toInt().coerceAtLeast(manifest.inputSize)
+        val scaledHeight = (bitmap.height * scale).toInt().coerceAtLeast(manifest.inputSize)
+        val resized = android.graphics.Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
+        val scaled = android.graphics.Bitmap.createBitmap(
+            resized,
+            (scaledWidth - manifest.inputSize) / 2,
+            (scaledHeight - manifest.inputSize) / 2,
+            manifest.inputSize,
+            manifest.inputSize,
+        )
+        if (resized !== bitmap && resized !== scaled) resized.recycle()
+        val input = FloatArray(3 * manifest.inputSize * manifest.inputSize)
+        for (y in 0 until manifest.inputSize) {
+            for (x in 0 until manifest.inputSize) {
+                val pixel = scaled.getPixel(x, y)
+                val alpha = (pixel ushr 24) and 0xff
+                val offset = y * manifest.inputSize + x
+                val red = composite((pixel ushr 16) and 0xff, alpha)
+                val green = composite((pixel ushr 8) and 0xff, alpha)
+                val blue = composite(pixel and 0xff, alpha)
+                input[offset] = (red / 255f - manifest.mean[0]) / manifest.std[0]
+                input[manifest.inputSize * manifest.inputSize + offset] =
+                    (green / 255f - manifest.mean[1]) / manifest.std[1]
+                input[2 * manifest.inputSize * manifest.inputSize + offset] =
+                    (blue / 255f - manifest.mean[2]) / manifest.std[2]
+            }
+        }
+        if (scaled !== bitmap) scaled.recycle()
+        return encodeImageTensor(input)
+    }
+
+    internal fun encodeImageTensor(input: FloatArray): FloatArray =
+        normalize(runFloatInput(
+            imageSession,
+            model.manifest.imageInput,
+            model.manifest.imageOutput,
+            input,
+            model.manifest.imageShape,
+        ))
+
+    fun encodeText(text: String): FloatArray {
+        require(text.isNotBlank())
+        val tokenIds = tokenizer.encode(text)
+        val input = ai.onnxruntime.OnnxTensor.createTensor(
+            environment,
+            java.nio.LongBuffer.wrap(tokenIds),
+            model.manifest.textShape,
+        )
+        input.use { tensor ->
+            textSession.run(mapOf(model.manifest.textInput to tensor)).use { result ->
+                return normalize(flatten(result.get(model.manifest.textOutput).orElseThrow().value))
+            }
+        }
+    }
+
+    private fun runFloatInput(
+        session: OrtSession,
+        inputName: String,
+        outputName: String,
+        input: FloatArray,
+        shape: LongArray,
+    ): FloatArray {
+        require(input.size.toLong() == shape.fold(1L, Long::times))
+        val tensor = ai.onnxruntime.OnnxTensor.createTensor(
+            environment,
+            java.nio.FloatBuffer.wrap(input),
+            shape,
+        )
+        tensor.use { value ->
+            session.run(mapOf(inputName to value)).use { result ->
+                return flatten(result.get(outputName).orElseThrow().value)
+            }
+        }
+    }
+
+    private fun flatten(value: Any?): FloatArray {
+        val result = ArrayList<Float>()
+        fun visit(item: Any?) {
+            when (item) {
+                is Float -> result += item
+                is Number -> result += item.toFloat()
+                is Array<*> -> item.forEach(::visit)
+                is FloatArray -> item.forEach(result::add)
+                is DoubleArray -> item.forEach { result += it.toFloat() }
+                else -> error("Unsupported ONNX output value")
+            }
+        }
+        visit(value)
+        require(result.size == model.manifest.embeddingDimensions)
+        return result.toFloatArray()
+    }
+
+    private fun normalize(vector: FloatArray): FloatArray {
+        require(vector.size == model.manifest.embeddingDimensions)
+        return VectorMath.normalize(vector)
+    }
+
+    private fun composite(channel: Int, alpha: Int): Int =
+        (channel * alpha + 255 * (255 - alpha) + 127) / 255
+
+    override fun close() {
+        imageSession.close()
+        textSession.close()
+        sessionOptions.close()
+    }
+}
+
+internal class ClipBpeTokenizer(
+    private val vocabulary: Map<String, Long>,
+    mergeLines: List<String>,
+    private val manifest: ModelManifest,
+) {
+    constructor(vocabularyBytes: ByteArray, mergesBytes: ByteArray, manifest: ModelManifest) : this(
+        parseVocabulary(vocabularyBytes),
+        mergesBytes.toString(Charsets.UTF_8).lineSequence().drop(1).toList(),
+        manifest,
+    )
+
+    private val mergeRanks = mergeLines
+        .filter { it.isNotBlank() }
+        .mapIndexed { rank, line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            require(parts.size == 2)
+            (parts[0] + "\u0000" + parts[1]) to rank
+        }.toMap()
+    private val byteEncoder = makeByteEncoder()
+
+    fun encode(text: String): LongArray {
+        val ids = mutableListOf(manifest.startToken)
+        BASIC_TOKEN_PATTERN.findAll(text.lowercase(Locale.ROOT)).forEach { match ->
+            val encoded = match.value.toByteArray(Charsets.UTF_8)
+                .joinToString("") { byteEncoder[it.toInt() and 0xff].toString() }
+            bpe(encoded).forEach { token ->
+                ids += vocabulary[token] ?: error("Tokenizer vocabulary is incomplete")
+            }
+        }
+        ids += manifest.endToken
+        require(ids.size <= manifest.contextLength) { "Text exceeds model context length" }
+        while (ids.size < manifest.contextLength) ids += manifest.padToken
+        return ids.toLongArray()
+    }
+
+    private fun bpe(encoded: String): List<String> {
+        val piecesWithEndOfWord = encoded.map(Char::toString).toMutableList()
+        piecesWithEndOfWord[piecesWithEndOfWord.lastIndex] += "</w>"
+        var pieces = piecesWithEndOfWord
+        while (pieces.size > 1) {
+            val candidate = pieces.zipWithNext().mapIndexedNotNull { index, pair ->
+                mergeRanks[pair.first + "\u0000" + pair.second]?.let { index to it }
+            }.minByOrNull { it.second } ?: break
+            val next = mutableListOf<String>()
+            var index = 0
+            while (index < pieces.size) {
+                if (index == candidate.first) {
+                    next += pieces[index] + pieces[index + 1]
+                    index += 2
+                } else {
+                    next += pieces[index]
+                    index++
+                }
+            }
+            pieces = next
+        }
+        return pieces
+    }
+
+    private fun makeByteEncoder(): Array<Char> {
+        val kept = mutableListOf<Int>()
+        for (value in 33..126) kept += value
+        for (value in 161..172) kept += value
+        for (value in 174..255) kept += value
+        val missing = (0..255).filterNot(kept::contains)
+        val result = Array(256) { '\u0000' }
+        kept.forEach { result[it] = it.toChar() }
+        missing.forEachIndexed { index, value -> result[value] = (256 + index).toChar() }
+        return result
+    }
+
+    companion object {
+        private val BASIC_TOKEN_PATTERN =
+            Regex("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[\\p{L}]+|[\\p{N}]|[^\\s\\p{L}\\p{N}]+")
+
+        private fun parseVocabulary(bytes: ByteArray): Map<String, Long> {
+            val json = JSONObject(bytes.toString(Charsets.UTF_8))
+            val entries = mutableMapOf<String, Long>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                entries[key] = json.getLong(key)
+            }
+            return entries
+        }
+    }
+}
+
+internal class ModelBundleImporter(
+    private val modelsDirectory: File,
+) {
+    fun loadActiveModel(): InstalledModel? {
+        val pointer = File(modelsDirectory, "active-model")
+        if (!pointer.isFile) return null
+        val profileHash = pointer.readText(Charsets.US_ASCII)
+        require(profileHash.matches(Regex("[0-9a-f]{64}"))) { "Active model pointer is invalid" }
+        val root = File(modelsDirectory, profileHash)
+        require(root.isDirectory)
+        val manifest = ModelManifest.parse(File(root, "manifest.json").readBytes())
+        require(manifest.profileHash == profileHash) { "Model profile identity does not match" }
+        manifest.digests.forEach { (name, expected) ->
+            require(sha256(File(root, name)) == expected) { "Installed model artifact is damaged" }
+        }
+        validateSessions(manifest, root)
+        return InstalledModel(root, manifest)
+    }
+
+    fun import(input: InputStream, expectedArchiveSha256: String): InstalledModel =
+        input.use { importVerified(it, expectedArchiveSha256) }
+
+    private fun importVerified(input: InputStream, expectedArchiveSha256: String): InstalledModel {
+        require(expectedArchiveSha256.matches(Regex("[0-9a-fA-F]{64}"))) {
+            "Enter the independently verified SHA-256 fingerprint"
+        }
+        val staging = File(modelsDirectory, ".import-${System.nanoTime()}")
+        require(staging.mkdir())
+        try {
+            val archive = File(staging, "bundle.zip")
+            copyBounded(input, archive, MAX_ARCHIVE_BYTES)
+            require(sha256(archive) == expectedArchiveSha256.lowercase()) {
+                "Archive SHA-256 does not match the independently verified fingerprint"
+            }
+            val entries = extract(archive, staging)
+            val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
+            val manifest = ModelManifest.parse(manifestFile.readBytes())
+            manifest.digests.forEach { (name, expected) ->
+                val artifact = entries[name] ?: error("Bundle is missing $name")
+                require(sha256(artifact) == expected) { "Artifact hash mismatch: $name" }
+            }
+            validateSessions(manifest, staging)
+            archive.delete()
+            val modelId = manifest.profileHash
+            val destination = File(modelsDirectory, modelId)
+            val alreadyInstalled = destination.exists()
+            if (alreadyInstalled) {
+                manifest.digests.forEach { (name, expected) ->
+                    require(sha256(File(destination, name)) == expected) {
+                        "Existing model profile is damaged"
+                    }
+                }
+                validateSessions(manifest, destination)
+                staging.deleteRecursively()
+            } else {
+                check(staging.renameTo(destination)) { "Cannot activate imported model" }
+            }
+            try {
+                writeActivePointer(modelId)
+            } catch (failure: Exception) {
+                if (!alreadyInstalled) destination.deleteRecursively()
+                throw failure
+            }
+            return InstalledModel(destination, manifest)
+        } finally {
+            if (staging.exists()) staging.deleteRecursively()
+        }
+    }
+
+    private fun writeActivePointer(modelId: String) {
+        val activeFile = File(modelsDirectory, "active-model")
+        val temporaryPointer = File(modelsDirectory, ".active-${System.nanoTime()}")
+        try {
+            temporaryPointer.writeText(modelId, Charsets.US_ASCII)
+            try {
+                Files.move(
+                    temporaryPointer.toPath(),
+                    activeFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    temporaryPointer.toPath(),
+                    activeFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } catch (failure: Exception) {
+            temporaryPointer.delete()
+            throw failure
+        }
+    }
+
+    private fun extract(archive: File, destination: File): Map<String, File> {
+        val files = mutableMapOf<String, File>()
+        var total = 0L
+        ZipInputStream(FileInputStream(archive)).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val name = entry.name
+                require(!entry.isDirectory && name in ARTIFACT_NAMES && name !in files) {
+                    "Bundle contains an unexpected or duplicate file"
+                }
+                val target = File(destination, name)
+                var count = 0L
+                FileOutputStream(target).buffered().use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = zip.read(buffer)
+                        if (read < 0) break
+                        count += read
+                        total += read
+                        require(count <= MAX_ARTIFACT_BYTES && total <= MAX_UNPACKED_BYTES) {
+                            "Model bundle exceeds size limits"
+                        }
+                        if (name == "manifest.json") {
+                            require(count <= ModelManifest.MAX_MANIFEST_BYTES) {
+                                "Model manifest exceeds the size limit"
+                            }
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+                files[name] = target
+                zip.closeEntry()
+            }
+        }
+        require(files.keys == ARTIFACT_NAMES) { "Bundle contents do not match the supported profile" }
+        return files
+    }
+
+    private fun validateSessions(manifest: ModelManifest, root: File) {
+        val environment = OrtEnvironment.getEnvironment()
+        val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(1) }
+        try {
+            environment.createSession(File(root, "image.onnx").path, options).use { session ->
+                require(session.inputInfo.keys == setOf(manifest.imageInput))
+                require(manifest.imageOutput in session.outputInfo)
+                validateTensor(session.getInputInfo(), manifest.imageInput, OnnxJavaType.FLOAT, manifest.imageShape)
+                validateTensor(session.getOutputInfo(), manifest.imageOutput, OnnxJavaType.FLOAT,
+                    longArrayOf(1, manifest.embeddingDimensions.toLong()))
+            }
+            environment.createSession(File(root, "text.onnx").path, options).use { session ->
+                require(session.inputInfo.keys == setOf(manifest.textInput))
+                require(manifest.textOutput in session.outputInfo)
+                validateTensor(session.getInputInfo(), manifest.textInput, OnnxJavaType.INT64, manifest.textShape)
+                validateTensor(session.getOutputInfo(), manifest.textOutput, OnnxJavaType.FLOAT,
+                    longArrayOf(1, manifest.embeddingDimensions.toLong()))
+            }
+        } finally {
+            options.close()
+        }
+        ClipBpeTokenizer(
+            File(root, "vocab.json").readBytes(),
+            File(root, "merges.txt").readBytes(),
+            manifest,
+        )
+        OnnxClipEncoder(InstalledModel(root, manifest)).use { encoder ->
+            val elements = manifest.imageShape.fold(1L) { product, size ->
+                Math.multiplyExact(product, size)
+            }.toInt()
+            val pixels = manifest.inputSize * manifest.inputSize
+            val probe = FloatArray(elements)
+            for (channel in 0..2) {
+                val value = (128 / 255f - manifest.mean[channel]) / manifest.std[channel]
+                for (index in 0 until pixels) probe[channel * pixels + index] = value
+            }
+            encoder.encodeImageTensor(probe)
+            encoder.encodeText("a")
+        }
+    }
+
+    private fun validateTensor(
+        info: Map<String, NodeInfo>,
+        name: String,
+        type: OnnxJavaType,
+        shape: LongArray,
+    ) {
+        val tensor = info[name]?.info as? TensorInfo ?: error("ONNX tensor '$name' was not found")
+        require(tensor.type == type && tensor.shape.contentEquals(shape)) {
+            "ONNX tensor '$name' does not match the profile"
+        }
+    }
+
+    companion object {
+        private const val MAX_ARCHIVE_BYTES = 512L * 1024 * 1024
+        private const val MAX_ARTIFACT_BYTES = 256L * 1024 * 1024
+        private const val MAX_UNPACKED_BYTES = 520L * 1024 * 1024
+        private val ARTIFACT_NAMES = setOf("manifest.json", "image.onnx", "text.onnx", "vocab.json", "merges.txt")
+
+        private fun copyBounded(input: InputStream, output: File, max: Long) {
+            output.outputStream().buffered().use { sink ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    require(total <= max) { "Model archive exceeds the size limit" }
+                    sink.write(buffer, 0, read)
+                }
+            }
+        }
+
+        private fun sha256(file: File): String {
+            require(file.isFile)
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+
+        private fun sha256(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+}

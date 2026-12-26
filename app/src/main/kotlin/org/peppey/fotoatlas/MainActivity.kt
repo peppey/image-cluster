@@ -7,12 +7,15 @@ import android.database.Cursor
 import android.graphics.Insets
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.view.Gravity
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -41,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var indexButton: Button
     private lateinit var searchInput: EditText
+    private lateinit var semanticInput: EditText
     private lateinit var yearInput: EditText
     private val worker = Executors.newSingleThreadExecutor()
     private val stopped = AtomicBoolean(false)
@@ -91,6 +95,7 @@ class MainActivity : Activity() {
                 }.distinct()
                 uris.forEach { addSelectedSource(it, data, folder = false) }
             }
+            PICK_MODEL -> data.data?.let(::promptModelImport)
         }
     }
 
@@ -157,6 +162,20 @@ class MainActivity : Activity() {
             if (scanning.get()) requestStop() else indexSources()
         }
         page.addView(indexButton)
+        page.addView(button("ONNX-Modell importieren") {
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+                PICK_MODEL,
+            )
+        })
+        page.addView(TextView(this).apply {
+            text = "Nur ein lokal ausgewähltes Modellpaket mit unabhängig verifiziertem SHA-256 wird geprüft. Es gibt keine Downloads."
+            textSize = 12f
+        })
         status = TextView(this).apply {
             text = "Wählen Sie Fotos oder einen Ordner. Es wird kein Speicherzugriff für das gesamte Gerät angefordert."
             textSize = 14f
@@ -185,6 +204,21 @@ class MainActivity : Activity() {
             contentDescription = "Nach Dateiname filtern"
         }
         page.addView(searchInput)
+        semanticInput = EditText(this).apply {
+            hint = "Semantische Suche (benötigt Modell + Index)"
+            setSingleLine(true)
+            contentDescription = "Semantische Suche mit lokalem Modell"
+        }
+        page.addView(semanticInput)
+        page.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(button("Semantisch suchen") { semanticSearch() }, weighted())
+            addView(button("Cluster") { showClusters() }, weighted())
+        })
+        page.addView(button("Dateiname/Datumfilter") {
+            semanticInput.setText("")
+            refreshPhotos()
+        })
         yearInput = EditText(this).apply {
             hint = "Änderungsjahr, z. B. 2024"
             setSingleLine(true)
@@ -297,6 +331,240 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun promptModelImport(uri: Uri) {
+        val fingerprint = EditText(this).apply {
+            hint = "SHA-256, unabhängig verifiziert"
+            setSingleLine(true)
+            contentDescription = "Unabhängig vertrauenswürdiger SHA-256-Modellfingerabdruck"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Lokales ONNX-Modellpaket")
+            .setMessage("Wählen Sie nur ein vertrauenswürdiges Paket. Der erwartete SHA-256 muss außerhalb des Pakets verifiziert sein.")
+            .setView(fingerprint)
+            .setNegativeButton("Abbrechen", null)
+            .setPositiveButton("Prüfen und importieren") { _, _ ->
+                val expectedHash = fingerprint.text.toString().trim().lowercase()
+                status.text = "Modellpaket wird lokal geprüft …"
+                worker.execute {
+                    val imported = runCatching {
+                        val directory = File(filesDir, "models")
+                        check(directory.exists() || directory.mkdirs())
+                        val modelStream = contentResolver.openInputStream(uri)
+                            ?: error("Ausgewähltes Modellpaket kann nicht gelesen werden")
+                        ModelBundleImporter(directory).import(modelStream, expectedHash)
+                    }
+                    runOnUiThread {
+                        status.text = imported.fold(
+                            { "Modell ${it.manifest.name} (${it.manifest.version}) geprüft und aktiviert. Noch keine Bilder eingebettet." },
+                            { "Modellimport fehlgeschlagen: ${it.message ?: "Paket ungültig"}" },
+                        )
+                        status.contentDescription = status.text
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun semanticSearch() {
+        val query = semanticInput.text.toString().trim()
+        val filenameFilter = searchInput.text.toString()
+        val yearFilter = yearInput.text.toString().takeIf { it.length == 4 }?.toIntOrNull()
+        if (query.isEmpty()) {
+            status.text = "Geben Sie einen Suchtext ein."
+            return
+        }
+        if (scanning.get()) {
+            status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
+            return
+        }
+        status.text = "Semantische Suche läuft lokal …"
+        worker.execute {
+            val search = runCatching {
+                val directory = File(filesDir, "models")
+                val model = ModelBundleImporter(directory).loadActiveModel()
+                    ?: error("Kein Modell importiert")
+                OnnxClipEncoder(model).use { encoder ->
+                    val queryVector = encoder.encodeText(query)
+                    val visible = catalog.photos(
+                        filenameFilter,
+                        yearFilter,
+                        MAX_SEARCH_CANDIDATES,
+                    ).associateBy { it.uri }
+                    val vectors = catalog.vectors(model.manifest.profileHash)
+                        .filter { it.photo.uri in visible }
+                    require(vectors.isNotEmpty()) { "Für diese Filter sind keine passenden Bildvektoren vorhanden. Indexieren Sie die Bilder erneut." }
+                    val ranked = VectorMath.search(
+                        queryVector,
+                        vectors.map { PhotoVector(it.photo.uri, it.vector) },
+                        visible.keys,
+                        MAX_GRID_PHOTOS,
+                    )
+                    ranked.mapNotNull { visible[it.id] }
+                }
+            }
+            runOnUiThread {
+                search.fold(
+                    { photos ->
+                        renderPhotos(photos)
+                        status.text = "Semantische Suche: ${photos.size} lokal gespeicherte Treffer."
+                    },
+                    { error ->
+                        status.text = "Semantische Suche nicht verfügbar: ${error.message ?: "Modell oder Embeddings fehlen"}"
+                    },
+                )
+                status.contentDescription = status.text
+            }
+        }
+    }
+
+    private fun showClusters() {
+        if (scanning.get()) {
+            status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
+            return
+        }
+        status.text = "Cluster werden lokal berechnet …"
+        worker.execute {
+            val result = runCatching {
+                val directory = File(filesDir, "models")
+                val model = ModelBundleImporter(directory).loadActiveModel()
+                    ?: error("Kein Modell importiert")
+                val vectors = catalog.vectors(model.manifest.profileHash, MAX_CLUSTER_PHOTOS)
+                val clusters = VectorMath.cluster(vectors.map { PhotoVector(it.photo.uri, it.vector) })
+                clusters to vectors.associate { it.photo.uri to it.photo }
+            }
+            runOnUiThread {
+                result.fold(
+                    { (clusters, photos) -> showClusterList(clusters, photos) },
+                    { error ->
+                        status.text = "Cluster nicht verfügbar: ${error.message ?: "Modell oder Embeddings fehlen"}"
+                        status.contentDescription = status.text
+                    },
+                )
+            }
+        }
+    }
+
+    private fun showClusterList(
+        clusters: List<PhotoCluster>,
+        photos: Map<String, PhotoRecord>,
+    ) {
+        if (clusters.isEmpty()) {
+            status.text = "Keine Gruppen mit mindestens zwei ähnlichen Bildern gefunden."
+            status.contentDescription = status.text
+            return
+        }
+        val list = ZoomableClusterList()
+        clusters.forEachIndexed { index, cluster ->
+            val representative = photos[cluster.members.first().id] ?: return@forEachIndexed
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Gruppe ${index + 1}, ${cluster.members.size} Bilder. Öffnen"
+            }
+            val image = ImageView(this).apply {
+                contentDescription = "Beispielbild von Gruppe ${index + 1}"
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(0xffdce4e4.toInt())
+                }
+                clipToOutline = true
+            }
+            row.addView(image, LinearLayout.LayoutParams(dp(80), dp(80)))
+            row.addView(TextView(this).apply {
+                text = "Gruppe ${index + 1}\n${cluster.members.size} ähnliche Bilder"
+                textSize = 16f
+                setPadding(dp(12), 0, 0, 0)
+            })
+            row.setOnClickListener {
+                showClusterPhotos(cluster.members.mapNotNull { photos[it.id] }, index + 1)
+            }
+            list.addView(row)
+            thumbnailWorker.execute {
+                decodeThumbnail(Uri.parse(representative.uri))?.let { bitmap ->
+                    image.post { image.setImageBitmap(bitmap) }
+                }
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(list) }
+        AlertDialog.Builder(this)
+            .setTitle("Ähnliche Bilder · heuristische Gruppen")
+            .setMessage("Gruppen basieren auf lokal gespeicherten Bildvektoren, nicht auf erkannten Personen oder Themen. Berechnung auf höchstens $MAX_CLUSTER_PHOTOS Bildern.")
+            .setView(scroll)
+            .setPositiveButton("Schließen", null)
+            .show()
+        status.text = "${clusters.size} heuristische Bildgruppen."
+        status.contentDescription = status.text
+    }
+
+    private fun showClusterPhotos(photos: List<PhotoRecord>, group: Int) {
+        val grid = GridLayout(this).apply {
+            columnCount = 2
+            contentDescription = "Bilder in Gruppe $group"
+        }
+        photos.forEach { photo ->
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                isClickable = true
+                isFocusable = true
+                contentDescription = photo.name
+                setOnClickListener { showPhoto(photo) }
+            }
+            val image = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "Vorschaubild: ${photo.name}"
+                setBackgroundColor(0xffdce4e4.toInt())
+            }
+            cell.addView(image, LinearLayout.LayoutParams(dp(120), dp(120)))
+            cell.addView(TextView(this).apply { text = photo.name; maxLines = 2 })
+            grid.addView(cell, GridLayout.LayoutParams().apply {
+                width = 0
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                setMargins(dp(4), dp(4), dp(4), dp(8))
+            })
+            thumbnailWorker.execute {
+                decodeThumbnail(Uri.parse(photo.uri))?.let { bitmap ->
+                    image.post { image.setImageBitmap(bitmap) }
+                }
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Gruppe $group · ${photos.size} Bilder")
+            .setView(ScrollView(this).apply { addView(grid) })
+            .setPositiveButton("Schließen", null)
+            .show()
+    }
+
+    private inner class ZoomableClusterList : LinearLayout(this@MainActivity) {
+        private var zoom = 1f
+        private val scaleDetector = ScaleGestureDetector(
+            this@MainActivity,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    zoom = (zoom * detector.scaleFactor).coerceIn(1f, 1.75f)
+                    pivotX = width / 2f
+                    pivotY = height / 2f
+                    scaleX = zoom
+                    scaleY = zoom
+                    return true
+                }
+            },
+        )
+
+        init {
+            orientation = VERTICAL
+            contentDescription = "Zoomfähige Liste heuristischer Bildgruppen"
+        }
+
+        override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            return super.dispatchTouchEvent(event)
+        }
+    }
+
     private fun indexSources() {
         if (!scanning.compareAndSet(false, true)) {
             requestStop()
@@ -315,7 +583,38 @@ class MainActivity : Activity() {
             var skipped = 0
             var removed = 0
             var failed = 0
+            var embeddingFailed = 0
             var cancelled = false
+            val modelDirectory = File(filesDir, "models")
+            val activeModel = if (modelDirectory.exists()) {
+                runCatching { ModelBundleImporter(modelDirectory).loadActiveModel() }
+                    .getOrNull()
+            } else {
+                null
+            }
+            val encoder = activeModel?.let { runCatching { OnnxClipEncoder(it) }.getOrNull() }
+            fun embedIfNeeded(uri: Uri, photo: PhotoRecord) {
+                val model = activeModel ?: return
+                val inference = encoder ?: run { embeddingFailed++; return }
+                if (catalog.hasEmbedding(uri, model.manifest.profileHash, photo.sha256)) return
+                val bitmap = decodeThumbnail(uri, model.manifest.inputSize)
+                if (bitmap == null) {
+                    embeddingFailed++
+                    return
+                }
+                try {
+                    catalog.saveEmbedding(
+                        photo.uri,
+                        model.manifest.profileHash,
+                        photo.sha256,
+                        inference.encodeImage(bitmap),
+                    )
+                } catch (_: Exception) {
+                    embeddingFailed++
+                } finally {
+                    bitmap.recycle()
+                }
+            }
             try {
                 for (source in catalog.sources()) {
                     if (stopped.get()) {
@@ -357,6 +656,7 @@ class MainActivity : Activity() {
                                 val name = metadata.name?.takeIf { it.isNotBlank() } ?: "Bild"
                                 if (catalog.unchanged(document, metadata.size, metadata.modified, name)) {
                                     skipped++
+                                    catalog.photo(document)?.let { embedIfNeeded(document, it) }
                                     continue
                                 }
                                 val asset = contentResolver.openAssetFileDescriptor(
@@ -369,16 +669,15 @@ class MainActivity : Activity() {
                                         SourceIdentity.sha256(it, MAX_IMAGE_BYTES) { stopped.get() }
                                     }
                                 }
-                                catalog.addPhoto(
-                                    sourceUri = uri,
-                                    PhotoRecord(
-                                        document.toString(),
-                                        name,
-                                        metadata.modified,
-                                        metadata.size,
-                                        hash,
-                                    ),
+                                val photo = PhotoRecord(
+                                    document.toString(),
+                                    name,
+                                    metadata.modified,
+                                    metadata.size,
+                                    hash,
                                 )
+                                catalog.addPhoto(sourceUri = uri, record = photo)
+                                embedIfNeeded(document, photo)
                                 indexed++
                             } catch (_: Exception) {
                                 failed++
@@ -427,6 +726,7 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
                 failed++
             } finally {
+                runCatching { encoder?.close() }
                 val wasCancelled = cancelled || stopped.get()
                 synchronized(scanStateLock) {
                     scanCancellation = null
@@ -434,9 +734,9 @@ class MainActivity : Activity() {
                 }
                 if (!isFinishing && !isDestroyed) runOnUiThread {
                     status.text = when {
-                        wasCancelled -> "Angehalten · indexiert: $indexed · unverändert: $skipped · entfernt: $removed. Unvollständige Quellen wurden nicht bereinigt."
-                        failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · nicht lesbar oder unvollständig: $failed. Unvollständige Quellen wurden nicht bereinigt."
-                        else -> "Fertig · indexiert: $indexed · unverändert: $skipped · entfernt: $removed."
+                        wasCancelled -> "Angehalten · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · Embedding-Fehler: $embeddingFailed. Unvollständige Quellen wurden nicht bereinigt."
+                        failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · nicht lesbar oder unvollständig: $failed · Embedding-Fehler: $embeddingFailed. Unvollständige Quellen wurden nicht bereinigt."
+                        else -> "Fertig · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · Embedding-Fehler: $embeddingFailed."
                     }
                     status.contentDescription = status.text
                     indexButton.text = "Indexieren"
@@ -550,6 +850,11 @@ class MainActivity : Activity() {
         if (!::photoGrid.isInitialized) return
         val year = yearInput.text.toString().takeIf { it.length == 4 }?.toIntOrNull()
         val photos = catalog.photos(searchInput.text.toString(), year, MAX_GRID_PHOTOS)
+        renderPhotos(photos)
+    }
+
+    private fun renderPhotos(photos: List<PhotoRecord>) {
+        if (!::photoGrid.isInitialized) return
         photoGrid.removeAllViews()
         photos.forEach { photo ->
             val cell = LinearLayout(this).apply {
@@ -632,7 +937,31 @@ class MainActivity : Activity() {
             while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > maxDimension) {
                 options.inSampleSize *= 2
             }
-            BitmapFactory.decodeFile(snapshot.absolutePath, options)
+            BitmapFactory.decodeFile(snapshot.absolutePath, options)?.let { decoded ->
+                val orientation = ExifInterface(snapshot.absolutePath)
+                    .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                val transform = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> transform.setRotate(180f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> transform.setScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> {
+                        transform.setRotate(90f)
+                        transform.postScale(-1f, 1f)
+                    }
+                    ExifInterface.ORIENTATION_ROTATE_90 -> transform.setRotate(90f)
+                    ExifInterface.ORIENTATION_TRANSVERSE -> {
+                        transform.setRotate(270f)
+                        transform.postScale(-1f, 1f)
+                    }
+                    ExifInterface.ORIENTATION_ROTATE_270 -> transform.setRotate(270f)
+                    else -> Unit
+                }
+                if (transform.isIdentity) decoded else {
+                    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, transform, true)
+                        .also { if (it !== decoded) decoded.recycle() }
+                }
+            }
         } finally {
             if (snapshot.exists() && !snapshot.delete()) reportPreviewCleanupFailure()
         }
@@ -669,12 +998,15 @@ class MainActivity : Activity() {
     companion object {
         private const val PICK_FOLDER = 1
         private const val PICK_PHOTOS = 2
+        private const val PICK_MODEL = 3
         private const val MAX_IMAGE_BYTES = 256L * 1024 * 1024
         private const val MAX_THUMBNAIL_BYTES = 32L * 1024 * 1024
         private const val MAX_IMAGE_PIXELS = 80_000_000L
         private const val MAX_DOCUMENTS = 50_000
         private const val MAX_DEPTH = 64
         private const val MAX_GRID_PHOTOS = 60
+        private const val MAX_SEARCH_CANDIDATES = 10_000
+        private const val MAX_CLUSTER_PHOTOS = 400
         @Volatile private var processCacheCleanupDone = false
     }
 }

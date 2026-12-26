@@ -1,0 +1,150 @@
+package org.peppey.fotoatlas
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class ModelBundleTest {
+    @Test
+    fun importsTrustedSyntheticOnnxBundleAndRunsImageAndTextInference() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val archive = bundle()
+            val expectedHash = sha256(archive)
+            val imported = ModelBundleImporter(modelDirectory).import(
+                ByteArrayInputStream(archive),
+                expectedHash,
+            )
+
+            assertTrue(File(modelDirectory, "active-model").isFile)
+            assertEquals(imported.manifest.profileHash, File(modelDirectory, "active-model").readText())
+            val active = ModelBundleImporter(modelDirectory).loadActiveModel()!!
+            val reimported = ModelBundleImporter(modelDirectory).import(
+                ByteArrayInputStream(archive),
+                expectedHash,
+            )
+            assertEquals(active.manifest.profileHash, reimported.manifest.profileHash)
+            OnnxClipEncoder(active).use { encoder ->
+                val textVector = encoder.encodeText("a")
+                val imageInput = FloatArray(3 * 32 * 32) { index ->
+                    when (index / (32 * 32)) {
+                        0 -> 0.2f
+                        1 -> 0.4f
+                        else -> 0.8f
+                    }
+                }
+                val imageVector = encoder.encodeImageTensor(imageInput)
+                assertEquals(3, textVector.size)
+                assertEquals(3, imageVector.size)
+                assertTrue(textVector.all(Float::isFinite))
+                assertTrue(imageVector.all(Float::isFinite))
+                assertTrue(kotlin.math.abs(imageVector.sumOf { it.toDouble() * it } - 1.0) < 0.00001)
+                val ranked = VectorMath.search(
+                    textVector,
+                    listOf(PhotoVector("synthetic-image", imageVector), PhotoVector("text-match", textVector)),
+                    setOf("synthetic-image", "text-match"),
+                    limit = 10,
+                )
+                assertEquals("text-match", ranked.first().id)
+                assertEquals(
+                    2,
+                    VectorMath.cluster(
+                        listOf(
+                            PhotoVector("image-a", imageVector),
+                            PhotoVector("image-b", imageVector),
+                        ),
+                    ).single().members.size,
+                )
+            }
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsWrongIndependentFingerprintWithoutActivatingModel() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val archive = bundle()
+            val result = runCatching {
+                ModelBundleImporter(modelDirectory).import(ByteArrayInputStream(archive), "0".repeat(64))
+            }
+
+            assertTrue(result.isFailure)
+            assertTrue(!File(modelDirectory, "active-model").exists())
+            assertTrue(modelDirectory.listFiles().orEmpty().isEmpty())
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
+    private fun bundle(): ByteArray {
+        val artifacts = linkedMapOf(
+            "image.onnx" to IMAGE_MODEL.decodeBase64(),
+            "text.onnx" to TEXT_MODEL.decodeBase64(),
+            "vocab.json" to """{"a</w>":7}""".toByteArray(),
+            "merges.txt" to "#version: 0.2\n".toByteArray(),
+        )
+        val digests = JSONObject()
+        artifacts.forEach { (name, bytes) -> digests.put(name, sha256(bytes)) }
+        val manifest = JSONObject()
+            .put("profile", "fotoatlas.android-onnx.v1")
+            .put("image_preprocessing", "rgb-white-short-edge-bilinear-center-crop-mean-std-v1")
+            .put("tokenizer_profile", "fotoatlas.byte-bpe-lowercase-whitespace-v1")
+            .put("text_normalization", "unicode-lowercase-whitespace-delimited-v1")
+            .put("name", "synthetic plumbing fixture")
+            .put("version", "test-1")
+            .put("embedding_dimensions", 3)
+            .put("image_input", "pixels")
+            .put("image_output", "image_embedding")
+            .put("image_shape", JSONArray(listOf(1, 3, 32, 32)))
+            .put("text_input", "tokens")
+            .put("text_output", "text_embedding")
+            .put("text_shape", JSONArray(listOf(1, 8)))
+            .put("context_length", 8)
+            .put("start_token", 1)
+            .put("end_token", 2)
+            .put("pad_token", 0)
+            .put("input_size", 32)
+            .put("mean", JSONArray(listOf(0.5, 0.5, 0.5)))
+            .put("std", JSONArray(listOf(0.5, 0.5, 0.5)))
+            .put("sha256", digests)
+        artifacts["manifest.json"] = manifest.toString().toByteArray()
+        return ByteArrayOutputStream().use { bytes ->
+            ZipOutputStream(bytes).use { zip ->
+                artifacts.forEach { (name, contents) ->
+                    zip.putNextEntry(ZipEntry(name))
+                    zip.write(contents)
+                    zip.closeEntry()
+                }
+            }
+            bytes.toByteArray()
+        }
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun newTempDirectory(): File =
+        File(System.getProperty("java.io.tmpdir"), "fotoatlas-model-${System.nanoTime()}")
+            .apply { check(mkdir()) }
+
+    private fun String.decodeBase64(): ByteArray =
+        java.util.Base64.getDecoder().decode(this)
+
+    companion object {
+        private const val IMAGE_MODEL =
+            "CAkSDmZvdG9hdGxhcy10ZXN0OqwBCiMKBnBpeGVscxIGcG9vbGVkIhFHbG9iYWxBdmVyYWdlUG9vbAovCgZwb29sZWQSD2ltYWdlX2VtYmVkZGluZyIHRmxhdHRlbioLCgRheGlzGAGgAQISD3N5bnRoZXRpYy1pbWFnZVogCgZwaXhlbHMSFgoUCAESEAoCCAEKAggDCgIIIAoCCCBiIQoPaW1hZ2VfZW1iZWRkaW5nEg4KDAgBEggKAggBCgIIA0IECgAQDQ=="
+        private const val TEXT_MODEL =
+            "CAkSDmZvdG9hdGxhcy10ZXN0Ou4BCjQKBnRva2VucwoGc3RhcnRzCgRlbmRzCgRheGVzCgVzdGVwcxIIc2VsZWN0ZWQiBVNsaWNlCisKCHNlbGVjdGVkEg50ZXh0X2VtYmVkZGluZyIEQ2FzdCoJCgJ0bxgBoAECEg5zeW50aGV0aWMtdGV4dCoPCAEQBzoBAEIGc3RhcnRzKg0IARAHOgEDQgRlbmRzKg0IARAHOgEBQgRheGVzKg4IARAHOgEBQgVzdGVwc1oYCgZ0b2tlbnMSDgoMCAcSCAoCCAEKAggIYiAKDnRleHRfZW1iZWRkaW5nEg4KDAgBEggKAggBCgIIA0IECgAQDQ=="
+    }
+}

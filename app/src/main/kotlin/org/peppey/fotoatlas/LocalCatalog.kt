@@ -5,6 +5,8 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.concurrent.CancellationException
@@ -24,8 +26,10 @@ internal data class SourceRecord(
     val photoCount: Int,
 )
 
+internal data class StoredPhotoVector(val photo: PhotoRecord, val vector: FloatArray)
+
 internal class LocalCatalog(context: Context) :
-    SQLiteOpenHelper(context, "fotoatlas-local.db", null, 1) {
+    SQLiteOpenHelper(context, "fotoatlas-local.db", null, 2) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -50,9 +54,26 @@ internal class LocalCatalog(context: Context) :
             )""",
         )
         db.execSQL("CREATE INDEX photos_source ON photos(source_uri)")
+        createEmbeddingsTable(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createEmbeddingsTable(db)
+    }
+
+    private fun createEmbeddingsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE embeddings (
+                photo_uri TEXT NOT NULL REFERENCES photos(uri) ON DELETE CASCADE,
+                profile_hash TEXT NOT NULL,
+                photo_sha256 TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                PRIMARY KEY(photo_uri, profile_hash)
+            )""",
+        )
+        db.execSQL("CREATE INDEX embeddings_profile ON embeddings(profile_hash)")
+    }
 
     @Synchronized
     fun addSource(uri: Uri, name: String): String {
@@ -119,6 +140,88 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
+    fun photo(uri: Uri): PhotoRecord? {
+        readableDatabase.rawQuery(
+            "SELECT uri, name, modified, size, sha256 FROM photos WHERE uri=?",
+            arrayOf(uri.toString()),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return PhotoRecord(
+                cursor.getString(0),
+                cursor.getString(1),
+                if (cursor.isNull(2)) null else cursor.getLong(2),
+                if (cursor.isNull(3)) null else cursor.getLong(3),
+                cursor.getString(4),
+            )
+        }
+    }
+
+    @Synchronized
+    fun hasEmbedding(uri: Uri, profileHash: String, photoHash: String): Boolean {
+        readableDatabase.rawQuery(
+            """SELECT 1 FROM embeddings
+               WHERE photo_uri=? AND profile_hash=? AND photo_sha256=?""",
+            arrayOf(uri.toString(), profileHash, photoHash),
+        ).use { return it.moveToFirst() }
+    }
+
+    @Synchronized
+    fun saveEmbedding(uri: String, profileHash: String, photoHash: String, vector: FloatArray) {
+        require(profileHash.matches(Regex("[0-9a-f]{64}")))
+        require(photoHash.matches(Regex("[0-9a-f]{64}")))
+        val normalized = VectorMath.normalize(vector)
+        val values = ByteBuffer.allocate(normalized.size * Float.SIZE_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply { asFloatBuffer().put(normalized) }
+            .array()
+        writableDatabase.insertWithOnConflict(
+            "embeddings",
+            null,
+            ContentValues().apply {
+                put("photo_uri", uri)
+                put("profile_hash", profileHash)
+                put("photo_sha256", photoHash)
+                put("dimensions", normalized.size)
+                put("vector", values)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    @Synchronized
+    fun vectors(profileHash: String, limit: Int = 10_000): List<StoredPhotoVector> {
+        require(limit in 1..10_000)
+        val result = mutableListOf<StoredPhotoVector>()
+        readableDatabase.rawQuery(
+            """SELECT p.uri, p.name, p.modified, p.size, p.sha256, e.dimensions, e.vector
+               FROM embeddings e JOIN photos p ON p.uri=e.photo_uri
+               WHERE e.profile_hash=? AND e.photo_sha256=p.sha256
+               ORDER BY p.name COLLATE NOCASE LIMIT ?""",
+            arrayOf(profileHash, limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val dimensions = cursor.getInt(5)
+                val bytes = cursor.getBlob(6)
+                if (dimensions !in 1..4096 || bytes.size != dimensions * Float.SIZE_BYTES) continue
+                val vector = FloatArray(dimensions)
+                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(vector)
+                val normalized = runCatching { VectorMath.normalize(vector) }.getOrNull() ?: continue
+                result += StoredPhotoVector(
+                    PhotoRecord(
+                        cursor.getString(0),
+                        cursor.getString(1),
+                        if (cursor.isNull(2)) null else cursor.getLong(2),
+                        if (cursor.isNull(3)) null else cursor.getLong(3),
+                        cursor.getString(4),
+                    ),
+                    normalized,
+                )
+            }
+        }
+        return result
+    }
+
+    @Synchronized
     fun removeMissingPhotos(
         sourceUri: Uri,
         seenUris: Set<String>,
@@ -179,7 +282,7 @@ internal class LocalCatalog(context: Context) :
 
     @Synchronized
     fun photos(query: String = "", year: Int? = null, limit: Int = 60): List<PhotoRecord> {
-        require(limit in 1..500)
+        require(limit in 1..10_000)
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
         if (query.isNotBlank()) {
