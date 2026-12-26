@@ -4,8 +4,10 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import stat
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import storage
 from .config import DEVICES, ConfigStore
@@ -16,6 +18,9 @@ from .sync import SyncService
 from .thumbnails import PreviewStore, ThumbnailStore
 
 log = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from .faces import FaceStore
 
 
 class Services:
@@ -29,10 +34,52 @@ class Services:
         self.repo.mark_interrupted_runs()  # Absturz/Abbruch in vorheriger Sitzung
         self.thumbs = ThumbnailStore(root / "thumbnails", cfg.thumbnail_size)
         self.previews = PreviewStore(root / "previews")
+        self.store = store
+        self._face_store: FaceStore | None = None
         self.sync = SyncService(
             self.repo, self.thumbs,
             lambda: create_embedder(store.config.model, store.config.device, root / "models"),
-            cfg.batch_size, cfg.workers)
+            cfg.batch_size, cfg.workers, face_factory=self.face_store)
+
+    def face_store(self) -> FaceStore | None:
+        """Lädt lokale Modelle erst nach explizitem Opt-in und prüft Dateirechte."""
+        cfg = self.store.config
+        if not cfg.face_enabled:
+            return None
+        self.check_face_permissions()
+        if self._face_store is not None:
+            return self._face_store
+        if not cfg.face_yunet_path or not cfg.face_sface_path:
+            raise AtlasError("Zwei lokale YuNet- und SFace-Modelldateien sind erforderlich.")
+        try:
+            from .faces import FaceStore, YuNetSFace
+            self._face_store = FaceStore(
+                self.repo, YuNetSFace(Path(cfg.face_yunet_path), Path(cfg.face_sface_path)))
+        except Exception:
+            raise AtlasError("Die lokalen YuNet- und SFace-Modelle konnten nicht geladen werden. "
+                             "Bitte Modelldateien und OpenCV-Installation prüfen.") from None
+        return self._face_store
+
+    def check_face_permissions(self) -> None:
+        if os.name != "posix":
+            raise AtlasError("Die Gesichtsfunktion ist unter Windows nicht verfügbar, "
+                             "weil die Zugriffsrechte derzeit nicht sicher geprüft werden können.")
+        if self.root.is_symlink() or self.root.stat().st_uid != os.geteuid():
+            raise AtlasError("Der Datenordner muss dem aktuellen Benutzer gehören und darf "
+                             "kein symbolischer Link sein. Es wurden keine Rechte geändert.")
+        if stat.S_IMODE(self.root.stat().st_mode) & 0o077:
+            raise AtlasError("Der Datenordner darf nur für den aktuellen Benutzer zugänglich sein. "
+                             "Bitte entferne Gruppen- und sonstige Zugriffsrechte selbst; "
+                             "es wurden keine Rechte geändert.")
+        for path in (self.db.path, Path(str(self.db.path) + "-wal"),
+                     Path(str(self.db.path) + "-shm")):
+            if path.exists():
+                if (path.is_symlink() or path.stat().st_uid != os.geteuid()
+                        or not stat.S_ISREG(path.stat().st_mode)
+                        or path.stat().st_nlink != 1):
+                    raise AtlasError("Die Datenbankdateien müssen dem aktuellen Benutzer gehören "
+                                     "und dürfen keine symbolischen oder mehrfachen Links haben. "
+                                     "Es wurden keine Rechte geändert.")
 
 
 class AppContext:
@@ -170,13 +217,16 @@ class AppContext:
         return self.s.repo.add_source(p)
 
     def remove_source(self, source_id: int) -> None:
-        if self.s.sync.running:
-            raise ConflictError("Während einer Synchronisation können keine Quellen entfernt werden.")
-        if not self.s.repo.get_source(source_id):
-            raise NotFoundError("Quelle nicht gefunden.")
-        for sha in self.s.repo.remove_source(source_id):  # nur Thumbnails im Datenordner, nie Originale
-            self.s.thumbs.remove(sha)
-            self.s.previews.remove(sha)
+        with self._lock:
+            service = self.s
+            with service.sync._lock:
+                if service.sync.running:
+                    raise ConflictError("Während einer Synchronisation können keine Quellen entfernt werden.")
+                if not service.repo.get_source(source_id):
+                    raise NotFoundError("Quelle nicht gefunden.")
+                for sha in service.repo.remove_source(source_id):  # nie Originale
+                    service.thumbs.remove(sha)
+                    service.previews.remove(sha)
 
     def model_status(self) -> dict:
         key = resolve_model_key(self.config.model)

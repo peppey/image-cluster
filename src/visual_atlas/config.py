@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -26,6 +27,10 @@ class AppConfig:
     lan_password_hash: str | None = None
     cluster_assignment_threshold: float | None = 0.92
     cluster_assignment_mode: str = "adaptive"
+    face_enabled: bool = False
+    face_yunet_path: str | None = None
+    face_sface_path: str | None = None
+    cluster_person_weight: float = 0.0
 
 
 def default_config_dir() -> Path:
@@ -57,6 +62,8 @@ class ConfigStore:
             return AppConfig()
         known = {f.name for f in fields(AppConfig)}
         config = AppConfig(**{k: v for k, v in raw.items() if k in known})
+        # Nur ein ausdrücklich gespeichertes JSON-Boolean aktiviert Biometrie.
+        config.face_enabled = config.face_enabled is True
         if "cluster_assignment_mode" not in raw:
             config.cluster_assignment_mode = (
                 "dbscan" if config.cluster_assignment_threshold is None else "manual"
@@ -69,8 +76,11 @@ class ConfigStore:
     def save(self) -> None:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(asdict(self.config), indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)  # atomar
-            if os.name != "nt":
-                os.chmod(self.path, 0o600)
+            fd, name = tempfile.mkstemp(prefix=".config-", dir=self.path.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(asdict(self.config), file, indent=2)
+                os.replace(name, self.path)  # atomar
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)

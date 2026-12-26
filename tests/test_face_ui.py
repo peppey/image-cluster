@@ -1,0 +1,180 @@
+"""Synthetic UI checks; no images, face models or browser dependencies."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+
+STATIC = Path(__file__).resolve().parents[1] / "src" / "visual_atlas" / "static"
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is needed for UI checks")
+class FaceUITests(unittest.TestCase):
+    def run_js(self, assertions):
+        script = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const elements = new Map();
+function element(selector) {
+  if (!elements.has(selector)) elements.set(selector, {
+    hidden: true, innerHTML: "", textContent: "", value: "", dataset: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, querySelector: element, querySelectorAll: () => [],
+  });
+  return elements.get(selector);
+}
+global.document = { querySelector: element, querySelectorAll: () => [],
+  addEventListener() {} };
+global.window = { addEventListener() {} };
+global.location = { hash: "" };
+global.fetch = async () => { throw Error("Unexpected HTTP request"); };
+let source = fs.readFileSync(process.argv[1], "utf8");
+source = source.replace(/\nboot\(\);\s*$/, "\n");
+vm.runInThisContext(source);
+"""
+        result = subprocess.run(
+            ["node", "-e", script + assertions, str(STATIC / "app.js")],
+            capture_output=True, text=True, cwd=STATIC.parents[2], check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_person_names_and_ids_are_escaped(self):
+        self.run_js(r"""
+const malicious = {id: '"><img src=x onerror=alert(1)>', name: '<script>"&\'</script>'};
+const html = personOptions([malicious]);
+assert(!html.includes("<img"));
+assert(!html.includes("<script>"));
+assert(html.includes("&lt;script&gt;"));
+assert(html.includes("&quot;"));
+assert(html.includes("&#39;"));
+const filter = personFilterHtml([malicious], {personIds: [], personMode: "or"}, "test");
+assert(!filter.includes("<script>"));
+assert(filter.includes('value="or" selected'));
+assert(filter.includes("über alle Cluster"));
+assert.equal(personFilterHtml([], {personIds: [], personMode: "and"}, "test"), "");
+""")
+
+    def test_person_management_is_local_admin_only(self):
+        self.run_js(r"""
+sessionInfo = {local: true, admin: true}; assert.equal(canManageFaces(), true);
+sessionInfo = {local: false, admin: true}; assert.equal(canManageFaces(), false);
+sessionInfo = {local: true, admin: false}; assert.equal(canManageFaces(), false);
+assert(faceNotice.includes("standardmäßig aus"));
+assert(faceNotice.includes("unsicher"));
+assert(faceNotice.includes("keine Rohvektoren"));
+""")
+
+    def test_multiple_person_selection_and_clear(self):
+        self.run_js(r"""
+const selectionFilter = {personIds: [], personMode: "and"};
+let reloads = 0;
+element("#test-persons").selectedOptions = [{value: "2"}, {value: "3"}];
+element("#test-persons").options = [{selected: true}, {selected: true}];
+bindPersonFilter(document, selectionFilter, "test", () => reloads++);
+element("#test-persons").onchange();
+assert.deepEqual(selectionFilter.personIds, ["2", "3"]);
+element("#test-person-mode").onchange({target: {value: "or"}});
+assert.equal(selectionFilter.personMode, "or");
+element("#test-person-clear").onclick();
+assert.deepEqual(selectionFilter.personIds, []);
+assert(element("#test-persons").options.every(o => !o.selected));
+assert.equal(reloads, 3);
+""")
+
+    def test_filter_http_contract_and_unavailable_opt_in(self):
+        self.run_js(r"""
+(async () => {
+  const params = new URLSearchParams({year: "2024"});
+  appendPersonFilter(params, {personIds: ["p1", "p2"], personMode: "or"});
+  assert.deepEqual(params.getAll("person_id"), ["p1", "p2"]);
+  assert.equal(params.get("person_mode"), "or");
+  let requests = [];
+  fetch = async path => {
+    requests.push(path);
+    return {ok:true,json:async()=>({enabled:false,yunet_path:null,sface_path:null})};
+  };
+  sessionInfo = {local:true,admin:true};
+  const disabled = await faceContext();
+  assert.equal(disabled.enabled, false);
+  assert.deepEqual(disabled.people, []);
+  assert.deepEqual(requests, ["/api/faces/settings"]);
+  sessionInfo = {local:false,admin:true};
+  await faceContext();
+  assert.equal(requests.length, 1);
+  sessionInfo = {local:true,admin:true};
+  fetch = async () => ({ok:false,status:404,json:async()=>({error:{message:"API fehlt"}})});
+  const missing = await faceContext();
+  assert.equal(missing.available, false);
+  assert.equal(missing.error, "API fehlt");
+  assert.equal(missing.enabled, false);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+""")
+
+    def test_sensitive_metadata_requests_never_use_browser_cache(self):
+        self.run_js(r"""
+(async () => {
+  const requests = [];
+  fetch = async (path, opts) => {
+    requests.push({path, opts});
+    return {ok:true,json:async()=>({})};
+  };
+  for (const path of ["/faces/settings", "/faces/images?offset=0",
+      "/faces/f1/suggestion", "/people", "/people?p=1",
+      "/people/p1/faces", "/images/7/faces", "/images/7/faces?offset=0"]) {
+    await api(path);
+    assert.equal(requests.at(-1).opts.cache, "no-store", path);
+  }
+  await api("/faces/f1/assignment", {method:"PUT", body:{person_id:"p1"}});
+  assert.equal(requests.at(-1).opts.cache, "no-store");
+  assert.equal(requests.at(-1).opts.method, "PUT");
+  assert.deepEqual(JSON.parse(requests.at(-1).opts.body), {person_id:"p1"});
+  for (const path of ["/dashboard", "/images/7/thumbnail", "/images?offset=0",
+      "/peopleish", "/faces-extra"]) {
+    await api(path);
+    assert.equal(requests.at(-1).opts.cache, undefined, path);
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });
+""")
+
+    def test_inspector_confirmation_and_unknown_contract(self):
+        self.run_js(r"""
+(async () => {
+  sessionInfo = {local:true,admin:true};
+  const requests = [];
+  const responses = {
+    "/api/faces/settings": {enabled:true},
+    "/api/people": {people:[{id:"p1",name:'<img src=x onerror="bad">'}]},
+    "/api/images/7/faces": {faces:[{id:"face/7",image_id:7,box:[0,0,20,20],
+      state:"unreviewed",person_id:null,quality:.8,uncertainty:.2,vector:"PRIVATE_SENTINEL"}]},
+    "/api/faces/face%2F7/suggestion": {suggestion:{person_id:"p1",similarity:.9,margin:.1}},
+  };
+  fetch = async (path, opts) => {
+    requests.push({path,opts});
+    return {ok:true,json:async()=>responses[path] || {ok:true}};
+  };
+  const fixture = {id:7,width:100,height:100};
+  await inspectFaces(fixture);
+  const panel = element("#lb-faces");
+  assert(panel.innerHTML.includes("Vorschlag bestätigen"));
+  assert(panel.innerHTML.includes("&lt;img"));
+  assert(!panel.innerHTML.includes("PRIVATE_SENTINEL"));
+  const card = {dataset:{face:"face/7"},querySelector:element};
+  const button = {disabled:false,dataset:{faceAction:"confirm",suggested:"p1"},
+    closest:() => card};
+  await panel.onclick({target:{closest:() => button}});
+  const assignment = requests.find(r => r.opts.method === "PUT");
+  assert.equal(assignment.path, "/api/faces/face%2F7/assignment");
+  assert.deepEqual(JSON.parse(assignment.opts.body), {person_id:"p1"});
+  button.dataset.faceAction = "unknown";
+  await panel.onclick({target:{closest:() => button}});
+  assert(requests.some(r => r.path === "/api/faces/face%2F7/unknown" && r.opts.method === "POST"));
+  hideFaceInspector();
+  assert.equal(panel.hidden, true);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,11 +9,14 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -24,7 +27,7 @@ from .auth import hash_password, verify_password
 from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
                          embedding_fingerprint, layout_embeddings)
 from .embeddings import openclip
-from .errors import AtlasError, NotFoundError
+from .errors import AtlasError, ConflictError, NotFoundError
 from .semantic_labels import cached_labels_are_current, label_clusters
 
 STATIC = Path(__file__).parent / "static"
@@ -60,6 +63,25 @@ class ClusterRecalculateBody(BaseModel):
     assignment_threshold: float | None = Field(
         default=DEFAULT_ASSIGNMENT_THRESHOLD, ge=0.50, le=0.98)
     assignment_mode: Literal["adaptive", "manual", "dbscan"] | None = None
+    person_weight: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+
+
+class FaceSettingsBody(BaseModel):
+    enabled: bool
+    yunet_path: str | None = None
+    sface_path: str | None = None
+
+
+class PersonBody(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class PersonTargetBody(BaseModel):
+    target_id: str = Field(min_length=1, max_length=64)
+
+
+class FaceAssignmentBody(BaseModel):
+    person_id: str = Field(min_length=1, max_length=64)
 
 
 class LanPasswordBody(BaseModel):
@@ -103,10 +125,15 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         except ValueError:
             return not lan_enabled and client_host == "testclient" and request.headers.get("host") == "testserver"
 
+    def face_metadata_path(path: str) -> bool:
+        return (path.startswith(("/api/faces", "/api/people"))
+                or (path.startswith("/api/images/") and path.rstrip("/").endswith("/faces")))
+
     def is_local_only(request: Request) -> bool:
         path, method = request.url.path, request.method
         return (
-            path in {"/api/dialog/folder", "/api/storage", "/api/storage/check", "/api/storage/set",
+            face_metadata_path(path)
+            or path in {"/api/dialog/folder", "/api/storage", "/api/storage/check", "/api/storage/set",
                      "/api/settings", "/api/embeddings/rebuild", "/api/lan", "/api/lan/password",
                      "/api/sources", "/api/sync", "/api/sync/status", "/api/sync/cancel",
                      "/api/clusters/recalculate"}
@@ -159,6 +186,13 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    @app.middleware("http")
+    async def no_store_face_metadata(request: Request, call_next):
+        response = await call_next(request)
+        if face_metadata_path(request.url.path):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/api/session")
@@ -247,6 +281,37 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     async def atlas_error(_: Request, exc: AtlasError):
         return JSONResponse({"error": {"code": exc.code, "message": exc.message}}, status_code=exc.status)
 
+    @app.exception_handler(Exception)
+    async def unhandled_error(request: Request, exc: Exception):
+        # ServerErrorMiddleware erzeugt 500-Antworten außerhalb der HTTP-Middleware.
+        headers = {"Cache-Control": "no-store"} if face_metadata_path(request.url.path) else None
+        return Response("Internal Server Error", status_code=500, media_type="text/plain", headers=headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        if (request.url.path.startswith(("/api/faces", "/api/people"))
+                or request.url.path.endswith("/faces")):
+            return JSONResponse({"error": {"code": "invalid_request",
+                                           "message": "Ungültige Anfrage."}}, status_code=422)
+        from fastapi.exception_handlers import request_validation_exception_handler
+        return await request_validation_exception_handler(request, exc)
+
+    @contextmanager
+    def face_access(*, enabled: bool = True, load: bool = True):
+        with ctx._lock:
+            service = ctx.s
+            with service.sync._lock:
+                if service.sync.running:
+                    raise ConflictError("Während der Synchronisation ist die Gesichtsverwaltung gesperrt.")
+                if enabled and not ctx.config.face_enabled:
+                    raise ConflictError("Die Gesichtsfunktion ist deaktiviert.")
+                try:
+                    yield service.face_store() if load else service
+                except AtlasError:
+                    raise
+                except Exception:
+                    raise AtlasError("Gesichtsverwaltung fehlgeschlagen.") from None
+
     # ---------- Zustand / Speicherort ----------
     @app.get("/api/state")
     def state(request: Request):
@@ -299,7 +364,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     # ---------- Sync ----------
     @app.post("/api/sync")
     def sync_start(body: SyncBody | None = None):
-        return ctx.s.sync.start(body.source_ids if body else None).snapshot()
+        with ctx._lock:
+            return ctx.s.sync.start(body.source_ids if body else None).snapshot()
 
     @app.post("/api/sync/cancel")
     def sync_cancel():
@@ -309,6 +375,155 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     @app.get("/api/sync/status")
     def sync_status():
         return ctx.s.sync.job.snapshot()
+
+    # ---------- Gesichter (nur lokal) ----------
+    def face_settings_data():
+        return {"enabled": ctx.config.face_enabled, "yunet_path": ctx.config.face_yunet_path,
+                "sface_path": ctx.config.face_sface_path}
+
+    @app.get("/api/faces/settings")
+    def face_settings():
+        with face_access(enabled=False, load=False):
+            return face_settings_data()
+
+    @app.put("/api/faces/settings")
+    def put_face_settings(body: FaceSettingsBody):
+        with face_access(enabled=False, load=False) as service:
+            if body.enabled and (not body.yunet_path or not body.sface_path
+                                 or not Path(body.yunet_path).is_absolute()
+                                 or not Path(body.sface_path).is_absolute()):
+                raise AtlasError("Zwei absolute lokale Modellpfade sind erforderlich.")
+            old = (ctx.config.face_enabled, ctx.config.face_yunet_path,
+                   ctx.config.face_sface_path, service._face_store,
+                   ctx.config.cluster_person_weight)
+            ctx.config.face_enabled = body.enabled
+            ctx.config.face_yunet_path = body.yunet_path
+            ctx.config.face_sface_path = body.sface_path
+            service._face_store = None
+            try:
+                if body.enabled:
+                    service.face_store()
+                if not body.enabled or old[:3] != (body.enabled, body.yunet_path, body.sface_path):
+                    service.repo.clear_cluster_layouts()
+                if not body.enabled:
+                    ctx.config.cluster_person_weight = 0.0
+                ctx.store.save()
+            except Exception as exc:
+                (ctx.config.face_enabled, ctx.config.face_yunet_path,
+                 ctx.config.face_sface_path, service._face_store,
+                 ctx.config.cluster_person_weight) = old
+                if isinstance(exc, AtlasError):
+                    raise
+                raise AtlasError("Gesichtsfunktion konnte nicht aktiviert werden. "
+                                 "Bitte lokale Modelle und private Dateirechte prüfen.") from None
+            return face_settings_data()
+
+    @app.delete("/api/faces/index")
+    def delete_face_index():
+        with face_access(enabled=False, load=False) as service:
+            service.repo.clear_cluster_layouts()
+            old_enabled = ctx.config.face_enabled
+            old_weight = ctx.config.cluster_person_weight
+            ctx.config.face_enabled = False
+            ctx.config.cluster_person_weight = 0.0
+            try:
+                ctx.store.save()
+            except Exception:
+                ctx.config.face_enabled = old_enabled
+                ctx.config.cluster_person_weight = old_weight
+                raise
+            service._face_store = None
+            c = service.db.conn()
+            exists = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_scans'").fetchone()
+            if exists:
+                with service.db.tx() as c:
+                    c.execute("PRAGMA secure_delete=ON")
+                    c.execute("DELETE FROM face_scans")
+                    c.execute("DELETE FROM face_people")
+                    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                 "AND name='face_revisions'").fetchone():
+                        c.execute("DELETE FROM face_revisions")
+                if service.db.conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise ConflictError("Index gelöscht und deaktiviert; die Bereinigung des "
+                                        "Datenbankjournals ist noch blockiert. Bitte erneut versuchen.")
+            return {"ok": True, "enabled": False}
+
+    @app.get("/api/faces/images")
+    def face_images(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+        with face_access() as store:
+            c = ctx.s.db.conn()
+            clause = """FROM face_scans s JOIN images i ON i.id=s.image_id
+                        WHERE i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?"""
+            total = c.execute(f"SELECT COUNT(*) {clause}", (store.model_hash,)).fetchone()[0]
+            rows = c.execute(
+                """SELECT s.image_id, COUNT(d.id) AS face_count,
+                    COALESCE(SUM(d.state='unreviewed'), 0) AS unreviewed_count
+                    FROM face_scans s JOIN images i ON i.id=s.image_id
+                    LEFT JOIN face_detections d ON d.image_id=s.image_id
+                    WHERE i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
+                    GROUP BY s.image_id ORDER BY s.image_id LIMIT ? OFFSET ?""",
+                (store.model_hash, limit, offset)).fetchall()
+            return {"total": total, "items": [dict(row) for row in rows]}
+
+    @app.get("/api/people")
+    def people():
+        with face_access() as store:
+            return {"people": [{"id": person_id, "name": name} for person_id, name in store.people()]}
+
+    @app.post("/api/people")
+    def create_person(body: PersonBody):
+        with face_access() as store:
+            person_id = store.create_person(body.name)
+            return {"id": person_id, "name": body.name.strip()}
+
+    @app.patch("/api/people/{person_id}")
+    def rename_person(person_id: str, body: PersonBody):
+        with face_access() as store:
+            store.rename_person(person_id, body.name)
+            return {"ok": True}
+
+    @app.delete("/api/people/{person_id}")
+    def delete_person(person_id: str):
+        with face_access() as store:
+            store.delete_person(person_id)
+            return {"ok": True}
+
+    @app.post("/api/people/{source_id}/merge")
+    def merge_people(source_id: str, body: PersonTargetBody):
+        with face_access() as store:
+            store.merge_people(source_id, body.target_id)
+            return {"ok": True}
+
+    @app.get("/api/people/{person_id}/faces")
+    def person_faces(person_id: str):
+        with face_access() as store:
+            return {"faces": [asdict(face) for face in store.confirmed_faces(person_id)]}
+
+    @app.get("/api/images/{image_id}/faces")
+    def image_faces(image_id: int):
+        with face_access() as store:
+            if not ctx.s.repo.get_image(image_id):
+                raise NotFoundError("Bild nicht gefunden.")
+            return {"faces": [asdict(face) for face in store.faces_for_image(image_id)]}
+
+    @app.get("/api/faces/{face_id}/suggestion")
+    def face_suggestion(face_id: str):
+        with face_access() as store:
+            suggestion = store.suggest(face_id)
+            return {"suggestion": asdict(suggestion) if suggestion else None}
+
+    @app.put("/api/faces/{face_id}/assignment")
+    def assign_face(face_id: str, body: FaceAssignmentBody):
+        with face_access() as store:
+            store.assign(face_id, body.person_id)
+            return {"ok": True}
+
+    @app.post("/api/faces/{face_id}/unknown")
+    def unknown_face(face_id: str):
+        with face_access() as store:
+            store.mark_unknown(face_id)
+            return {"ok": True}
 
     @app.get("/api/dashboard")
     def dashboard(request: Request):
@@ -333,10 +548,24 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     @app.get("/api/images")
     def images(request: Request, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500), year: int | None = None,
                year_from: int | None = None, year_to: int | None = None, unknown_year: bool | None = None,
-               source_id: int | None = None, q: str | None = None):
-        rows, total = ctx.s.repo.query_images(offset=offset, limit=limit, year=year, year_from=year_from,
-                                              year_to=year_to, unknown_year=unknown_year,
-                                              source_id=source_id, q=q)
+               source_id: int | None = None, q: str | None = None,
+               person_id: list[str] | None = Query(None),
+               person_mode: Literal["and", "or"] = "and"):
+        if person_id and not request.state.is_local:
+            return JSONResponse({"error": {"code": "forbidden",
+                                           "message": "Personenfilter sind nur lokal verfügbar."}}, 403)
+        if person_id and (len(person_id) > 100 or any(not item or len(item) > 64 for item in person_id)):
+            raise AtlasError("Ungültiger Personenfilter.")
+        if person_id:
+            with face_access() as store:
+                rows, total = ctx.s.repo.query_images(
+                    offset=offset, limit=limit, year=year, year_from=year_from, year_to=year_to,
+                    unknown_year=unknown_year, source_id=source_id, q=q, person_ids=person_id,
+                    person_mode=person_mode, face_model_hash=store.model_hash)
+        else:
+            rows, total = ctx.s.repo.query_images(offset=offset, limit=limit, year=year, year_from=year_from,
+                                                  year_to=year_to, unknown_year=unknown_year,
+                                                  source_id=source_id, q=q)
         items = [dict(r) for r in rows]
         if not request.state.is_local:
             for item in items:
@@ -352,7 +581,9 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                       assignment_mode: str = "adaptive", diagnostics: bool = False,
                       year: int | None = None,
                       year_from: int | None = None, year_to: int | None = None,
-                      unknown_year: bool | None = None, offset: int = 0, limit: int = 500):
+                      unknown_year: bool | None = None, offset: int = 0, limit: int = 500,
+                      person_ids: dict[int, set[str]] | None = None,
+                      person_weight: float = 0.0):
         from .embeddings import resolve_model_key
 
         model_id = resolve_model_key(ctx.config.model)
@@ -380,7 +611,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     "assignment_mode": assignment_mode, "assignment_threshold": assignment_threshold}
         active_threshold = assignment_threshold if assignment_mode == "manual" else None
         fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix,
-                                            active_threshold, ASSIGNMENT_MARGIN, assignment_mode)
+                                            active_threshold, ASSIGNMENT_MARGIN, assignment_mode,
+                                            person_ids=person_ids, person_weight=person_weight)
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
         cached_clusters = json.loads(cached["clusters_json"]) if cached else None
         text_encoder_available = openclip.is_available()
@@ -394,7 +626,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             previous_clusters = json.loads(previous["clusters_json"]) if previous else None
             layout = layout_embeddings(ids, matrix, previous_clusters=previous_clusters,
                                        assignment_threshold=active_threshold,
-                                       assignment_mode=assignment_mode)
+                                       assignment_mode=assignment_mode,
+                                       person_ids=person_ids, person_weight=person_weight)
             clusters = layout["clusters"]
             layout_diagnostics = layout["diagnostics"]
             embedder = ctx.s.sync.embedder_factory()
@@ -448,24 +681,50 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             response["diagnostics"] = layout_diagnostics
         return response
 
+    def cluster_result(**kwargs):
+        weight = ctx.config.cluster_person_weight
+        if weight:
+            with face_access() as store:
+                people = ctx.s.repo.confirmed_person_ids(store.model_hash)
+                data = _cluster_data(person_ids=people, person_weight=weight, **kwargs)
+        else:
+            data = _cluster_data(**kwargs)
+        data["person_weight"] = weight
+        return data
+
     @app.get("/api/clusters")
     def clusters(request: Request, year: int | None = None, year_from: int | None = None,
                  year_to: int | None = None, unknown_year: bool | None = None,
                  diagnostics: bool = False, offset: int = Query(0, ge=0),
                  limit: int = Query(500, ge=1, le=500)):
-        mode = ctx.config.cluster_assignment_mode
-        threshold = ctx.config.cluster_assignment_threshold
-        return _cluster_data(assignment_threshold=threshold, assignment_mode=mode,
-                             diagnostics=diagnostics and request.state.is_local,
-                             year=year, year_from=year_from, year_to=year_to,
-                             unknown_year=unknown_year, offset=offset, limit=limit)
+        with ctx._lock:
+            mode = ctx.config.cluster_assignment_mode
+            threshold = ctx.config.cluster_assignment_threshold
+            if ctx.config.cluster_person_weight and not request.state.is_local:
+                return JSONResponse({"error": {"code": "forbidden",
+                                               "message": "Personengewicht ist nur lokal verfügbar."}}, 403)
+            return cluster_result(assignment_threshold=threshold, assignment_mode=mode,
+                                  diagnostics=diagnostics and request.state.is_local,
+                                  year=year, year_from=year_from, year_to=year_to,
+                                  unknown_year=unknown_year, offset=offset, limit=limit)
 
     @app.post("/api/clusters/recalculate")
     def recalculate_clusters(body: ClusterRecalculateBody | None = None):
+        with ctx._lock:
+            return _recalculate_clusters(body)
+
+    def _recalculate_clusters(body: ClusterRecalculateBody | None):
         if body is not None:
             fields_set = getattr(body, "model_fields_set", None)
             if fields_set is None:
                 fields_set = getattr(body, "__fields_set__", set())
+            if body.person_weight:
+                with face_access():
+                    pass
+            if body.person_weight is not None:
+                if body.person_weight != ctx.config.cluster_person_weight:
+                    ctx.s.repo.clear_cluster_layouts()
+                ctx.config.cluster_person_weight = body.person_weight
             if body.assignment_mode is not None:
                 ctx.config.cluster_assignment_mode = body.assignment_mode
                 if "assignment_threshold" in fields_set:
@@ -474,7 +733,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 elif (body.assignment_mode == "manual"
                       and ctx.config.cluster_assignment_threshold is None):
                     ctx.config.cluster_assignment_threshold = DEFAULT_ASSIGNMENT_THRESHOLD
-            else:
+            elif "assignment_threshold" in fields_set or "person_weight" not in fields_set:
                 if "assignment_threshold" not in fields_set:
                     ctx.config.cluster_assignment_mode = "manual"
                     ctx.config.cluster_assignment_threshold = DEFAULT_ASSIGNMENT_THRESHOLD
@@ -487,16 +746,24 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             ctx.store.save()
         mode = ctx.config.cluster_assignment_mode
         threshold = ctx.config.cluster_assignment_threshold
-        return _cluster_data(force=True, assignment_threshold=threshold,
-                             assignment_mode=mode)
+        return cluster_result(force=True, assignment_threshold=threshold,
+                              assignment_mode=mode)
 
     @app.get("/api/clusters/{cluster_id}/images")
     def cluster_images(cluster_id: str, request: Request, offset: int = Query(0, ge=0),
                        limit: int = Query(100, ge=1, le=500), year: int | None = None,
                        year_from: int | None = None, year_to: int | None = None,
                        unknown_year: bool | None = None):
+        with ctx._lock:
+            return _cluster_images(cluster_id, request, offset, limit, year, year_from,
+                                   year_to, unknown_year)
+
+    def _cluster_images(cluster_id, request, offset, limit, year, year_from, year_to, unknown_year):
         from .embeddings import resolve_model_key
 
+        if ctx.config.cluster_person_weight and not request.state.is_local:
+            return JSONResponse({"error": {"code": "forbidden",
+                                           "message": "Personengewicht ist nur lokal verfügbar."}}, 403)
         model_id = resolve_model_key(ctx.config.model)
         if year is not None:
             year_from = year_to = year
@@ -530,8 +797,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             raise NotFoundError("Keine Vorschau verfügbar.")
         try:
             path = store.get_or_create(row["path"], row["sha256"])
-        except Exception as exc:  # noqa: BLE001
-            raise NotFoundError(f"Vorschau nicht erzeugbar: {exc}")
+        except Exception:  # noqa: BLE001
+            raise NotFoundError("Vorschau nicht erzeugbar.") from None
         return FileResponse(path, media_type="image/jpeg",
                             headers={"Cache-Control": "private, max-age=31536000, immutable"})
 

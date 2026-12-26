@@ -69,10 +69,12 @@ class _Analysis:
 class SyncService:
     def __init__(self, repo: Repository, thumbs: ThumbnailStore,
                  embedder_factory: Callable[[], ImageEmbedder],
-                 batch_size: int = 32, workers: int = 4):
+                 batch_size: int = 32, workers: int = 4,
+                 face_factory: Callable | None = None):
         self.repo, self.thumbs = repo, thumbs
         self.embedder_factory = embedder_factory
         self.batch_size, self.workers = batch_size, workers
+        self.face_factory = face_factory
         self.job = SyncJob()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -113,8 +115,12 @@ class SyncService:
                 self._sync_source(job, s["id"], s["path"])
             if embed and not job.cancel.is_set():
                 self._embed(job)
+            if self.face_factory and not job.cancel.is_set():
+                self._faces(job)
             if job.cancel.is_set():
                 state = "cancelled"
+        except FaceIndexError:
+            state, job.message = "failed", "Gesichtsindexierung fehlgeschlagen."
         except Exception as exc:  # noqa: BLE001 – Job darf nie still sterben
             log.exception("Synchronisation fehlgeschlagen")
             state, job.message = "failed", f"Synchronisation fehlgeschlagen: {exc}"
@@ -258,6 +264,33 @@ class SyncService:
         done, failed = pipeline.run(job.cancel.is_set, progress)
         job.stats.embedded += done
         job.stats.failed += failed
+
+    def _faces(self, job: SyncJob) -> None:
+        try:
+            store = self.face_factory()
+            if store is None:
+                return
+            rows = self.repo.db.conn().execute(
+                """SELECT i.id FROM images i LEFT JOIN face_scans s ON s.image_id=i.id
+                   WHERE i.status='available' AND i.sha256 IS NOT NULL
+                     AND (s.image_id IS NULL OR s.image_sha<>i.sha256 OR s.model_hash<>?)
+                   ORDER BY i.id""", (store.model_hash,)).fetchall()
+            job.phase, job.done, job.total = "faces", 0, len(rows)
+            job.message = "Indexiere Gesichter"
+            for row in rows:
+                if job.cancel.is_set():
+                    break
+                self.face_factory()
+                store.index_image(row["id"])
+                job.done += 1
+        except Exception:
+            # Keine Modell-, Bild- oder Pfad-Daten in Logs oder Jobmeldungen.
+            job.phase = "faces"
+            raise FaceIndexError() from None
+
+
+class FaceIndexError(Exception):
+    pass
 
 
 def unseen_by_sha_flat(unseen: list[ImageRow], by_sha: dict[str, list[ImageRow]]) -> list[ImageRow]:
