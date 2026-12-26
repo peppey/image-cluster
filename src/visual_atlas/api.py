@@ -23,7 +23,9 @@ from .app import AppContext
 from .auth import hash_password, verify_password
 from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
                          embedding_fingerprint, layout_embeddings)
+from .embeddings import openclip
 from .errors import AtlasError, NotFoundError
+from .semantic_labels import cached_labels_are_current, label_clusters
 
 STATIC = Path(__file__).parent / "static"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -380,8 +382,11 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         fingerprint = embedding_fingerprint(model_id, model["version"], ids, matrix,
                                             active_threshold, ASSIGNMENT_MARGIN, assignment_mode)
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
-        if cached:
-            clusters = json.loads(cached["clusters_json"])
+        cached_clusters = json.loads(cached["clusters_json"]) if cached else None
+        text_encoder_available = openclip.is_available()
+        if cached_clusters is not None and cached_labels_are_current(
+                cached_clusters, text_encoder_available):
+            clusters = cached_clusters
             layout_diagnostics = json.loads(cached["diagnostics_json"])
             computed_at = cached["computed_at"]
         else:
@@ -392,6 +397,9 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                                        assignment_mode=assignment_mode)
             clusters = layout["clusters"]
             layout_diagnostics = layout["diagnostics"]
+            embedder = ctx.s.sync.embedder_factory()
+            label_clusters(clusters, ids, matrix, model_id, model["version"], embedder,
+                           ctx.s.root / "models")
             repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"],
                                       layout_diagnostics)
             computed_at = repo.get_cluster_layout(model_id, fingerprint)["computed_at"]

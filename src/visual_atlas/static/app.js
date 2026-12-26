@@ -254,8 +254,9 @@ views.clusters = async (el) => {
       ${sessionInfo.admin ? `<section id="cluster-diagnostic-results"></section>` : ""}
       ${data.clusters.length || data.outlier_count ? `<div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
         aria-label="Interaktive Karte semantischer Cluster" viewBox="0 0 10 7" preserveAspectRatio="xMidYMid meet"></svg>
-        <div class="cluster-selectors">${data.clusters.map((c, i) => `<button class="secondary"
-          data-select-cluster="${c.id}">Cluster ${offset + i + 1} · ${c.count}</button>`).join("")}
+        <div class="cluster-selectors">${data.clusters.map(c => `<button class="secondary"
+          data-select-cluster="${c.id}" title="${esc(c.name)}"
+          aria-label="${esc(c.name)}, ${c.count} Bilder">${esc(c.name)} · ${c.count}</button>`).join("")}
           ${data.next_offset !== null ? `<button class="secondary" id="cluster-next">Weitere Inseln</button>` : ""}</div>
         <div class="row" style="margin-top:10px"><button class="secondary" id="cluster-zoom-in" aria-label="Vergrößern">+</button>
         <button class="secondary" id="cluster-zoom-out" aria-label="Verkleinern">−</button>
@@ -374,15 +375,18 @@ views.clusters = async (el) => {
       <circle cx="${c.x}" cy="${c.y - c.radius * .12}" r="${c.radius * .39}"/></clipPath>`).join("")}</defs>
       <g id="cluster-layer">${data.clusters.map((c, i) => {
         const color = palette[i % palette.length], r = c.radius, representative = c.representatives[0];
+        const shortName = c.name.length > 16 ? `${c.name.slice(0, 15)}…` : c.name;
         return `<g class="cluster-island" tabindex="0" role="button" data-cluster="${c.id}"
-          aria-label="Cluster ${offset + i + 1}, ${c.count} Bilder">
+          aria-label="${esc(c.name)}, ${c.count} Bilder">
+          <title>${esc(c.name)} · ${c.count} Bilder</title>
           <path d="${islandPath(c)}" fill="${color}" fill-opacity=".17" stroke="${color}" stroke-width=".035"/>
           <circle cx="${c.x}" cy="${c.y}" r="${r * .72}" fill="${color}" fill-opacity=".08"/>
           ${c.map_points.map(p => `<circle class="cluster-member-point" cx="${p[0]}" cy="${p[1]}" r=".018"/>`).join("")}
           ${representative && i < 80 ? `<image loading="lazy" href="/api/images/${representative}/thumbnail"
           x="${c.x - r * .39}" y="${c.y - r * .51}" width="${r * .78}" height="${r * .78}"
           preserveAspectRatio="xMidYMid slice" clip-path="url(#clip-${c.id})"/>` : ""}
-          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .57}">${c.count} Bilder</text></g>`;
+          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .44}">${esc(shortName)}</text>
+          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .59}">${c.count} Bilder</text></g>`;
       }).join("")}${data.outliers.slice(0, 300).map(p => `<circle class="cluster-point" cx="${p.x}" cy="${p.y}" r=".025"/>`).join("")}
       </g>`;
 
@@ -441,7 +445,7 @@ views.clusters = async (el) => {
     detail = $("#cluster-detail");
     const renderMembers = () => {
       const selectedCluster = data.clusters.find(c => c.id === selected);
-      detail.innerHTML = `<div class="row"><h2 class="grow">Cluster · ${memberTotal} Bilder</h2>
+      detail.innerHTML = `<div class="row"><h2 class="grow">${esc(selectedCluster?.name || "Cluster")} · ${memberTotal} Bilder</h2>
         <button class="secondary" id="cluster-close">Schließen</button></div>
         <div class="grid" id="cluster-grid">${memberItems.map((item, i) => `<div class="tile" tabindex="0" data-member="${i}">
           <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${item.id}/thumbnail"></div>
