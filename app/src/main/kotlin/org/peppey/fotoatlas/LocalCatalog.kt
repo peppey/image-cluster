@@ -123,7 +123,7 @@ internal class LocalCatalog(context: Context) :
         sourceUri: Uri,
         seenUris: Set<String>,
         isCancelled: () -> Boolean,
-        commitIfActive: (() -> Unit) -> Boolean,
+        commitIfActive: (commitTransaction: () -> Unit) -> Boolean,
     ): Int {
         val db = writableDatabase
         db.beginTransaction()
@@ -143,12 +143,16 @@ internal class LocalCatalog(context: Context) :
                 if (isCancelled()) throw CancellationException("Indexing cancelled")
                 db.delete("photos", "uri=?", arrayOf(it))
             }
-            if (!commitIfActive { db.setTransactionSuccessful() }) {
+            if (!commitIfActive {
+                    db.setTransactionSuccessful()
+                    db.endTransaction()
+                }
+            ) {
                 throw CancellationException("Indexing cancelled")
             }
             return missing.size
         } finally {
-            db.endTransaction()
+            if (db.inTransaction()) db.endTransaction()
         }
     }
 

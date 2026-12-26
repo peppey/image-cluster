@@ -31,9 +31,10 @@ Process-death leftovers are removed at the next process start when possible.
 Preview decoding rejects images above 80 million pixels. The gallery queries at
 most 60 indexed items at a time.
 Stop requests are checked between documents and passed to cancellable SAF
-queries/open calls and hash reads. A cancellation before missing-entry cleanup
-commits rolls back that source's cleanup transaction. A provider that ignores
-cancellation can still delay an active read.
+queries/open calls and hash reads. Cancellation before a source's missing-entry
+cleanup commits rolls back that transaction; cleanup already committed for an
+earlier completed source is retained. A provider that ignores cancellation can
+still delay an active read.
 
 This is **not yet desktop feature parity**. It does not currently provide
 ViT-B/32 ONNX image or text embeddings, semantic search, cluster landscapes,

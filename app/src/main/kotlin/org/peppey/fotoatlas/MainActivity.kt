@@ -403,14 +403,14 @@ class MainActivity : Activity() {
                                 uri,
                                 seenPhotos,
                                 { stopped.get() },
-                            ) { markTransactionSuccessful ->
+                            ) { commitTransaction ->
                                 synchronized(scanStateLock) {
                                     if (SyncPolicy.shouldPruneMissingPhotos(
                                             sourceComplete,
                                             cancelled || stopped.get(),
                                         )
                                     ) {
-                                        markTransactionSuccessful()
+                                        commitTransaction()
                                         true
                                     } else {
                                         false
@@ -434,7 +434,7 @@ class MainActivity : Activity() {
                 }
                 if (!isFinishing && !isDestroyed) runOnUiThread {
                     status.text = when {
-                        wasCancelled -> "Angehalten. Bereits gespeicherte Einträge bleiben erhalten."
+                        wasCancelled -> "Angehalten. Bereits indizierte Bilder bleiben gespeichert; unvollständige Quellen wurden nicht bereinigt."
                         failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · nicht lesbar oder unvollständig: $failed. Unvollständige Quellen wurden nicht bereinigt."
                         else -> "Fertig · indexiert: $indexed · unverändert: $skipped · entfernt: $removed."
                     }
@@ -477,11 +477,11 @@ class MainActivity : Activity() {
                     if (stopped.get()) throw android.os.OperationCanceledException()
                     rowsRead++
                     if (rowsRead > MAX_DOCUMENTS) throw IllegalStateException("Folder scan limit reached")
+                    val mime = cursor.getString(mimeColumn)
+                        ?: throw IllegalStateException("Folder provider returned an invalid row")
                     val id = cursor.getString(idColumn)
                         ?: throw IllegalStateException("Folder provider returned an invalid row")
                     if (!visited.add(id)) continue
-                    val mime = cursor.getString(mimeColumn)
-                        ?: throw IllegalStateException("Folder provider returned an invalid row")
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         if (depth + 1 > MAX_DEPTH) throw IllegalStateException("Folder depth limit reached")
                         pending.add(id to depth + 1)
