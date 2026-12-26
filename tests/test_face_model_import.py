@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from visual_atlas.api import create_app
 from visual_atlas.app import AppContext
+from visual_atlas.auth import hash_password
 from visual_atlas.config import ConfigStore
 from visual_atlas.faces import (YuNetSFace, discover_face_models, import_face_model,
                                 pinned_face_model_sha256, register_face_model,
@@ -98,10 +99,10 @@ def body(kind="yunet"):
 
 def test_verified_open_cv_zoo_lfs_pins():
     assert pinned_face_model_sha256("yunet", "face_detection_yunet_2023mar.onnx") == (
-        "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+        "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"  # pragma: allowlist secret
     )
     assert pinned_face_model_sha256("sface", "face_recognition_sface_2021dec.onnx") == (
-        "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+        "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"  # pragma: allowlist secret
     )
     assert pinned_face_model_sha256("yunet", "renamed.onnx") is None
 
@@ -466,7 +467,7 @@ def test_imported_digest_is_checked_after_restart(ctx, private_root, tmp_path, m
 def test_lan_and_origin_blocked_before_dialog(ctx, private_root, monkeypatch):
     monkeypatch.setattr("visual_atlas.api.subprocess.run",
                         lambda *a, **k: pytest.fail("dialog must not run"))
-    ctx.config.lan_password_hash = "configured"
+    ctx.config.lan_password_hash = hash_password("synthetic LAN password")
     client = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
                         base_url="https://atlas.test", client=("192.168.1.25", 1234))
     response = client.post("/api/faces/models/import", json=body(),
