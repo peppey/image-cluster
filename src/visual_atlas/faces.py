@@ -162,6 +162,7 @@ def download_face_model(root: Path, kind: str, *,
     target = root / "models" / "faces" / temporary
     fd = None
     created_info = None
+    imported_target = None
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=directory)
@@ -209,7 +210,8 @@ def download_face_model(root: Path, kind: str, *,
         os.fsync(fd)
         os.close(fd)
         fd = None
-        return import_face_model(target, root, kind, digest)
+        imported_target = import_face_model(target, root, kind, digest)
+        return imported_target
     finally:
         if fd is not None:
             os.close(fd)
@@ -220,6 +222,13 @@ def download_face_model(root: Path, kind: str, *,
                     os.unlink(temporary, dir_fd=directory)
             except FileNotFoundError:
                 pass
+            except BaseException:
+                if imported_target is not None:
+                    try:
+                        discard_imported_face_model(root, imported_target)
+                    except BaseException:
+                        pass
+                raise
         os.close(directory)
 
 

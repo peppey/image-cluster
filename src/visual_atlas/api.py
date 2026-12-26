@@ -666,14 +666,12 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             cleanup_failed = False
             if target is not None and outcome != "completed":
                 cleanup_failed = False
-                registration_removed = registration is None
                 if target_root is not None and registration:
                     try:
                         discard_face_registration(target_root, registration)
-                        registration_removed = True
                     except Exception:
                         cleanup_failed = True
-                if target_root is not None and registration_removed:
+                if target_root is not None:
                     try:
                         discard_imported_face_model(target_root, target)
                     except Exception:
