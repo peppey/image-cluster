@@ -77,6 +77,16 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
+    fun renameSource(uri: Uri, name: String) {
+        writableDatabase.update(
+            "sources",
+            ContentValues().apply { put("name", name.take(256)) },
+            "uri=?",
+            arrayOf(uri.toString()),
+        )
+    }
+
+    @Synchronized
     fun addPhoto(sourceUri: Uri, record: PhotoRecord) {
         writableDatabase.insertWithOnConflict(
             "photos",
@@ -94,15 +104,16 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
-    fun unchanged(uri: Uri, size: Long?, modified: Long?): Boolean {
+    fun unchanged(uri: Uri, size: Long?, modified: Long?, name: String): Boolean {
         if (size == null || modified == null) return false
         readableDatabase.rawQuery(
-            "SELECT size, modified FROM photos WHERE uri=?",
+            "SELECT size, modified, name FROM photos WHERE uri=?",
             arrayOf(uri.toString()),
         ).use { cursor ->
             return cursor.moveToFirst() &&
                 !cursor.isNull(0) && cursor.getLong(0) == size &&
-                !cursor.isNull(1) && cursor.getLong(1) == modified
+                !cursor.isNull(1) && cursor.getLong(1) == modified &&
+                cursor.getString(2) == name.take(512)
         }
     }
 
@@ -128,7 +139,8 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
-    fun photos(query: String = "", year: Int? = null): List<PhotoRecord> {
+    fun photos(query: String = "", year: Int? = null, limit: Int = 60): List<PhotoRecord> {
+        require(limit in 1..500)
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
         if (query.isNotBlank()) {
@@ -142,10 +154,11 @@ internal class LocalCatalog(context: Context) :
             args += LocalDate.of(year + 1, 1, 1).atStartOfDay(ZoneOffset.UTC)
                 .toInstant().toEpochMilli().toString()
         }
+        args += limit.toString()
         val where = if (clauses.isEmpty()) "" else "WHERE ${clauses.joinToString(" AND ")}"
         val records = mutableListOf<PhotoRecord>()
         readableDatabase.rawQuery(
-            "SELECT uri, name, modified, size, sha256 FROM photos $where ORDER BY name COLLATE NOCASE",
+            "SELECT uri, name, modified, size, sha256 FROM photos $where ORDER BY name COLLATE NOCASE LIMIT ?",
             args.toTypedArray(),
         ).use { cursor ->
             while (cursor.moveToNext()) {

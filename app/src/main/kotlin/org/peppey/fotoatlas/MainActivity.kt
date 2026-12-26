@@ -4,13 +4,18 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.database.Cursor
+import android.graphics.Insets
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.GridLayout
@@ -18,7 +23,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -27,6 +32,7 @@ class MainActivity : Activity() {
         val name: String?,
         val modified: Long?,
         val size: Long?,
+        val mimeType: String?,
     )
 
     private lateinit var catalog: LocalCatalog
@@ -40,17 +46,23 @@ class MainActivity : Activity() {
     private val stopped = AtomicBoolean(false)
     private val scanning = AtomicBoolean(false)
     private val thumbnailWorker = Executors.newFixedThreadPool(2)
+    @Volatile private var scanCancellation: CancellationSignal? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         catalog = LocalCatalog(this)
-        setContentView(createScreen())
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val screen = createScreen()
+        setContentView(screen)
+        screen.requestApplyInsets()
+        reconcilePersistedGrants()
         refreshSources()
         refreshPhotos()
     }
 
     override fun onDestroy() {
         stopped.set(true)
+        scanCancellation?.cancel()
         worker.shutdownNow()
         thumbnailWorker.shutdownNow()
         catalog.close()
@@ -81,6 +93,22 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(16), dp(20), dp(16))
             setBackgroundColor(0xfff4f6f6.toInt())
         }
+        val horizontalPadding = dp(20)
+        val verticalPadding = dp(16)
+        page.setOnApplyWindowInsetsListener { view, insets ->
+            val bars: Insets? = if (Build.VERSION.SDK_INT >= 30) {
+                insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            } else {
+                null
+            }
+            view.setPadding(
+                horizontalPadding + (bars?.left ?: insets.systemWindowInsetLeft),
+                verticalPadding + (bars?.top ?: insets.systemWindowInsetTop),
+                horizontalPadding + (bars?.right ?: insets.systemWindowInsetRight),
+                verticalPadding + (bars?.bottom ?: insets.systemWindowInsetBottom),
+            )
+            insets
+        }
         page.addView(TextView(this).apply {
             text = "Fotoatlas"
             textSize = 28f
@@ -88,7 +116,7 @@ class MainActivity : Activity() {
             contentDescription = "Fotoatlas, lokale Fotos"
         })
         page.addView(TextView(this).apply {
-            text = "Offline · nur lesen · Originale bleiben auf dem Gerät"
+            text = "Index lokal · nur lesen · Originale bleiben unverändert"
             textSize = 14f
             setPadding(0, dp(4), 0, dp(12))
         })
@@ -174,6 +202,20 @@ class MainActivity : Activity() {
         return page
     }
 
+    private fun reconcilePersistedGrants() {
+        val registered = runCatching { catalog.sources().map { it.uri }.toSet() }.getOrNull() ?: return
+        contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission && it.uri.toString() !in registered }
+            .forEach { permission ->
+                runCatching {
+                    contentResolver.releasePersistableUriPermission(
+                        permission.uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+    }
+
     private fun addSelectedSource(uri: Uri, result: Intent, folder: Boolean) {
         val readGrant = result.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
         if (readGrant == 0 ||
@@ -183,13 +225,28 @@ class MainActivity : Activity() {
             status.contentDescription = status.text
             return
         }
+        val grantWasPersisted = contentResolver.persistedUriPermissions.any {
+            it.uri == uri && it.isReadPermission
+        }
         if (runCatching { contentResolver.takePersistableUriPermission(uri, readGrant) }.isFailure) {
             status.text = "Der dauerhafte Lesezugriff konnte nicht gesichert werden. Quelle wurde nicht hinzugefügt."
             status.contentDescription = status.text
             return
         }
-        val name = queryName(uri) ?: if (folder) "Ausgewählter Ordner" else "Ausgewähltes Foto"
-        catalog.addSource(uri, name)
+        val name = if (folder) "Ausgewählter Ordner" else "Ausgewähltes Foto"
+        if (runCatching { catalog.addSource(uri, name) }.isFailure) {
+            if (!grantWasPersisted) {
+                runCatching {
+                    contentResolver.releasePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            status.text = "Die Quelle konnte nicht gespeichert werden. Quelle wurde nicht hinzugefügt."
+            status.contentDescription = status.text
+            return
+        }
         refreshSources()
         status.text = "Quelle hinzugefügt. Indexierung startet erst nach Ihrer Auswahl."
         status.contentDescription = status.text
@@ -215,17 +272,26 @@ class MainActivity : Activity() {
     private fun removeSource(source: SourceRecord) {
         val uri = Uri.parse(source.uri)
         catalog.removeSource(uri)
-        runCatching { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val releaseFailed = runCatching {
+            contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.isFailure
         refreshSources()
         refreshPhotos()
+        if (releaseFailed) {
+            status.text = "Quelle entfernt; Android konnte den Zugriff noch nicht freigeben. Die App versucht es beim nächsten Start erneut."
+            status.contentDescription = status.text
+        }
     }
 
     private fun indexSources() {
         if (!scanning.compareAndSet(false, true)) {
             stopped.set(true)
+            scanCancellation?.cancel()
             return
         }
         stopped.set(false)
+        val cancellation = CancellationSignal()
+        scanCancellation = cancellation
         indexButton.text = "Index stoppen"
         status.text = "Indexierung läuft …"
         status.contentDescription = status.text
@@ -234,77 +300,113 @@ class MainActivity : Activity() {
             var skipped = 0
             var failed = 0
             var cancelled = false
-            for (source in catalog.sources()) {
-                if (stopped.get()) {
-                    cancelled = true
-                    break
-                }
-                val uri = Uri.parse(source.uri)
-                try {
-                    val documents = if (DocumentsContract.isTreeUri(uri)) treeDocuments(uri) else listOf(uri)
-                    for (document in documents) {
-                        if (stopped.get()) {
-                            cancelled = true
-                            break
-                        }
-                        try {
-                            if (!isImage(document)) continue
-                            val metadata = queryMetadata(document)
-                            if (catalog.unchanged(document, metadata?.size, metadata?.modified)) {
-                                skipped++
-                                continue
-                            }
-                            val name = metadata?.name ?: "Bild"
-                            val stream = contentResolver.openInputStream(document)
-                                ?: throw IllegalStateException("Unavailable document")
-                            val hash = stream.use { SourceIdentity.sha256(it, MAX_IMAGE_BYTES) }
-                            catalog.addPhoto(
-                                sourceUri = uri,
-                                PhotoRecord(document.toString(), name, metadata?.modified, metadata?.size, hash),
-                            )
-                            indexed++
-                        } catch (_: Exception) {
-                            failed++
-                        }
-                        if ((indexed + skipped + failed) % 10 == 0) {
-                            val done = indexed
-                            val unchanged = skipped
-                            val errors = failed
-                            if (!isFinishing && !isDestroyed) runOnUiThread {
-                                status.text = "Geprüft: ${done + unchanged + errors} · gespeichert: $done · unverändert: $unchanged · nicht lesbar: $errors"
-                                status.contentDescription = status.text
-                            }
-                        }
+            try {
+                for (source in catalog.sources()) {
+                    if (stopped.get()) {
+                        cancelled = true
+                        break
                     }
-                } catch (_: Exception) {
-                    failed++
+                    val uri = Uri.parse(source.uri)
+                    try {
+                        queryName(uri, cancellation)?.takeIf { it.isNotBlank() }
+                            ?.let { catalog.renameSource(uri, it) }
+                        val documents = if (DocumentsContract.isTreeUri(uri)) {
+                            treeDocuments(uri, cancellation)
+                        } else {
+                            listOf(uri)
+                        }
+                        for (document in documents) {
+                            if (stopped.get()) {
+                                cancelled = true
+                                break
+                            }
+                            try {
+                                val metadata = queryMetadata(document, cancellation)
+                                if (metadata == null) {
+                                    failed++
+                                    continue
+                                }
+                                val mimeType = metadata.mimeType
+                                if (mimeType == null) {
+                                    failed++
+                                    continue
+                                }
+                                if (!mimeType.startsWith("image/")) continue
+                                val name = metadata.name?.takeIf { it.isNotBlank() } ?: "Bild"
+                                if (catalog.unchanged(document, metadata.size, metadata.modified, name)) {
+                                    skipped++
+                                    continue
+                                }
+                                val asset = contentResolver.openAssetFileDescriptor(
+                                    document,
+                                    "r",
+                                    cancellation,
+                                ) ?: throw IllegalStateException("Unavailable document")
+                                val hash = asset.use { descriptor ->
+                                    descriptor.createInputStream().use {
+                                        SourceIdentity.sha256(it, MAX_IMAGE_BYTES)
+                                    }
+                                }
+                                catalog.addPhoto(
+                                    sourceUri = uri,
+                                    PhotoRecord(
+                                        document.toString(),
+                                        name,
+                                        metadata.modified,
+                                        metadata.size,
+                                        hash,
+                                    ),
+                                )
+                                indexed++
+                            } catch (_: Exception) {
+                                failed++
+                            }
+                            if ((indexed + skipped + failed) % 10 == 0) {
+                                val done = indexed
+                                val unchanged = skipped
+                                val errors = failed
+                                if (!isFinishing && !isDestroyed) runOnUiThread {
+                                    status.text = "Geprüft: ${done + unchanged + errors} · gespeichert: $done · unverändert: $unchanged · nicht lesbar: $errors"
+                                    status.contentDescription = status.text
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        failed++
+                    }
+                    if (cancelled) break
                 }
-                if (cancelled) break
-            }
-            val wasCancelled = cancelled || stopped.get()
-            scanning.set(false)
-            if (!isFinishing && !isDestroyed) runOnUiThread {
-                status.text = if (wasCancelled) {
-                    "Angehalten. Bereits gespeicherte Einträge bleiben erhalten."
-                } else {
-                    "Fertig · indexiert: $indexed · unverändert: $skipped · nicht lesbar: $failed. Nicht erreichbare Bilder wurden nicht gelöscht."
+            } catch (_: Exception) {
+                failed++
+            } finally {
+                val wasCancelled = cancelled || stopped.get()
+                scanCancellation = null
+                scanning.set(false)
+                if (!isFinishing && !isDestroyed) runOnUiThread {
+                    status.text = when {
+                        wasCancelled -> "Angehalten. Bereits gespeicherte Einträge bleiben erhalten."
+                        failed > 0 -> "Abgeschlossen mit Fehlern · indexiert: $indexed · unverändert: $skipped · nicht lesbar oder unvollständig: $failed. Bestehende Einträge wurden nicht entfernt."
+                        else -> "Fertig · indexiert: $indexed · unverändert: $skipped. Nicht erreichbare Bilder wurden nicht gelöscht."
+                    }
+                    status.contentDescription = status.text
+                    indexButton.text = "Indexieren"
+                    refreshSources()
+                    refreshPhotos()
                 }
-                status.contentDescription = status.text
-                indexButton.text = "Indexieren"
-                refreshSources()
-                refreshPhotos()
             }
         }
     }
 
-    private fun treeDocuments(treeUri: Uri): List<Uri> {
+    private fun treeDocuments(treeUri: Uri, cancellation: CancellationSignal): List<Uri> {
         val result = mutableListOf<Uri>()
         val visited = mutableSetOf<String>()
         val pending = ArrayDeque<Pair<String, Int>>()
+        var rowsRead = 0
         pending.add(DocumentsContract.getTreeDocumentId(treeUri) to 0)
-        while (pending.isNotEmpty() && result.size < MAX_DOCUMENTS && visited.size < MAX_DOCUMENTS) {
+        while (pending.isNotEmpty()) {
+            if (stopped.get()) throw android.os.OperationCanceledException()
             val (parentId, depth) = pending.removeFirst()
-            if (depth > MAX_DEPTH) continue
+            if (depth > MAX_DEPTH) throw IllegalStateException("Folder depth limit reached")
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
             val cursor = contentResolver.query(
                 children,
@@ -315,15 +417,20 @@ class MainActivity : Activity() {
                 null,
                 null,
                 null,
+                cancellation,
             ) ?: throw IllegalStateException("Folder provider unavailable")
             cursor.use {
                 val idColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val mimeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 while (cursor.moveToNext()) {
+                    if (stopped.get()) throw android.os.OperationCanceledException()
+                    rowsRead++
+                    if (rowsRead > MAX_DOCUMENTS) throw IllegalStateException("Folder scan limit reached")
                     val id = cursor.getString(idColumn) ?: continue
                     if (!visited.add(id)) continue
                     val mime = cursor.getString(mimeColumn)
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (depth + 1 > MAX_DEPTH) throw IllegalStateException("Folder depth limit reached")
                         pending.add(id to depth + 1)
                     } else {
                         result += DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
@@ -331,36 +438,37 @@ class MainActivity : Activity() {
                 }
             }
         }
-        if (pending.isNotEmpty()) throw IllegalStateException("Folder scan limit reached")
         return result
     }
 
-    private fun isImage(uri: Uri): Boolean {
-        val mime = contentResolver.getType(uri)
-        return mime?.startsWith("image/") == true
-    }
+    private fun queryName(uri: Uri, cancellation: CancellationSignal): String? =
+        queryMetadata(uri, cancellation)?.name
 
-    private fun queryName(uri: Uri): String? = queryMetadata(uri)?.name
-
-    private fun queryMetadata(uri: Uri): DocumentMetadata? =
-        contentResolver.query(
-            uri,
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-                DocumentsContract.Document.COLUMN_SIZE,
-            ),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
+    private fun queryMetadata(
+        uri: Uri,
+        cancellation: CancellationSignal? = null,
+    ): DocumentMetadata? {
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val cursor = if (cancellation == null) {
+            contentResolver.query(uri, projection, null, null, null)
+        } else {
+            contentResolver.query(uri, projection, null, null, null, cancellation)
+        }
+        return cursor?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
             DocumentMetadata(
                 cursor.string(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
                 cursor.long(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
                 cursor.long(DocumentsContract.Document.COLUMN_SIZE),
+                cursor.string(DocumentsContract.Document.COLUMN_MIME_TYPE),
             )
         }
+    }
 
     private fun Cursor.string(column: String): String? {
         val index = getColumnIndex(column)
@@ -375,7 +483,7 @@ class MainActivity : Activity() {
     private fun refreshPhotos() {
         if (!::photoGrid.isInitialized) return
         val year = yearInput.text.toString().takeIf { it.length == 4 }?.toIntOrNull()
-        val photos = catalog.photos(searchInput.text.toString(), year).take(MAX_GRID_PHOTOS)
+        val photos = catalog.photos(searchInput.text.toString(), year, MAX_GRID_PHOTOS)
         photoGrid.removeAllViews()
         photos.forEach { photo ->
             val cell = LinearLayout(this).apply {
@@ -408,8 +516,10 @@ class MainActivity : Activity() {
             }
         }
         if (photos.isEmpty()) {
-            status.text = "Noch keine passenden Bilder. Wählen Sie Fotos oder indexieren Sie eine Quelle."
-            status.contentDescription = status.text
+            photoGrid.addView(TextView(this).apply {
+                text = "Keine passenden Bilder. Wählen Sie Fotos oder indexieren Sie eine Quelle."
+                contentDescription = text
+            })
         }
     }
 
@@ -431,16 +541,35 @@ class MainActivity : Activity() {
     }
 
     private fun decodeThumbnail(uri: Uri, maxDimension: Int = 480): Bitmap? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
-            bounds.outWidth.toLong() * bounds.outHeight > MAX_IMAGE_PIXELS
-        ) return null
-        val options = BitmapFactory.Options()
-        while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > maxDimension) {
-            options.inSampleSize *= 2
+        val snapshot = File.createTempFile("fotoatlas-view-", ".image", cacheDir)
+        try {
+            val input = contentResolver.openInputStream(uri) ?: return null
+            input.use { source ->
+                snapshot.outputStream().buffered().use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= MAX_THUMBNAIL_BYTES)
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(snapshot.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                bounds.outWidth.toLong() * bounds.outHeight > MAX_IMAGE_PIXELS
+            ) return null
+            val options = BitmapFactory.Options()
+            while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > maxDimension) {
+                options.inSampleSize *= 2
+            }
+            BitmapFactory.decodeFile(snapshot.absolutePath, options)
+        } finally {
+            snapshot.delete()
         }
-        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
     }.getOrNull()
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
@@ -457,6 +586,7 @@ class MainActivity : Activity() {
         private const val PICK_FOLDER = 1
         private const val PICK_PHOTOS = 2
         private const val MAX_IMAGE_BYTES = 256L * 1024 * 1024
+        private const val MAX_THUMBNAIL_BYTES = 32L * 1024 * 1024
         private const val MAX_IMAGE_PIXELS = 80_000_000L
         private const val MAX_DOCUMENTS = 50_000
         private const val MAX_DEPTH = 64

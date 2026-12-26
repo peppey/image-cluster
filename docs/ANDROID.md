@@ -8,6 +8,10 @@ database and does not copy or modify the selected originals. Source identifiers
 are stable hashes of their persisted document URI; URI values and file names are
 not written to application logs.
 
+The app itself has no network permission or remote service. A selected Android
+document provider may represent remote storage and may need connectivity; that
+provider behavior is outside the current offline/NAS support contract.
+
 ## Current scope
 
 This first Android slice supports selecting individual images or a folder tree,
@@ -18,6 +22,12 @@ otherwise the app hashes the content. Index updates are committed per image so
 interruption preserves completed work.
 Provider failures are counted; incomplete scans do not delete catalog entries.
 The Android database is independent of the desktop database.
+Scanning is bounded to 50,000 documents and 64 folder levels; individual image
+hash reads are limited to 256 MiB. Preview decoding snapshots at most 32 MiB in
+app-private cache, deletes the temporary copy after decoding, and rejects images
+above 80 million pixels. The gallery queries at most 60 indexed items at a time.
+Stop requests are checked between documents and passed to cancellable SAF
+queries/open calls; a provider that ignores cancellation can still delay a stop.
 
 This is **not yet desktop feature parity**. It does not currently provide
 ViT-B/32 ONNX image or text embeddings, semantic search, cluster landscapes,
@@ -41,7 +51,9 @@ observed size with `stat -c '%s' app/build/outputs/apk/debug/app-debug.apk` and
 its signature with `apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk`.
 The debug APK is test-only and is signed with the local Gradle debug key; it is
 not a release artifact. CI uploads the APK as a private, 14-day workflow
-artifact, with no signing secrets or public release.
+artifact only when the repository is private, with no signing secrets or public
+release. This repository is public, so the workflow intentionally skips APK
+artifact upload here rather than publish a public binary.
 
 To install a locally built test APK on a test device with USB debugging enabled:
 
@@ -60,4 +72,4 @@ CI logs.
 
 No emulator/device install, update-preservation, real NAS or real-photo test is
 claimed unless separately run and recorded. The source-level JVM tests use
-synthetic byte arrays only.
+synthetic identifiers and byte arrays only.
