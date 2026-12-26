@@ -1,4 +1,4 @@
-"""Opt-in, lokales Gesichtsbackend; keine Anbindung an Sync oder HTTP.
+"""Opt-in, lokales Gesichtsbackend; keine Anbindung an Sync oder Gesichtsdaten-HTTP.
 
 Integration: Nach ausdrücklicher Einwilligung ``FaceStore(repo, backend)`` anlegen,
 mit ``index_image(image_id)`` registrierte Bilder einzeln indexieren und die
@@ -25,9 +25,10 @@ Netzlaufwerken und späteren Rechteänderungen. Windows-ACLs kann dieses Modul
 nicht zuverlässig prüfen und verweigert dort deshalb die Initialisierung.
 Keine Rohvektoren, Pfade oder Gesichtsausschnitte über eine API bereitstellen;
 insbesondere keine LAN-Freigabe ohne eigenes Berechtigungs- und Schutzkonzept.
-Dieses Modul protokolliert oder überträgt keine Bilder und lädt keine Gewichte.
-Auch die aufrufende Schicht darf keine Exceptions, Pfade oder biometrische Daten
-protokollieren oder an Clients ausgeben.
+Dieses Modul protokolliert oder überträgt keine Bilder. Auch die aufrufende
+Schicht darf keine Exceptions, Pfade oder biometrische Daten protokollieren
+oder an Clients ausgeben. Die optionalen, explizit gestarteten Modell-Downloads
+rufen ausschließlich fest gepinnte OpenCV-Zoo-Gewichte ab.
 """
 from __future__ import annotations
 
@@ -36,14 +37,20 @@ import io
 import json
 import math
 import os
+import queue
 import re
+import socket
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
+from http.client import HTTPSConnection
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
+from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
+                            Request, build_opener)
 
 import numpy as np
 import PIL
@@ -100,6 +107,320 @@ _PINNED_MODEL_SHA256 = {
             "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
     },
 }
+_OPENCV_ZOO_COMMIT = "48b10fa505aeb51fbd127fc60a5c660040e823b7"
+_PINNED_FACE_DOWNLOADS = {
+    "yunet": {
+        "filename": "face_detection_yunet_2023mar.onnx",
+        "version": "2023mar",
+        "size": 232_589,
+        "license": "MIT",
+        "attribution": "YuNet, Copyright 2020 Shiqi Yu",
+        "commit": _OPENCV_ZOO_COMMIT,
+        "url": (f"https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+                f"{_OPENCV_ZOO_COMMIT}/models/face_detection_yunet/"
+                "face_detection_yunet_2023mar.onnx"),
+    },
+    "sface": {
+        "filename": "face_recognition_sface_2021dec.onnx",
+        "version": "2021dec",
+        "size": 38_696_353,
+        "license": "Apache-2.0",
+        "attribution": "SFace, contributed by Yaoyao Zhong",
+        "commit": _OPENCV_ZOO_COMMIT,
+        "url": (f"https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+                f"{_OPENCV_ZOO_COMMIT}/models/face_recognition_sface/"
+                "face_recognition_sface_2021dec.onnx"),
+    },
+}
+_FACE_DOWNLOAD_TIMEOUT = 120
+_FACE_DOWNLOAD_CHUNK = 64 * 1024
+_FACE_DNS_RESOLVER_SLOT = threading.BoundedSemaphore(4)
+
+
+class FaceModelDownloadCancelled(Exception):
+    """Raised when an explicitly requested model download is cancelled."""
+
+
+def face_model_download_info() -> dict[str, dict[str, object]]:
+    return {
+        kind: {key: value for key, value in model.items() if key != "url"}
+        for kind, model in _PINNED_FACE_DOWNLOADS.items()
+    }
+
+
+class _RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _DownloadConnection:
+    def __init__(self):
+        self.connection = None
+        self.response = None
+
+    def socket(self):
+        response = self.response
+        if response is not None:
+            try:
+                return response.fp.raw._sock
+            except AttributeError:
+                return None
+        connection = self.connection
+        return getattr(connection, "sock", None)
+
+
+class _DeadlineHTTPSConnection(HTTPSConnection):
+    def __init__(self, host, *, cancelled: threading.Event, deadline: float,
+                 **kwargs):
+        super().__init__(host, **kwargs)
+        self._download_cancelled = cancelled
+        self._download_deadline = deadline
+
+    def connect(self):
+        _check_download_interrupt(self._download_cancelled, self._download_deadline)
+        resolved = queue.Queue(maxsize=1)
+        if not _FACE_DNS_RESOLVER_SLOT.acquire(blocking=False):
+            raise OSError("Vorherige DNS-Auflösung läuft noch")
+
+        def resolve():
+            try:
+                resolved.put((socket.getaddrinfo(
+                    self.host, self.port, 0, socket.SOCK_STREAM), None))
+            except OSError as exc:
+                resolved.put((None, exc))
+            finally:
+                _FACE_DNS_RESOLVER_SLOT.release()
+
+        resolver = threading.Thread(target=resolve, daemon=True)
+        try:
+            resolver.start()
+        except BaseException:
+            _FACE_DNS_RESOLVER_SLOT.release()
+            raise
+        while True:
+            _check_download_interrupt(self._download_cancelled, self._download_deadline)
+            try:
+                addresses, error = resolved.get(timeout=min(
+                    0.01, max(0.001, self._download_deadline - time.monotonic())))
+                break
+            except queue.Empty:
+                continue
+        if error is not None:
+            raise error
+        if not addresses:
+            raise OSError("OpenCV-Zoo-Host konnte nicht aufgelöst werden")
+
+        last_error = None
+        for family, socktype, proto, _canonname, sockaddr in addresses:
+            _check_download_interrupt(self._download_cancelled, self._download_deadline)
+            connection_socket = socket.socket(family, socktype, proto)
+            self.sock = connection_socket
+            connected = False
+            try:
+                remaining = self._download_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Modell-Download-Zeitlimit erreicht")
+                connection_socket.settimeout(min(10, remaining))
+                if self.source_address:
+                    connection_socket.bind(self.source_address)
+                connection_socket.connect(sockaddr)
+                connection_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.sock = self._context.wrap_socket(
+                    connection_socket, server_hostname=self.host,
+                    do_handshake_on_connect=False)
+                self.sock.do_handshake()
+                _check_download_interrupt(self._download_cancelled, self._download_deadline)
+                connected = True
+                return
+            except OSError as exc:
+                last_error = exc
+                _check_download_interrupt(self._download_cancelled, self._download_deadline)
+            finally:
+                if not connected and self.sock is not None:
+                    self.sock.close()
+                    self.sock = None
+        if last_error is not None:
+            raise last_error
+        raise OSError("Verbindung zu OpenCV Zoo fehlgeschlagen")
+
+
+class _DeadlineHTTPSHandler(HTTPSHandler):
+    def __init__(self, download_connection: _DownloadConnection,
+                 cancelled: threading.Event, deadline: float):
+        super().__init__()
+        self.download_connection = download_connection
+        self.cancelled = cancelled
+        self.deadline = deadline
+
+    def https_open(self, req):
+        def connection_factory(host, **kwargs):
+            connection = _DeadlineHTTPSConnection(
+                host, cancelled=self.cancelled, deadline=self.deadline, **kwargs)
+            self.download_connection.connection = connection
+            return connection
+
+        response = self.do_open(connection_factory, req, context=self._context)
+        self.download_connection.response = response
+        return response
+
+
+def _download_response_socket(response):
+    try:
+        return response.fp.raw._sock
+    except AttributeError:
+        raise OSError("Downloadverbindung unterstützt keine begrenzten Reads") from None
+
+
+def _download_response_finished(response, response_socket) -> bool:
+    if getattr(response, "isclosed", lambda: False)():
+        return True
+    if getattr(response, "length", None) == 0:
+        return True
+    if getattr(response, "fp", None) is None:
+        return True
+    try:
+        fileno = getattr(response_socket, "fileno", None)
+        if fileno is not None and fileno() < 0:
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _watch_download(download_connection: _DownloadConnection,
+                    cancelled: threading.Event,
+                    stopped: threading.Event, expired: threading.Event,
+                    deadline: float) -> None:
+    while not stopped.is_set():
+        remaining = deadline - time.monotonic()
+        interrupt = cancelled.is_set() or remaining <= 0
+        if remaining <= 0:
+            expired.set()
+        if interrupt:
+            response_socket = download_connection.socket()
+            if response_socket is not None:
+                try:
+                    response_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    stopped.wait(0.001)
+                    continue
+                return
+        stopped.wait(max(0.001, min(remaining, 0.01)))
+
+
+def _check_download_interrupt(cancelled: threading.Event, deadline: float,
+                              expired: threading.Event | None = None) -> None:
+    if cancelled.is_set():
+        raise FaceModelDownloadCancelled
+    if (expired is not None and expired.is_set()) or time.monotonic() >= deadline:
+        raise TimeoutError("Modell-Download-Zeitlimit erreicht")
+
+
+def download_face_model(root: Path, kind: str, *,
+                        cancelled: threading.Event,
+                        progress: Callable[[int, int], None],
+                        deadline: float | None = None) -> Path:
+    """Fetches one pinned OpenCV Zoo artifact into the private model registry."""
+    model_info = _PINNED_FACE_DOWNLOADS.get(kind)
+    if model_info is None:
+        raise ValueError("Unbekannter Modelltyp")
+    digest = _PINNED_MODEL_SHA256[kind][model_info["filename"]]
+    directory = _open_faces_directory(root, create=True)
+    temporary = f".face-download-{uuid.uuid4().hex}.onnx"
+    target = root / "models" / "faces" / temporary
+    fd = None
+    created_info = None
+    imported_target = None
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        created_info = os.fstat(fd)
+        if cancelled.is_set():
+            raise FaceModelDownloadCancelled
+        request = Request(model_info["url"], headers={"Accept-Encoding": "identity"})
+        download_connection = _DownloadConnection()
+        deadline = deadline if deadline is not None else time.monotonic() + _FACE_DOWNLOAD_TIMEOUT
+        count = 0
+        hasher = hashlib.sha256()
+        progress(0, model_info["size"])
+        _check_download_interrupt(cancelled, deadline)
+        open_timeout = min(10, deadline - time.monotonic())
+        if open_timeout <= 0:
+            raise TimeoutError("Modell-Download-Zeitlimit erreicht")
+        stopped, expired = threading.Event(), threading.Event()
+        opener = build_opener(ProxyHandler({}), _RejectRedirects(),
+                              _DeadlineHTTPSHandler(download_connection, cancelled, deadline))
+        watcher = threading.Thread(
+            target=_watch_download,
+            args=(download_connection, cancelled, stopped, expired, deadline),
+            daemon=True)
+        watcher.start()
+        try:
+            with opener.open(request, timeout=open_timeout) as response:
+                download_connection.response = response
+                _check_download_interrupt(cancelled, deadline, expired)
+                if (getattr(response, "status", 200) != 200
+                        or response.geturl() != model_info["url"]):
+                    raise ValueError("Unerwartete Download-URL")
+                content_length = response.headers.get("Content-Length")
+                if content_length is not None and (
+                        not content_length.isdecimal()
+                        or int(content_length) != model_info["size"]):
+                    raise ValueError("Ungültige Downloadgröße")
+                response_socket = _download_response_socket(response)
+                while True:
+                    _check_download_interrupt(cancelled, deadline, expired)
+                    if _download_response_finished(response, response_socket):
+                        break
+                    response_socket.settimeout(min(10, max(0.001, deadline - time.monotonic())))
+                    chunk = response.read1(_FACE_DOWNLOAD_CHUNK)
+                    _check_download_interrupt(cancelled, deadline, expired)
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    if count > model_info["size"]:
+                        raise ValueError("Download überschreitet die erwartete Größe")
+                    hasher.update(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(fd, view)
+                        if written <= 0:
+                            raise OSError("Modell konnte nicht gespeichert werden")
+                        view = view[written:]
+                    progress(count, model_info["size"])
+        except OSError:
+            _check_download_interrupt(cancelled, deadline, expired)
+            raise
+        finally:
+            stopped.set()
+            watcher.join()
+        _check_download_interrupt(cancelled, deadline, expired)
+        if count != model_info["size"] or hasher.hexdigest() != digest:
+            raise ValueError("Modellintegrität fehlgeschlagen")
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        _check_download_interrupt(cancelled, deadline, expired)
+        imported_target = import_face_model(target, root, kind, digest)
+        return imported_target
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if created_info is not None:
+            try:
+                current = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) == (created_info.st_dev, created_info.st_ino):
+                    os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            except BaseException:
+                if imported_target is not None:
+                    try:
+                        discard_imported_face_model(root, imported_target)
+                    except BaseException:
+                        pass
+                raise
+        os.close(directory)
 
 
 def _matches_model_filename(name: str, kind: str, digest: str) -> bool:
@@ -450,6 +771,37 @@ def discard_face_registration(root: Path, name: str) -> None:
     try:
         os.unlink(name, dir_fd=directory)
         os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def discard_imported_face_model(root: Path, model: Path) -> None:
+    """Removes only an unneeded, generated model file from the private registry."""
+    if (model.parent != root / "models" / "faces"
+            or not _MODEL_FILENAME.fullmatch(model.name)):
+        raise ValueError("Ungültiger Modellpfad")
+    directory = _open_faces_directory(root)
+    try:
+        match = _MODEL_FILENAME.fullmatch(model.name)
+        assert match is not None
+        if any(_read_trust_record(directory, name)["file"] == model.name
+               for name in _trust_record_names(directory)):
+            raise ValueError("Registriertes Modell bleibt erhalten")
+        fd = os.open(model.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        try:
+            info = _private_file_info(fd, _MAX_FILE_BYTES)
+            if _read_private_at(directory, model.name, _MAX_FILE_BYTES,
+                                hash_only=True).hex() != match.group(2):
+                raise ValueError("Modellintegrität fehlgeschlagen")
+            current = os.stat(model.name, dir_fd=directory, follow_symlinks=False)
+            if (current.st_dev, current.st_ino, current.st_nlink) != (
+                    info.st_dev, info.st_ino, 1):
+                raise ValueError("Modell wurde ersetzt")
+            os.unlink(model.name, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(fd)
     finally:
         os.close(directory)
 

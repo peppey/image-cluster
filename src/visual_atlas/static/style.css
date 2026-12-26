@@ -78,6 +78,7 @@ button { min-height:40px; }
 .face-actions input,.face-actions select { flex:1 1 160px; min-width:0; max-width:100%; }
 .face-settings label { display:block; margin-bottom:12px; }
 .face-settings input[type=text] { margin-top:4px; }
+.face-downloads { overflow-wrap:anywhere; }
 .face-settings input[type=checkbox],.person-filter input[type=checkbox] { width:20px; height:20px; vertical-align:middle; }
 .clustering-weights { display:flex; flex-wrap:wrap; gap:12px; align-items:center; width:100%; }
 .clustering-weights label { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
