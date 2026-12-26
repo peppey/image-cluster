@@ -255,8 +255,11 @@ prüft alle Extras (`dev,faces,clip,build,desktop`) unter Linux/Python 3.11–3.
 macOS- und Windows/Python 3.12. Plattformmarker schließen das Desktop-Extra auf Linux aus.
 Für offizielle PyTorch-CPU-Wheels wird das lokale `+cpu`-Build-Suffix nur für den
 Advisory-Abgleich auf die zugrunde liegende PyTorch-Version normalisiert; `pip-audit --strict`
-schlägt bei übersprungenen Abhängigkeiten fehl. Mangels Lockfile sind Versionen und
-Transitiv-Abhängigkeiten nicht reproduzierbar festgeschrieben.
+schlägt bei übersprungenen Abhängigkeiten fehl. Der Audit installiert den Projekt-Build ohne
+isolierte Build-Umgebung und erfasst auch `pip` und `setuptools` mit `pip freeze --all`;
+die Paketnamen werden mit `pip list` abgeglichen. Temporäre Build-Umgebungen anderer
+Abhängigkeiten sind damit nicht erfasst. Mangels Lockfile sind Versionen und transitive
+Abhängigkeiten nicht reproduzierbar festgeschrieben.
 Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secret-Scan prüft
 getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
 sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
@@ -296,6 +299,13 @@ Advisory hat keine gepatchte Release-Version. Der Fehlerfix ist zwar im Pillow-U
 Commit `f1d7ae1` (PR #10641) enthalten, aber noch nicht als stabile Version veröffentlicht.
 Es wird weder eine Advisory-Ausnahme hinzugefügt noch ein ungeprüfter Git-Snapshot verwendet;
 der Security-Gate bleibt deshalb für diesen bekannten Befund rot.
+
+Im Remote-Lauf `51971834858` installierte der PyTorch-CPU-Index für `torch` zunächst
+`setuptools 78.1.0`, das mehrere Advisories einschließlich GHSA-xmj3-9gf7-h52w betrifft.
+Der Projekt-Build sowie die Extras `clip` und `build` verlangen nun `setuptools>=84.1.0`;
+im Audit wird es vor PyTorch aus PyPI installiert. Der bestehende Release-Workflow installiert
+das `build`-Extra, löst seine Pakete aber separat und ohne Security-Gate auf; eine Prüfung des
+tatsächlichen Release-Umfelds bleibt erforderlich.
 
 Das `clip`-Extra verlangt PyTorch ≥2.13.0, die veröffentlichte Korrektur für GHSA-rrmf-rvhw-rf47
 (torch.jit.script-Speicherkorruption bis einschließlich 2.12.1). `pip-audit` meldet außerdem

@@ -76,9 +76,11 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
+          import json
           import os
           from pathlib import Path
           import platform
+          import re
           import subprocess
           import tempfile
           import venv
@@ -90,18 +92,31 @@ jobs:
           def run(*args, **kwargs):
               subprocess.run([str(python), "-m", "pip", *args], check=True, **kwargs)
 
+          run("install", "--upgrade", "pip", "setuptools>=84.1.0")
           torch_install = ["install", "torch"]
           if platform.system() != "Darwin":
               torch_install += ["--index-url", "https://download.pytorch.org/whl/cpu"]
           run(*torch_install)
-          run("install", "-e", ".[dev,faces,clip,build,desktop]")
+          run("install", "--no-build-isolation", "-e", ".[dev,faces,clip,build,desktop]")
           run("check")
 
           requirements = Path(tempfile.gettempdir()) / "fotoatlas-requirements.txt"
           freeze = subprocess.run(
-              [str(python), "-m", "pip", "freeze", "--exclude-editable"],
+              [str(python), "-m", "pip", "freeze", "--all", "--exclude-editable"],
               check=True, capture_output=True, text=True,
           ).stdout
+          installed = json.loads(subprocess.run(
+              [str(python), "-m", "pip", "list", "--format=json", "--exclude-editable"],
+              check=True, capture_output=True, text=True,
+          ).stdout)
+          normalize = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+          frozen = {normalize(re.split(r"==| @ ", line, maxsplit=1)[0])
+                    for line in freeze.splitlines()}
+          if frozen != {normalize(package["name"]) for package in installed}:
+              raise SystemExit("pip freeze and pip list disagree on installed packages")
+          print("Installed audit environment:")
+          for package in installed:
+              print(f'{package["name"]}=={package["version"]}')
           lines = []
           for line in freeze.splitlines():
               if (
@@ -166,6 +181,7 @@ jobs:
           import glob
           import json
           import os
+          import sys
 
           allowed = {
               ("py/path-injection", "src/visual_atlas/app.py", 25),

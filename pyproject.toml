@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -17,12 +17,12 @@ dependencies = [
 [project.optional-dependencies]
 # Semantisches Modell (CLIP/SigLIP via open_clip). Für CPU-only-Installationen
 # zuerst torch vom CPU-Index installieren, siehe README.
-clip = ["torch>=2.13.0", "open_clip_torch>=2.24"]
+clip = ["torch>=2.13.0", "open_clip_torch>=2.24", "setuptools>=84.1.0"]
 faces = ["opencv-python-headless>=4.13.0.92"]
 dev = ["pytest>=8", "httpx>=0.27"]
 # Natives Desktop-Fenster (Windows/macOS: WebView2/WebKit) und Installer-Build
 desktop = ["pywebview>=5; sys_platform != 'linux'"]
-build = ["pyinstaller>=6"]
+build = ["pyinstaller>=6", "setuptools>=84.1.0"]
 
 [project.gui-scripts]
 visual-atlas-desktop = "visual_atlas.desktop:main"
