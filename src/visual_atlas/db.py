@@ -290,7 +290,10 @@ class Repository:
     def query_images(self, *, offset: int = 0, limit: int = 100, year: int | None = None,
                      year_from: int | None = None, year_to: int | None = None,
                      unknown_year: bool | None = None, source_id: int | None = None,
-                     q: str | None = None, sort: str = "date_desc") -> tuple[list[sqlite3.Row], int]:
+                     q: str | None = None, person_ids: Sequence[str] = (),
+                     person_mode: str = "and", face_model_hash: str | None = None,
+                     sort: str = "date_desc", use_mtime_fallback: bool = True
+                     ) -> tuple[list[sqlite3.Row], int]:
         where, args = ["status='available'"], []
         if year is not None:
             where.append("taken_year=?"); args.append(year)
@@ -307,8 +310,24 @@ class Repository:
         if q:
             esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("filename LIKE ? ESCAPE '\\'"); args.append(f"%{esc}%")
+        if person_ids:
+            ids = sorted(set(person_ids))
+            placeholders = ",".join("?" for _ in ids)
+            where.append(
+                f"""id IN (SELECT d.image_id FROM face_detections d
+                    JOIN face_scans s ON s.image_id=d.image_id
+                    JOIN images i ON i.id=s.image_id
+                    WHERE d.state='assigned' AND i.status='available'
+                      AND i.sha256=s.image_sha AND s.model_hash=?
+                      AND d.person_id IN ({placeholders})
+                    GROUP BY d.image_id HAVING COUNT(DISTINCT d.person_id) >= ?)"""
+            )
+            args.extend([face_model_hash, *ids, len(ids) if person_mode == "and" else 1])
         clause = " AND ".join(where)
-        creation_date = "COALESCE(datetime(taken_at), datetime(mtime_ns / 1000000000.0, 'unixepoch'))"
+        creation_date = (
+            "COALESCE(datetime(taken_at), datetime(mtime_ns / 1000000000.0, 'unixepoch'))"
+            if use_mtime_fallback else "datetime(taken_at)"
+        )
         sort_columns = {
             "date_asc": f"({creation_date}) IS NULL, {creation_date} ASC",
             "date_desc": f"({creation_date}) IS NULL, {creation_date} DESC",
@@ -327,6 +346,18 @@ class Repository:
                 LIMIT ? OFFSET ?""",
             [*args, limit, offset]).fetchall()
         return rows, total
+
+    def confirmed_person_ids(self, model_hash: str) -> dict[int, set[str]]:
+        rows = self.db.conn().execute(
+            """SELECT DISTINCT d.image_id, d.person_id FROM face_detections d
+               JOIN face_scans s ON s.image_id=d.image_id
+               JOIN images i ON i.id=s.image_id
+               WHERE d.state='assigned' AND i.status='available'
+                 AND i.sha256=s.image_sha AND s.model_hash=?""", (model_hash,))
+        result: dict[int, set[str]] = {}
+        for row in rows:
+            result.setdefault(row["image_id"], set()).add(row["person_id"])
+        return result
 
     def year_histogram(self) -> tuple[list[tuple[int, int]], int]:
         c = self.db.conn()
@@ -437,6 +468,11 @@ class Repository:
             "SELECT fingerprint, clusters_json, computed_at FROM cluster_layouts WHERE model_id=?",
             (model_id,),
         ).fetchone()
+
+    def clear_cluster_layouts(self) -> None:
+        with self.db.tx() as c:
+            c.execute("DELETE FROM cluster_points")
+            c.execute("DELETE FROM cluster_layouts")
 
     def store_cluster_layout(self, model_id: str, fingerprint: str, clusters: list[dict],
                              points: dict[int, tuple[str | None, float | None, float | None, bool]],

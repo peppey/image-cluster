@@ -17,6 +17,7 @@ ohne Dialog kann der Pfad manuell eingegeben werden).
 python -m venv .venv && source .venv/bin/activate
 pip install -e .                 # Basis (mit einfachem Farb-Fallback-Modell)
 pip install -e '.[clip]'         # + CLIP/SigLIP (torch + open_clip) für semantische Embeddings
+pip install -e '.[faces]'        # optional: lokale Gesichtserkennung mit OpenCV
 ```
 
 Nur CPU, spart Platz: vorab `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
@@ -74,6 +75,43 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
   Bildpunkte als Level-of-Detail. Beim Farb-Fallback wird ausdrücklich keine semantische Karte gezeigt.
 * **Einstellungen:** Speicherort ändern (Kopieren mit Verifikation oder Verknüpfen), Speicherplatz, Modell,
   Gerät, Batchgröße, gezieltes Neu-Erstellen der Embeddings und optionales LAN-Passwort.
+
+## Optionale Personen
+
+Die Gesichtserkennung ist standardmäßig ausgeschaltet und ersetzt weder CLIP noch die semantische Suche.
+Für die optionale Funktion werden das Extra `faces` und zwei **lokal vorhandene** ONNX-Dateien für YuNet
+und SFace benötigt. Visual Atlas liefert keine Gesichtsmodellgewichte mit und lädt keine herunter. Die Dateien
+müssen ausdrücklich in den lokalen Einstellungen gewählt und die Erkennung aktiviert werden; anschließend
+werden Bilder bei der Synchronisation lokal verarbeitet.
+Der Datenordner muss unter Unix dem aktuellen Benutzer gehören und für andere Benutzer gesperrt sein;
+vorhandene Rechte werden nicht automatisch geändert. Unter Windows ist die Funktion derzeit nicht
+verfügbar, da die Zugriffsrechte dort noch nicht geprüft werden können.
+
+Für selbst beschaffte Gewichte sind Herkunft, Integrität, Lizenz und gegebenenfalls kommerzielle Nutzbarkeit
+vorher selbst zu prüfen. Dieses Projekt kann keine Lizenz oder kommerzielle Nutzbarkeit beliebiger Dateien
+zusichern; nicht-kommerzielle InsightFace-Gewichte sind hierfür nicht vorgesehen.
+
+Gesichter können übersehen oder verwechselt werden. Ähnlichkeitsvorschläge sind nicht kalibriert und keine
+Identitätsfeststellung; Personen werden erst durch die Nutzerin oder den Nutzer bestätigt und benannt.
+Unbekannte Gesichter erhalten keine gemeinsame künstliche Identität. Die Verwaltung bleibt auf dem Host.
+Für die optionale Personenähnlichkeit zählen nur bestätigte Zuordnungen; ohne sichere Personeninformation
+bleibt die Bildähnlichkeit semantisch.
+Bei aktiviertem Personengewicht ist die Clusteransicht im LAN gesperrt; ohne Personengewicht bleibt sie
+nach der bestehenden Anmeldung verfügbar.
+
+Der separate Index enthält sensible biometrische Merkmale und Namen, aber keine gespeicherten Gesichtsausschnitte.
+Er bleibt lokal; Bilder und Gesichtsvektoren werden nicht an einen Dienst übertragen. Schützen Sie den
+Datenordner einschließlich Datenbank, WAL-Dateien, Backups und früherer Speicherortkopien durch geeignete
+Zugriffsrechte und gegebenenfalls Datenträgerverschlüsselung. Personen und Index können gelöscht werden;
+Originalbilder bleiben unverändert. Eine Datenbanklöschung garantiert keine forensische Löschung aus
+Dateisystem, WAL oder Backups; alte Kopien müssen separat entfernt werden.
+Als fehlend markierte Bilder und ihre Gesichtsdaten bleiben für eine spätere Wiederherstellung erhalten.
+Beim Entfernen einer Quelle werden ihre Gesichtsindexeinträge entfernt; eigenständig angelegte Personen
+bleiben bestehen und können separat gelöscht werden. Nach erneuter Indexierung können gelöschte Gesichter
+wieder erkannt werden.
+In dieser Umgebung wurden keine echten Modellgewichte getestet; die synthetischen Tests belegen keine
+Erkennungsqualität oder Fehlerraten für reale Personen. Für die Gesichtsanalyse sind einzelne Dateien
+auf 128 MiB und 40 Millionen Pixel begrenzt.
 
 ## Smartphone im selben Heimnetz (optional)
 

@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import json
+import threading
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from fastapi.responses import JSONResponse, RedirectResponse
+
+from conftest import make_image
+from visual_atlas.api import create_app
+from visual_atlas.app import AppContext
+from visual_atlas.auth import hash_password
+from visual_atlas.config import ConfigStore
+from visual_atlas.faces import Detection
+
+
+class SyntheticBackend:
+    model_hash = "synthetic-v1"
+
+    def __init__(self, *args):
+        pass
+
+    def analyze(self, image):
+        return [Detection((1, 2, 8, 9), 0.99, 0.9, np.array([1.0, 0.0]))]
+
+
+@pytest.fixture
+def face_client(ctx, tmp_path, monkeypatch):
+    monkeypatch.setattr("visual_atlas.faces.YuNetSFace", SyntheticBackend)
+    ctx.s.root.chmod(0o700)
+    client = TestClient(create_app(ctx))
+    result = client.put("/api/faces/settings", json={
+        "enabled": True, "yunet_path": str(tmp_path / "yunet.onnx"),
+        "sface_path": str(tmp_path / "sface.onnx"),
+    })
+    assert result.status_code == 200, result.text
+    return client
+
+
+def test_scan_review_filter_delete_and_restart(face_client, ctx, photos, tmp_path):
+    make_image(photos / "one.jpg")
+    make_image(photos / "two.jpg", color=(10, 90, 90))
+    ctx.add_source(str(photos))
+    assert face_client.post("/api/sync", json={}).status_code == 200
+    ctx.s.sync.wait(30)
+    assert ctx.s.sync.job.state == "completed"
+    page = face_client.get("/api/faces/images?limit=1").json()
+    assert page["total"] == 2 and len(page["items"]) == 1
+    assert face_client.get("/api/faces/images?limit=1&offset=1").json()["total"] == 2
+    images = face_client.get("/api/images").json()["items"]
+    first, second = [item["id"] for item in images]
+    face = face_client.get(f"/api/images/{first}/faces").json()["faces"][0]
+    assert set(face) == {"id", "image_id", "box", "confidence", "quality",
+                         "uncertainty", "state", "person_id"}
+    assert face["box"] == [1, 2, 8, 9]
+    person = face_client.post("/api/people", json={"name": "  A  "}).json()
+    other = face_client.post("/api/people", json={"name": "B"}).json()
+    assert person["name"] == "A"
+    assert face_client.put(f"/api/faces/{face['id']}/assignment",
+                           json={"person_id": person["id"]}).json() == {"ok": True}
+    params = [("person_id", person["id"]), ("person_id", other["id"])]
+    assert face_client.get("/api/images", params=params + [("person_mode", "and")]).json()["total"] == 0
+    assert face_client.get("/api/images", params=params + [("person_mode", "or")]).json()["total"] == 1
+    assert face_client.get("/api/images", params={"person_id": person["id"], "q": "none"}).json()["total"] == 0
+    assert face_client.get("/api/images", params=[("person_id", "a")] * 101).status_code == 400
+    assert face_client.post(f"/api/faces/{face['id']}/unknown").status_code == 200
+    assert face_client.get("/api/images", params={"person_id": person["id"]}).json()["total"] == 0
+    assert face_client.put(f"/api/faces/{face['id']}/assignment",
+                           json={"person_id": person["id"]}).status_code == 200
+    assert face_client.post(f"/api/people/{person['id']}/merge",
+                            json={"target_id": other["id"]}).status_code == 200
+    assert face_client.get("/api/images", params={"person_id": other["id"]}).json()["total"] == 1
+    assert face_client.patch(f"/api/people/{other['id']}", json={"name": "C"}).status_code == 200
+    assert face_client.get(f"/api/people/{other['id']}/faces").json()["faces"][0]["id"] == face["id"]
+
+    ctx.close()
+    restarted = AppContext(ConfigStore(tmp_path / "cfg"))
+    try:
+        client = TestClient(create_app(restarted))
+        assert client.get("/api/images", params={"person_id": other["id"]}).json()["total"] == 1
+        assert client.get("/api/people").status_code == 200
+        assert client.get("/api/images", params={"person_id": other["id"]}).json()["total"] == 1
+        assert client.delete("/api/faces/index").json() == {"ok": True, "enabled": False}
+        assert client.get("/api/faces/settings").json()["enabled"] is False
+        assert client.post("/api/sync", json={}).status_code == 200
+        restarted.s.sync.wait(30)
+        assert restarted.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 0
+        assert (photos / "one.jpg").exists() and (photos / "two.jpg").exists()
+    finally:
+        restarted.close()
+
+
+def test_disabled_does_not_load_models(ctx, monkeypatch):
+    client = TestClient(create_app(ctx))
+    def forbidden(*args):
+        pytest.fail("Modelle dürfen nicht geladen werden")
+    monkeypatch.setattr(ctx.s, "face_store", forbidden)
+    assert client.get("/api/images?person_id=x").status_code == 409
+    assert client.post("/api/clusters/recalculate", json={"person_weight": 0.5}).status_code == 409
+    assert client.delete("/api/faces/index").status_code == 200
+
+
+def test_missing_models_are_sanitized_and_lan_does_not_load(ctx, tmp_path, monkeypatch):
+    ctx.s.root.chmod(0o700)
+    ctx.config.face_enabled = True
+    ctx.config.face_yunet_path = str(tmp_path / "secret-yunet")
+    ctx.config.face_sface_path = str(tmp_path / "secret-sface")
+    ctx.config.cluster_person_weight = 0.5
+    class BrokenBackend:
+        def __init__(self, *args):
+            raise RuntimeError(f"Sensitive path {tmp_path}")
+    monkeypatch.setattr("visual_atlas.faces.YuNetSFace", BrokenBackend)
+    client = TestClient(create_app(ctx))
+    for path in ("/api/images?person_id=x", "/api/clusters"):
+        result = client.get(path)
+        assert result.status_code == 400
+        assert "Modelle" in result.json()["error"]["message"]
+        assert str(tmp_path) not in result.text
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                        base_url="https://atlas.test")
+    assert remote.post("/api/login", json={"password": "correct horse battery"},
+                       headers={"origin": "https://atlas.test"}).status_code == 200
+    def forbidden(*args):
+        pytest.fail("LAN darf keine Modelle laden")
+    monkeypatch.setattr(ctx.s, "face_store", forbidden)
+    assert remote.get("/api/images?person_id=x").status_code == 403
+    assert remote.get("/api/clusters").status_code == 403
+
+
+def test_lan_rejected_even_with_session(face_client, ctx):
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                        base_url="https://atlas.test")
+    headers = {"origin": "https://atlas.test"}
+    assert remote.post("/api/login", json={"password": "correct horse battery"}, headers=headers).status_code == 200
+    for path in ("/api/faces/settings", "/api/faces/images", "/api/people",
+                 "/api/images/1/faces", "/api/images/1/faces/", "/api/images?person_id=x"):
+        assert remote.get(path).status_code == 403
+    assert remote.delete("/api/faces/index", headers=headers).status_code == 403
+
+
+def test_private_directory_required_without_chmod(ctx, tmp_path, monkeypatch):
+    monkeypatch.setattr("visual_atlas.faces.YuNetSFace", SyntheticBackend)
+    ctx.s.root.chmod(0o755)
+    client = TestClient(create_app(ctx))
+    result = client.put("/api/faces/settings", json={
+        "enabled": True, "yunet_path": str(tmp_path / "a"), "sface_path": str(tmp_path / "b")})
+    assert result.status_code == 400
+    assert str(tmp_path) not in result.text
+    assert "Gruppen-" in result.json()["error"]["message"]
+    assert ctx.s.root.stat().st_mode & 0o777 == 0o755
+    assert ctx.config.face_enabled is False
+
+
+def test_non_boolean_opt_in_is_rejected(tmp_path):
+    directory = tmp_path / "cfg"
+    directory.mkdir()
+    (directory / "config.json").write_text(json.dumps({"face_enabled": "true"}), encoding="utf-8")
+    assert ConfigStore(directory).config.face_enabled is False
+
+
+def test_scanned_image_with_no_faces_is_listed(face_client, ctx, photos, monkeypatch):
+    monkeypatch.setattr(ctx.s._face_store.backend, "analyze", lambda image: [])
+    make_image(photos / "empty.jpg")
+    ctx.add_source(str(photos))
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    data = face_client.get("/api/faces/images").json()
+    assert data["total"] == 1
+    assert data["items"][0]["face_count"] == 0
+    assert data["items"][0]["unreviewed_count"] == 0
+
+
+def test_sync_failure_is_sanitized_and_management_locked(face_client, ctx, photos, monkeypatch, caplog):
+    entered, release = threading.Event(), threading.Event()
+    def fail(image):
+        entered.set()
+        assert release.wait(10)
+        raise RuntimeError(f"private path {photos}")
+    monkeypatch.setattr(ctx.s._face_store.backend, "analyze", fail)
+    make_image(photos / "one.jpg")
+    ctx.add_source(str(photos))
+    face_client.post("/api/sync", json={})
+    try:
+        assert entered.wait(10)
+        assert face_client.delete("/api/faces/index").status_code == 409
+    finally:
+        release.set()
+        ctx.s.sync.wait(30)
+    assert ctx.s.sync.job.state == "failed"
+    assert ctx.s.sync.job.message == "Gesichtsindexierung fehlgeschlagen."
+    assert str(photos) not in caplog.text
+
+
+@pytest.mark.parametrize("operation", ["disable", "delete"])
+def test_weight_restart_and_reset(face_client, ctx, photos, tmp_path, operation):
+    for index in range(6):
+        make_image(photos / f"{index}.jpg", color=(index * 30, 40, 50))
+    ctx.add_source(str(photos))
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    ids = [row["id"] for row in ctx.s.repo.query_images(limit=20)[0]]
+    face = face_client.get(f"/api/images/{ids[0]}/faces").json()["faces"][0]
+    person = face_client.post("/api/people", json={"name": "A"}).json()["id"]
+    face_client.put(f"/api/faces/{face['id']}/assignment", json={"person_id": person})
+    model_id = "open_clip:test:fixture"
+    ctx.config.model = model_id
+    ctx.s.repo.upsert_model(model_id, "Fixture", "1", "open_clip", 4)
+    vectors = np.tile(np.array([[1, 0, 0, 0]], dtype=np.float32), (len(ids), 1))
+    ctx.s.repo.store_embeddings(model_id, ids, vectors)
+    result = face_client.post("/api/clusters/recalculate", json={"person_weight": 0.5})
+    assert result.status_code == 200 and result.json()["person_weight"] == 0.5
+    original = ctx.s.db.conn().execute("SELECT fingerprint FROM cluster_layouts").fetchone()[0]
+    face_client.post(f"/api/faces/{face['id']}/unknown")
+    assert face_client.get("/api/clusters").status_code == 200
+    changed = ctx.s.db.conn().execute("SELECT fingerprint FROM cluster_layouts").fetchone()[0]
+    assert changed != original
+    ctx.close()
+    restarted = AppContext(ConfigStore(tmp_path / "cfg"))
+    try:
+        client = TestClient(create_app(restarted))
+        assert client.get("/api/clusters").json()["person_weight"] == 0.5
+        restarted.config.lan_password_hash = hash_password("correct horse battery")
+        remote = TestClient(create_app(restarted, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                            base_url="https://atlas.test")
+        assert remote.post("/api/login", json={"password": "correct horse battery"},
+                           headers={"origin": "https://atlas.test"}).status_code == 200
+        assert remote.get("/api/clusters").status_code == 403
+        assert remote.get("/api/clusters/arbitrary/images").status_code == 403
+        if operation == "disable":
+            response = client.put("/api/faces/settings", json={
+                "enabled": False, "yunet_path": None, "sface_path": None})
+        else:
+            response = client.delete("/api/faces/index")
+        assert response.status_code == 200
+        assert restarted.config.cluster_person_weight == 0
+        assert restarted.s.db.conn().execute("SELECT COUNT(*) FROM cluster_points").fetchone()[0] == 0
+        assert client.get("/api/clusters").json()["person_weight"] == 0
+        assert remote.get("/api/clusters").status_code == 200
+    finally:
+        restarted.close()
+
+
+def test_cancel_between_images_and_resume(face_client, ctx, photos, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    backend = ctx.s._face_store.backend
+    original = backend.analyze
+    def wait_once(image):
+        entered.set()
+        assert release.wait(10)
+        return original(image)
+    monkeypatch.setattr(backend, "analyze", wait_once)
+    make_image(photos / "a.jpg")
+    make_image(photos / "b.jpg")
+    ctx.add_source(str(photos))
+    face_client.post("/api/sync", json={})
+    try:
+        assert entered.wait(10)
+        assert face_client.post("/api/sync/cancel").status_code == 200
+    finally:
+        release.set()
+        ctx.s.sync.wait(30)
+    assert ctx.s.sync.job.state == "cancelled"
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 1
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    assert ctx.s.sync.job.state == "completed"
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 2
+
+
+def test_consistency_while_disabled(face_client, ctx, photos):
+    path = make_image(photos / "one.jpg")
+    source_id = ctx.add_source(str(photos))
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 1
+    face_client.put("/api/faces/settings", json={"enabled": False})
+    make_image(path, color=(4, 5, 6), size=(55, 55))
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 0
+    assert face_client.delete(f"/api/sources/{source_id}").status_code == 200
+    assert path.exists()
+
+
+def test_permissions_are_rechecked_without_loading_models(face_client, ctx):
+    ctx.s.root.chmod(0o755)
+    try:
+        result = face_client.get("/api/images?person_id=x")
+        assert result.status_code == 400
+        assert "Gruppen-" in result.json()["error"]["message"]
+        assert face_client.get("/api/people").status_code == 400
+    finally:
+        ctx.s.root.chmod(0o700)
+
+
+def test_face_metadata_responses_are_not_cacheable(face_client, ctx, photos):
+    make_image(photos / "synthetic.jpg")
+    ctx.add_source(str(photos))
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    image_id = face_client.get("/api/images").json()["items"][0]["id"]
+    face = face_client.get(f"/api/images/{image_id}/faces").json()["faces"][0]
+    person = face_client.post("/api/people", json={"name": "Synthetic"}).json()
+    face_client.put(f"/api/faces/{face['id']}/assignment", json={"person_id": person["id"]})
+    for path in ("/api/faces/settings", "/api/faces/images", "/api/people",
+                 f"/api/images/{image_id}/faces", f"/api/people/{person['id']}/faces",
+                 f"/api/faces/{face['id']}/suggestion"):
+        response = face_client.get(path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+    assert face_client.get(f"/api/images/{image_id}/thumbnail").headers["cache-control"] == (
+        "private, max-age=31536000, immutable")
+
+
+@pytest.mark.parametrize(("method", "path", "kwargs", "status"), [
+    ("get", "/api/faces/settings", {"headers": {"Host": "evil.example"}}, 403),
+    ("get", "/api/faces/settings", {"headers": {"Origin": "https://evil.example"}}, 403),
+    ("get", "/api/faces/images?limit=0", {}, 422),
+    ("put", "/api/faces/settings", {"json": {}}, 422),
+    ("get", "/api/faces/not-a-route", {}, 404),
+    ("post", "/api/images/1/faces", {}, 405),
+    ("get", "/api/images/1/faces/", {"follow_redirects": False}, 404),
+    ("get", "/api/people", {}, 409),
+])
+def test_face_error_and_redirect_responses_are_not_cacheable(ctx, method, path, kwargs, status):
+    client = TestClient(create_app(ctx))
+    response = getattr(client, method)(path, **kwargs)
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_face_lan_denials_are_not_cacheable(ctx):
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                        base_url="https://atlas.test")
+    for path in ("/api/faces/settings", "/api/people", "/api/images/1/faces"):
+        response = remote.get(path)
+        assert response.status_code == 403
+        assert response.headers["cache-control"] == "no-store"
+
+
+def test_face_server_error_and_existing_cache_header_are_overridden(ctx):
+    app = create_app(ctx)
+
+    @app.get("/api/faces/test-error")
+    def server_error():
+        raise RuntimeError("synthetic error")
+
+    @app.get("/api/people/test-cache")
+    def cached_response():
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "public, max-age=3600"})
+
+    @app.get("/api/faces/test-redirect")
+    def redirect_response():
+        return RedirectResponse("/api/faces/settings", status_code=307)
+
+    # Die Test-Routen müssen vor dem Root-Static-Mount stehen.
+    app.router.routes.insert(0, app.router.routes.pop())
+    app.router.routes.insert(0, app.router.routes.pop())
+    app.router.routes.insert(0, app.router.routes.pop())
+    client = TestClient(app, raise_server_exceptions=False)
+    failure = client.get("/api/faces/test-error")
+    assert failure.status_code == 500
+    assert failure.headers["cache-control"] == "no-store"
+    cached = client.get("/api/people/test-cache")
+    assert cached.status_code == 200
+    assert cached.headers["cache-control"] == "no-store"
+    redirect = client.get("/api/faces/test-redirect", follow_redirects=False)
+    assert redirect.status_code == 307
+    assert redirect.headers["cache-control"] == "no-store"

@@ -117,7 +117,8 @@ def test_errors_are_readable_json(client):
     assert client.get("/api/images/999").status_code == 404
 
 
-def test_color_fallback_is_not_reported_as_semantic_clustering(client):
+def test_color_fallback_is_not_reported_as_semantic_clustering(client, ctx):
+    ctx.config.model = "builtin-color"
     result = client.get("/api/clusters").json()
     assert result["semantic"] is False
     assert "keine semantische Clusterung" in result["reason"]

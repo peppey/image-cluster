@@ -7,6 +7,11 @@ const fmtTime = s => s ? new Date(s + "Z").toLocaleString("de-DE") : "noch nie";
 
 async function api(path, opts = {}) {
   const o = { method: opts.method || "GET", headers: {} };
+  const personImages = /^\/images\/?\?/.test(path) &&
+    new URLSearchParams(path.slice(path.indexOf("?") + 1).split("#", 1)[0]).has("person_id");
+  if (/^\/(?:faces|people)(?:\/|\?|$)/.test(path) || /^\/images\/[^/?]+\/faces(?:\?|$)/.test(path) || personImages) {
+    o.cache = "no-store";
+  }
   if (opts.body !== undefined) { o.body = JSON.stringify(opts.body); o.headers["Content-Type"] = "application/json"; }
   let r;
   try { r = await fetch("/api" + path, o); } catch { throw new Error("Server nicht erreichbar."); }
@@ -20,6 +25,61 @@ function toast(msg, isErr = false) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = "", isErr ? 8000 : 3500);
 }
 const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
+
+const canManageFaces = () => sessionInfo.admin && sessionInfo.local;
+const faceNotice = `<p class="small muted face-notice">Gesichtserkennung ist freiwillig und standardmäßig aus.
+  Gesichtsdaten sind sensibel und werden ausschließlich lokal verarbeitet. Vorschläge sind unsicher,
+  keine festgestellten Identitäten; bitte prüfen und bestätigen oder unbekannt lassen.
+  Originalbilder bleiben unverändert. Es werden keine Rohvektoren angezeigt.</p>`;
+function personOptions(persons, selected = "") {
+  return persons.map(p => `<option value="${esc(p.id)}" ${String(p.id) === String(selected) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("");
+}
+function personFilterHtml(persons, filter, prefix) {
+  if (!persons.length) return "";
+  return `<fieldset class="person-filter"><legend>Bestätigte Personen · über alle Cluster hinweg</legend>
+    <label for="${prefix}-persons">Personen (Mehrfachauswahl)</label>
+    <select id="${prefix}-persons" multiple aria-label="Personen für Bildfilter">${persons.map(p =>
+      `<option value="${esc(p.id)}" ${filter.personIds.includes(String(p.id)) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("")}</select>
+    <label>Verknüpfung <select id="${prefix}-person-mode">
+      <option value="and" ${filter.personMode === "and" ? "selected" : ""}>AND · alle Personen</option>
+      <option value="or" ${filter.personMode === "or" ? "selected" : ""}>OR · mindestens eine</option>
+    </select></label><button class="secondary" id="${prefix}-person-clear">Personenfilter löschen</button>
+    <span class="small muted">Nur bestätigte Zuordnungen zählen, keine automatischen Vorschläge.</span></fieldset>`;
+}
+function bindPersonFilter(root, filter, prefix, reload) {
+  const select = $(`#${prefix}-persons`, root);
+  if (!select) return;
+  select.onchange = () => { filter.personIds = Array.from(select.selectedOptions, o => o.value); reload(); };
+  $(`#${prefix}-person-mode`, root).onchange = e => { filter.personMode = e.target.value; reload(); };
+  $(`#${prefix}-person-clear`, root).onclick = () => {
+    filter.personIds = [];
+    Array.from(select.options).forEach(o => { o.selected = false; });
+    reload();
+  };
+}
+function appendPersonFilter(params, filter) {
+  filter.personIds.forEach(id => params.append("person_id", id));
+  if (filter.personIds.length) params.set("person_mode", filter.personMode);
+}
+async function faceContext() {
+  if (!canManageFaces()) return { available: false, enabled: false, people: [] };
+  try {
+    const settings = await api("/faces/settings");
+    const people = settings.enabled ? (await api("/people")).people : [];
+    return { available: true, ...settings, people };
+  } catch (e) {
+    return { available: false, enabled: false, people: [], error: e.message };
+  }
+}
+const faceStateName = state => ({ confirmed: "Bestätigt", unknown: "Unbekannt", unreviewed: "Ungeprüft" }[state] || "Ungeprüft");
+function faceCrop(face, image) {
+  const box = face.box?.map(Number), width = Number(image.width), height = Number(image.height);
+  if (!box || box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0 || !(width > 0 && height > 0)) return "";
+  const scale = 96 / Math.max(box[2], box[3]);
+  return `<div class="face-crop" aria-label="Gesichtsausschnitt"><img alt="Gesichtsausschnitt"
+    src="/api/images/${encodeURIComponent(image.id)}/preview"
+    style="width:${width * scale}px;height:${height * scale}px;left:${-box[0] * scale}px;top:${-box[1] * scale}px"></div>`;
+}
 
 async function pickFolder(title) {
   try { return (await api("/dialog/folder?title=" + encodeURIComponent(title), { method: "POST" })).path; }
@@ -74,6 +134,96 @@ async function startSync(ids, render, onDone) {
 
 // ---------- Views ----------
 const views = {};
+
+views.persons = async (el) => {
+  if (!canManageFaces()) { el.textContent = "Personenverwaltung ist nur lokal auf dem Host verfügbar."; return; }
+  const context = await faceContext();
+  el.innerHTML = `<h1>Personen und Gesichtskorrektur</h1>${faceNotice}`;
+  if (!context.available || !context.enabled) {
+    el.insertAdjacentHTML("beforeend", `<div class="panel"><p>${esc(context.error || "Gesichtserkennung ist ausgeschaltet.")}</p>
+      <a href="#settings">Lokale Gesichtseinstellungen öffnen</a></div>`);
+    return;
+  }
+  const people = context.people;
+  el.insertAdjacentHTML("beforeend", `<div class="panel"><form id="person-add" class="row">
+    <label class="grow">Neue Person <input id="person-name" type="text" required maxlength="200" autocomplete="off"></label>
+    <button>Person anlegen</button></form></div>
+    <div class="person-cards">${people.map(p => `<section class="person-card" data-person="${esc(p.id)}">
+      <h2>${esc(p.name)}</h2><label>Name <input type="text" class="person-name" value="${esc(p.name)}" maxlength="200"></label>
+      <div class="face-actions"><button data-person-action="rename">Umbenennen</button>
+      <button class="secondary" data-person-action="images">Bilder anzeigen</button></div>
+      <div class="face-actions"><label>Zusammenführen mit <select class="person-target">
+        <option value="">Zielperson wählen</option>${personOptions(people.filter(other => other.id !== p.id))}</select></label>
+        <button class="secondary" data-person-action="merge" ${people.length < 2 ? "disabled" : ""}>Zusammenführen</button>
+        <button class="danger" data-person-action="delete">Person löschen</button></div></section>`).join("") ||
+      `<div class="panel muted">Noch keine Personen. Namen erst nach eigener Prüfung zuordnen.</div>`}</div>
+    <h2>Indexierte Bilder zur Prüfung</h2><p class="small muted">Nach Aktivierung werden Gesichter bei der nächsten
+      <a href="#dashboard">Synchronisation</a> lokal indexiert. Jedes Bild kann mehrere Gesichter enthalten.</p>
+    <div class="grid" id="face-image-grid"></div><div class="row"><span id="face-image-count" class="muted"></span>
+      <button class="secondary" id="face-image-more">Weitere Bilder laden</button></div>`);
+  $("#person-add").onsubmit = guard(async e => {
+    e.preventDefault();
+    const name = $("#person-name").value.trim();
+    if (!name) return toast("Bitte einen Namen eingeben.", true);
+    await api("/people", { method: "POST", body: { name } });
+    toast("Person angelegt."); await views.persons(el);
+  });
+  el.onclick = guard(async e => {
+    const button = e.target.closest("[data-person-action]");
+    if (!button || button.disabled) return;
+    const card = button.closest("[data-person]"), id = card.dataset.person;
+    const person = people.find(p => String(p.id) === id);
+    if (!person) return;
+    const action = button.dataset.personAction;
+    if (action === "images") {
+      imagePersonFilter.personIds = [id]; imagePersonFilter.personMode = "and";
+      location.hash = "#images"; return;
+    }
+    if (action === "rename") {
+      const name = $(".person-name", card).value.trim();
+      if (!name) return toast("Bitte einen Namen eingeben.", true);
+      await api("/people/" + encodeURIComponent(id), { method: "PATCH", body: { name } });
+    } else if (action === "merge") {
+      const target_id = $(".person-target", card).value;
+      if (!target_id) return toast("Bitte eine Zielperson auswählen.", true);
+      const target = people.find(p => String(p.id) === target_id);
+      if (!confirm(`„${person.name}“ mit „${target?.name}“ zusammenführen?\nAlle bestätigten Zuordnungen werden übertragen. Dies ist nicht rückgängig zu machen.`)) return;
+      await api(`/people/${encodeURIComponent(id)}/merge`, { method: "POST", body: { target_id } });
+    } else if (action === "delete") {
+      if (!confirm(`Person „${person.name}“ löschen?\nZugehörige Gesichtsdetektionen und Vektoren werden gelöscht; andere Gesichter bleiben erhalten. Originalbilder bleiben erhalten. Eine spätere Neuindexierung kann diese Gesichter erneut erkennen.`)) return;
+      await api("/people/" + encodeURIComponent(id), { method: "DELETE" });
+    } else return;
+    toast("Personenverwaltung aktualisiert."); await views.persons(el);
+  });
+  let offset = 0, loading = false, entries = [];
+  const load = guard(async () => {
+    if (loading) return;
+    loading = true; $("#face-image-more").disabled = true;
+    try {
+      const result = await api(`/faces/images?offset=${offset}&limit=60`);
+      const base = entries.length;
+      entries.push(...result.items); offset += result.items.length;
+      $("#face-image-grid").insertAdjacentHTML("beforeend", result.items.map((item, n) =>
+        `<button class="tile face-image" data-face-image="${base + n}" aria-label="Bild ${esc(item.image_id)}, ${esc(item.unreviewed_count)} ungeprüfte Gesichter">
+        <div class="thumb"><img alt="" loading="lazy" src="/api/images/${encodeURIComponent(item.image_id)}/thumbnail"></div>
+        <div class="meta">Bild ${esc(item.image_id)} · ${esc(item.face_count)} Gesichter<br>
+        <span class="small muted">${esc(item.unreviewed_count)} ungeprüft</span></div></button>`).join(""));
+      $("#face-image-count").textContent = `${result.total} indexierte Bilder`;
+      $("#face-image-more").hidden = offset >= result.total;
+      if (!result.total) $("#face-image-grid").innerHTML = `<div class="empty">Noch kein Gesichtsindex. Bitte zuerst synchronisieren.</div>`;
+    } finally { loading = false; $("#face-image-more").disabled = false; }
+  });
+  $("#face-image-more").onclick = load;
+  $("#face-image-grid").onclick = guard(async e => {
+    const button = e.target.closest("[data-face-image]");
+    if (!button) return;
+    const item = entries[Number(button.dataset.faceImage)];
+    const image = await api(`/images/${encodeURIComponent(item.image_id)}`);
+    openLightbox([image], 0);
+    await inspectFaces(image);
+  });
+  await load();
+};
 
 views.setup = async (el) => {
   el.innerHTML = `<div class="setup panel"><h1>Willkommen bei Visual Atlas</h1>
@@ -159,12 +309,14 @@ views.sources = async (el) => {
   await draw();
 };
 
+const imagePersonFilter = { personIds: [], personMode: "and" };
 views.images = async (el) => {
-  const yrs = await api("/years");
+  const [yrs, faces] = await Promise.all([api("/years"), faceContext()]);
+  if (!faces.enabled) imagePersonFilter.personIds = [];
   const sortOptions = ["date_desc", "date_asc", "added_desc", "added_asc"];
   const savedSort = localStorage.getItem("image-sort");
-  const F = { year: "", q: "", sort: sortOptions.includes(savedSort) ? savedSort : "date_desc" };
-  let offset = 0, total = 0, loading = false, items = [];
+  const F = { year: "", q: "", ...imagePersonFilter, sort: sortOptions.includes(savedSort) ? savedSort : "date_desc" };
+  let offset = 0, total = 0, loading = false, items = [], request = 0;
   const PAGE = 120;
   el.innerHTML = `<h1>Bilder</h1><div class="filters">
     <input type="text" id="q" placeholder="Dateiname suchen …" style="max-width:240px">
@@ -176,31 +328,43 @@ views.images = async (el) => {
       <option value="date_desc" ${F.sort === "date_desc" ? "selected" : ""}>Erstellungsdatum (absteigend)</option>
       <option value="added_desc" ${F.sort === "added_desc" ? "selected" : ""}>Zuletzt hinzugefügt</option>
       <option value="added_asc" ${F.sort === "added_asc" ? "selected" : ""}>Zuerst hinzugefügt</option></select></label>
-    <span class="small muted">Erstellungsdatum: EXIF-Aufnahmedatum, sonst Dateiänderungsdatum. Der Jahresfilter nutzt EXIF.</span>
-    <span class="muted" id="count"></span></div>
+    <span class="small muted">${sessionInfo.local
+      ? "Erstellungsdatum: EXIF-Aufnahmedatum, sonst Dateiänderungsdatum."
+      : "Erstellungsdatum: EXIF-Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
+    <span class="muted" id="count" aria-live="polite"></span>
+    ${personFilterHtml(faces.people, F, "image")}</div>
+    ${faces.error ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
     <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div>`;
   const grid = $("#grid");
   const load = async (reset) => {
-    if (loading) return; loading = true;
+    if (loading && !reset) return; loading = true;
+    const currentRequest = ++request;
     try {
       if (reset) { offset = 0; items = []; grid.innerHTML = ""; }
       const p = new URLSearchParams({ offset, limit: PAGE });
       if (F.year === "unknown") p.set("unknown_year", "true"); else if (F.year) p.set("year", F.year);
       if (F.q) p.set("q", F.q);
+      appendPersonFilter(p, F);
       p.set("sort", F.sort);
-      const r = await api("/images?" + p); total = r.total;
+      const r = await api("/images?" + p);
+      if (currentRequest !== request) return;
+      total = r.total;
       const base = items.length; items.push(...r.items); offset += r.items.length;
       grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
         <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${i.id}/thumbnail"></div>
         <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.creation_at || i.taken_at))}</div></div></div>`).join(""));
       $("#count").textContent = `${total} Bilder`;
       if (!total) grid.innerHTML = `<div class="empty" style="grid-column:1/-1">Keine Bilder gefunden.</div>`;
-    } catch (e) { toast(e.message, true); } finally { loading = false; }
+    } catch (e) { if (currentRequest === request) toast(e.message, true); } finally { if (currentRequest === request) loading = false; }
   };
   const io = new IntersectionObserver(es => { if (es[0].isIntersecting && offset < total) load(); }, { rootMargin: "800px" });
   io.observe($("#sentinel"));
   let t; $("#q").oninput = e => { clearTimeout(t); t = setTimeout(() => { F.q = e.target.value.trim(); load(true); }, 250); };
   $("#year").onchange = e => { F.year = e.target.value; load(true); };
+  bindPersonFilter(el, F, "image", () => {
+    imagePersonFilter.personIds = [...F.personIds]; imagePersonFilter.personMode = F.personMode;
+    load(true);
+  });
   $("#sort").onchange = e => {
     F.sort = e.target.value; localStorage.setItem("image-sort", F.sort); load(true);
   };
@@ -208,7 +372,7 @@ views.images = async (el) => {
     if (e.type === "keydown" && e.key !== "Enter") return;
     const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => offset < total ? load() : null);
   };
-  views.images.cleanup = () => io.disconnect();
+  views.images.cleanup = () => { io.disconnect(); clearTimeout(t); request++; };
   await load(true);
 };
 
@@ -266,6 +430,13 @@ views.clusters = async (el) => {
           <label class="small"><input id="cluster-diagnostics" type="checkbox" ${diagnosticsEnabled ? "checked" : ""}>
             Erweiterte lokale Diagnose</label>
         </div>` : ""}
+        ${canManageFaces() ? `<div class="clustering-weights"><label for="cluster-person-weight">Themen ↔ bestätigte Personen
+          <input id="cluster-person-weight" type="range" min="0" max="1" step="0.05" value="${Number(data.person_weight || 0)}">
+          <output id="cluster-weight-value">${Math.round((1 - Number(data.person_weight || 0)) * 100)}% Themen · ${Math.round(Number(data.person_weight || 0) * 100)}% Personen</output>
+          </label><button class="secondary" id="cluster-weight-save">Gewichtung anwenden</button>
+          <span class="small muted">Personenanteil nur nach Opt-in und Indexierung; nur bestätigte Zuordnungen.
+          Fehlende Gesichter sind keine negative Evidenz. Ein Regler mit komplementären Anteilen.</span>
+          <a href="#images">Personenfilter über alle Cluster in „Bilder“</a></div>` : ""}
         <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
           ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span></div>
       ${sessionInfo.admin ? `<section id="cluster-diagnostic-results"></section>` : ""}
@@ -283,6 +454,17 @@ views.clusters = async (el) => {
       <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Nicht zugeordnete Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
       <section id="cluster-detail"></section>`;
     $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
+    const personWeight = $("#cluster-person-weight");
+    if (personWeight) {
+      personWeight.oninput = () => {
+        const pct = Math.round(Number(personWeight.value) * 100);
+        $("#cluster-weight-value").textContent = `${100 - pct}% Themen · ${pct}% Personen`;
+      };
+      $("#cluster-weight-save").onclick = guard(async () => {
+        await api("/clusters/recalculate", { method: "POST", body: { person_weight: Number(personWeight.value) } });
+        toast("Themen-/Personengewichtung aktualisiert."); await loadMap(0);
+      });
+    }
     const threshold = $("#cluster-threshold"), assignmentMode = $("#cluster-assignment-mode");
     const manualThreshold = $("#cluster-manual-threshold");
     if (threshold && assignmentMode) {
@@ -523,11 +705,92 @@ views.clusters = async (el) => {
 };
 
 let lb = { items: [], i: 0 };
+let faceInspectionRequest = 0;
+function hideFaceInspector() {
+  faceInspectionRequest++;
+  $("#lb-faces").hidden = true; $("#lb-faces").innerHTML = "";
+  $("#lightbox").classList.remove("inspecting");
+}
+function closeLightbox() { hideFaceInspector(); $("#lightbox").hidden = true; }
+async function inspectFaces(image) {
+  if (!canManageFaces()) return;
+  const request = ++faceInspectionRequest, panel = $("#lb-faces");
+  panel.hidden = false; $("#lightbox").classList.add("inspecting");
+  panel.textContent = "Gesichter werden geladen …";
+  try {
+    const context = await faceContext();
+    if (request !== faceInspectionRequest) return;
+    if (!context.available || !context.enabled) {
+      panel.innerHTML = `<h2>Gesichtskorrektur</h2><p>${esc(context.error || "Gesichtserkennung ist ausgeschaltet.")}</p>
+        <p class="small muted">Opt-in und explizite lokale Modellpfade unter Einstellungen erforderlich.</p>
+        <button class="secondary" id="face-inspector-close">Schließen</button>`;
+      $("#face-inspector-close").onclick = hideFaceInspector;
+      return;
+    }
+    const result = await api(`/images/${encodeURIComponent(image.id)}/faces`);
+    const suggestions = await Promise.all(result.faces.map(async face => {
+      if (face.state !== "unreviewed") return null;
+      try { return (await api(`/faces/${encodeURIComponent(face.id)}/suggestion`)).suggestion; }
+      catch (e) { return { error: e.message }; }
+    }));
+    if (request !== faceInspectionRequest) return;
+    panel.innerHTML = `<div class="row"><h2 class="grow">Gesichtskorrektur</h2>
+      <button class="secondary" id="face-inspector-close">Schließen</button></div>${faceNotice}
+      ${result.faces.map((face, n) => {
+        const suggestion = suggestions[n], suggested = context.people.find(p => p.id === suggestion?.person_id);
+        const assigned = context.people.find(p => p.id === face.person_id);
+        return `<section class="person-card" data-face="${esc(face.id)}"><h2>Gesicht ${n + 1} · ${esc(faceStateName(face.state))}</h2>
+          ${faceCrop(face, image)}
+          <p>${assigned ? `Person: ${esc(assigned.name)}` : "Keine bestätigte Person"}</p>
+          <p class="small muted">Erkennungsqualität: ${Number.isFinite(face.quality) ? Number(face.quality).toFixed(2) : "unbekannt"} ·
+            Unsicherheit: ${Number.isFinite(face.uncertainty) ? Number(face.uncertainty).toFixed(2) : "unbekannt"}</p>
+          ${suggested ? `<p class="face-notice">Unsicherer Vorschlag: <b>${esc(suggested.name)}</b><br>
+            <span class="small muted">Ähnlichkeit ${Number.isFinite(suggestion.similarity) ? Number(suggestion.similarity).toFixed(2) : "unbekannt"} – keine Identitätswahrscheinlichkeit.</span></p>
+            <button data-face-action="confirm" data-suggested="${esc(suggested.id)}">Vorschlag bestätigen</button>` :
+            `<p class="small muted">${esc(suggestion?.error ? "Vorschlag nicht verfügbar: " + suggestion.error : "Kein eindeutiger Vorschlag.")}</p>`}
+          <div class="face-actions"><select class="face-person" aria-label="Person für Gesicht ${n + 1}">
+            <option value="">Person wählen</option>${personOptions(context.people, face.person_id)}</select>
+            <button data-face-action="assign">Zuordnen</button><button class="secondary" data-face-action="unknown">Unbekannt lassen</button></div>
+          <div class="face-actions"><input class="face-new-name" type="text" maxlength="200" aria-label="Neue Person für Gesicht ${n + 1}" placeholder="Neue Person">
+            <button class="secondary" data-face-action="create">Anlegen und zuordnen</button></div></section>`;
+      }).join("") || `<p class="muted">Keine Gesichter indexiert. Nach Opt-in bitte synchronisieren; es werden keine Treffer erfunden.</p>`}`;
+    $("#face-inspector-close").onclick = hideFaceInspector;
+    panel.onclick = guard(async e => {
+      const button = e.target.closest("[data-face-action]");
+      if (!button || button.disabled) return;
+      const card = button.closest("[data-face]"), id = card.dataset.face, action = button.dataset.faceAction;
+      let person_id = action === "confirm" ? button.dataset.suggested : $(".face-person", card).value;
+      if (action === "create") {
+        const name = $(".face-new-name", card).value.trim();
+        if (!name) return toast("Bitte einen Namen eingeben.", true);
+        person_id = (await api("/people", { method: "POST", body: { name } })).id;
+      }
+      if (action !== "unknown" && !person_id) return toast("Bitte eine Person auswählen.", true);
+      button.disabled = true;
+      try {
+        if (action === "unknown") await api(`/faces/${encodeURIComponent(id)}/unknown`, { method: "POST" });
+        else await api(`/faces/${encodeURIComponent(id)}/assignment`, { method: "PUT", body: { person_id } });
+        toast(action === "unknown" ? "Gesicht bleibt unbekannt." : "Zuordnung bestätigt.");
+        if (request === faceInspectionRequest) await inspectFaces(image);
+      } finally { button.disabled = false; }
+    });
+  } catch (e) {
+    if (request === faceInspectionRequest) {
+      panel.innerHTML = `<h2>Gesichtskorrektur nicht verfügbar</h2><p class="err">${esc(e.message)}</p>
+        <button class="secondary" id="face-inspector-close">Schließen</button>`;
+      $("#face-inspector-close").onclick = hideFaceInspector;
+    }
+  }
+}
 function showLb() {
+  hideFaceInspector();
   const it = lb.items[lb.i]; if (!it) return;
   $("#lb-img").src = `/api/images/${it.id}/preview`;
   $("#lb-img").alt = it.filename || "";
-  $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.taken_at))} · ${it.width}×${it.height} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>`;
+  $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.taken_at))} · ${esc(it.width)}×${esc(it.height)} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>
+    ${canManageFaces() ? `<br><button class="secondary" id="lb-face-open">Gesichter prüfen / korrigieren</button>` : ""}`;
+  const faceOpen = $("#lb-face-open");
+  if (faceOpen) faceOpen.onclick = () => inspectFaces(it);
 }
 function openLightbox(items, i, more) { lb = { items, i, more }; $("#lightbox").hidden = false; showLb(); }
 const lbMove = async d => {
@@ -536,9 +799,9 @@ const lbMove = async d => {
   showLb();
   if (lb.i > lb.items.length - 10 && lb.more) lb.more();
 };
-$("#lb-close").onclick = () => $("#lightbox").hidden = true;
+$("#lb-close").onclick = closeLightbox;
 $("#lb-prev").onclick = () => lbMove(-1); $("#lb-next").onclick = () => lbMove(1);
-$("#lightbox").onclick = e => { if (e.target.id === "lightbox") $("#lightbox").hidden = true; };
+$("#lightbox").onclick = e => { if (e.target.id === "lightbox") closeLightbox(); };
 let swipeStart = null;
 $("#lightbox").onpointerdown = e => {
   if (e.target.id === "lb-img") swipeStart = { x: e.clientX, y: e.clientY };
@@ -552,7 +815,9 @@ $("#lightbox").onpointerup = e => {
 $("#lightbox").onpointercancel = () => { swipeStart = null; };
 document.addEventListener("keydown", e => {
   if ($("#lightbox").hidden) return;
-  if (e.key === "Escape") $("#lightbox").hidden = true; if (e.key === "ArrowLeft") lbMove(-1); if (e.key === "ArrowRight") lbMove(1);
+  if (e.key === "Escape") closeLightbox();
+  if (e.target.closest("input,select,textarea,button")) return;
+  if (e.key === "ArrowLeft") lbMove(-1); if (e.key === "ArrowRight") lbMove(1);
 });
 
 views.settings = async (el) => {
@@ -617,6 +882,40 @@ views.settings = async (el) => {
     if (!confirm("LAN-Passwort entfernen? Dadurch werden alle LAN-Sitzungen ungültig.")) return;
     await api("/lan/password", { method: "DELETE" }); toast("LAN-Passwort entfernt."); route();
   });
+  if (canManageFaces()) {
+    const faces = await faceContext();
+    el.insertAdjacentHTML("beforeend", `<section class="panel face-settings"><h2>Lokale Gesichtserkennung (Opt-in)</h2>${faceNotice}
+      ${faces.error ? `<p class="err">Schnittstelle nicht verfügbar: ${esc(faces.error)}</p>` : ""}
+      <form id="face-settings-form">
+        <label><input id="face-enabled" type="checkbox" ${faces.enabled ? "checked" : ""}>
+          Gesichtserkennung ausdrücklich aktivieren</label>
+        <label>YuNet · absolute lokale ONNX-Datei <input id="face-yunet" type="text"
+          value="${esc(faces.yunet_path || "")}" placeholder="/lokale/modelle/face_detection_yunet.onnx" autocomplete="off"></label>
+        <label>SFace · absolute lokale ONNX-Datei <input id="face-sface" type="text"
+          value="${esc(faces.sface_path || "")}" placeholder="/lokale/modelle/face_recognition_sface.onnx" autocomplete="off"></label>
+        <p class="small muted">Keine automatischen Downloads. Modelle müssen bereits lokal vorhanden sein.
+          Aktivierung prüft Modell-Dateien und private Dateirechte. Ausschalten löscht vorhandene Daten nicht.</p>
+        <div class="row"><button ${faces.available ? "" : "disabled"}>Gesichtseinstellungen speichern</button>
+          <a href="#persons">Personen und Vorschläge verwalten</a>
+          <button type="button" class="danger" id="face-index-delete" ${faces.available ? "" : "disabled"}>Gesamten Gesichtsindex löschen</button></div>
+      </form><p class="small muted">Index-Löschen entfernt Gesichter, Zuordnungen und Personen und schaltet die
+        Funktion aus. Originalbilder und der Themenindex bleiben erhalten; Backups werden dadurch nicht gelöscht.</p></section>`);
+    $("#face-settings-form").onsubmit = guard(async e => {
+      e.preventDefault();
+      const body = { enabled: $("#face-enabled").checked, yunet_path: $("#face-yunet").value.trim() || null,
+        sface_path: $("#face-sface").value.trim() || null };
+      if (body.enabled && (!body.yunet_path || !body.sface_path)) return toast("Zwei explizite absolute lokale Modellpfade sind erforderlich.", true);
+      await api("/faces/settings", { method: "PUT", body });
+      toast(body.enabled ? "Lokal aktiviert. Jetzt synchronisieren, um Gesichter zu indexieren." : "Gesichtserkennung ausgeschaltet.");
+      await route();
+    });
+    $("#face-index-delete").onclick = guard(async () => {
+      if (!confirm("Gesamten Gesichtsindex mit allen Personen und Korrekturen unwiderruflich löschen?\nGesichtserkennung wird ausgeschaltet. Originalbilder bleiben erhalten.")) return;
+      await api("/faces/index", { method: "DELETE" });
+      imagePersonFilter.personIds = []; hideFaceInspector();
+      toast("Gesichtsindex gelöscht und Gesichtserkennung ausgeschaltet."); await route();
+    });
+  }
 };
 
 // ---------- Router ----------
@@ -624,6 +923,7 @@ let state = null;
 let sessionInfo = { local: true, admin: true, lan_enabled: false };
 async function route() {
   stopPolling(); views.images.cleanup?.();
+  closeLightbox();
   const el = $("#view");
   if (!state?.configured) { $("#nav").hidden = true; return views.setup(el); }
   $("#nav").hidden = false;
@@ -631,7 +931,9 @@ async function route() {
   if (!sessionInfo.admin && ["sources", "settings"].includes(name)) {
     location.hash = "#clusters"; name = "clusters";
   }
+  if (!canManageFaces() && name === "persons") { location.hash = "#dashboard"; name = "dashboard"; }
   document.querySelectorAll("[data-admin-only]").forEach(a => { a.hidden = !sessionInfo.admin; });
+  document.querySelectorAll("[data-local-admin-only]").forEach(a => { a.hidden = !canManageFaces(); });
   $("#logout").hidden = !sessionInfo.lan_enabled || sessionInfo.local;
   document.querySelectorAll("nav a").forEach(a => a.classList.toggle("active", a.dataset.view === name));
   $("#nav").classList.remove("expanded"); $("#nav-toggle").setAttribute("aria-expanded", "false");
