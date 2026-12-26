@@ -190,6 +190,40 @@ Jahresfilter und Sortierung. `tests/test_face_integration.py` prüft „Strand m
 lokale Zuordnungen, AND/OR, unbekannte und mehrdeutige Namen, `no-store` sowie die LAN-Sperre. Die Tests
 verwenden keine echten CLIP-Gewichte oder privaten Bilder.
 
+### CI und Dependabot
+
+`CI` läuft bei Pull Requests und Pushes auf `main`: Die vollständige Suite läuft unter Linux
+mit Python 3.10, 3.12–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
+API-/UI-Smoke-Test aus; die Face-Integration setzt POSIX-Dateirechte voraus. Node prüft die
+JavaScript-Syntax und führt die bestehenden UI-Tests aus. Es gibt keinen konfigurierten Linter
+oder Type-Checker. Es werden weder Modelle noch private Bilder, NAS oder Secrets benötigt.
+Ein Release-Build findet hier nicht statt.
+
+Die Installation folgt `pip install -e '.[dev]'`; mangels Lockfile sind Versionen und
+Transitiv-Abhängigkeiten nicht reproduzierbar festgeschrieben. Der fail-closed `pip-audit`
+prüft die tatsächlich auf Linux/Python 3.12 aufgelösten Basis- und Dev-Abhängigkeiten
+inklusive transitiver Pakete, nicht optionale Extras, Build-Tools oder andere Plattformen.
+Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secret-Scan prüft
+getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
+sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
+`contents: read` lokal im Job, Ergebnisse werden nicht in GitHub Code Scanning hochgeladen.
+Jeder CodeQL-Fund lässt den Job fehlschlagen. Bei einem Fund muss die Analyse lokal bzw. mit
+einer separat autorisierten Code-Scanning-Konfiguration untersucht werden.
+
+CodeQL benötigt auf privaten Repositories die entsprechende GitHub-Code-Security-Lizenz;
+Runner-Minuten, Plattformverfügbarkeit und Dependabot-/Security-Funktionen hängen vom
+GitHub-Plan und den Repository-Einstellungen ab. Fehlende Berechtigung, Netzwerk oder
+Audit-Dienst führen zum Fehler, nicht zum Überspringen. Dependabot prüft wöchentlich `pip`
+und GitHub Actions; Minor-/Patch-Updates sind gruppiert, Major-Updates bleiben einzeln.
+Es gibt keinen Auto-Merge. `release.yml` bleibt unabhängig und unverändert.
+
+**Vorschlag für Branch Protection/Rulesets** (durch den Repository-Eigentümer, nicht automatisch):
+Für `main` Pull Requests und die beiden Statuschecks **`Quality Gate - Tests`** und
+**`Quality Gate - Security`** als erforderlich konfigurieren; optional aktuelle Branches und
+Review-Freigaben verlangen. Zuerst erfolgreiche Läufe und die Verfügbarkeit der Security-Dienste
+prüfen, da sonst auch Plan-/Berechtigungsprobleme das Mergen blockieren. Für bestehende
+Release-Sicherheitsrisiken und optionale Abhängigkeiten ist eine separate Prüfung nötig.
+
 ### Semantische Suche lokal validieren
 
 Für eine Qualitätsprüfung ein lokal verfügbares CLIP-Modell installieren und seine Gewichte einmalig laden,
