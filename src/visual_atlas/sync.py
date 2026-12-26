@@ -17,6 +17,7 @@ from .embeddings import EmbeddingPipeline, ImageEmbedder
 from .errors import ConflictError
 from .imaging import extract_metadata, sha256_file
 from .scanner import FoundFile, is_under, scan_source
+from .shared_cache import SharedCache
 from .thumbnails import ThumbnailStore
 
 log = logging.getLogger(__name__)
@@ -74,11 +75,13 @@ class SyncService:
     def __init__(self, repo: Repository, thumbs: ThumbnailStore,
                  embedder_factory: Callable[[], ImageEmbedder],
                  batch_size: int = 32, workers: int = 4,
-                 face_factory: Callable | None = None):
+                 face_factory: Callable | None = None,
+                 shared_cache_factory: Callable[[], SharedCache | None] | None = None):
         self.repo, self.thumbs = repo, thumbs
         self.embedder_factory = embedder_factory
         self.batch_size, self.workers = batch_size, workers
         self.face_factory = face_factory
+        self.shared_cache_factory = shared_cache_factory
         self.job = SyncJob()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -271,6 +274,13 @@ class SyncService:
 
     def _embed(self, job: SyncJob) -> None:
         pipeline = EmbeddingPipeline(self.repo, self.embedder_factory(), self.batch_size, self.workers)
+        if self.shared_cache_factory is not None:
+            try:
+                pipeline.shared_cache = self.shared_cache_factory()
+            except Exception:
+                # The shared cache is optional. Its unavailability must not
+                # prevent local embedding work or synchronization.
+                log.warning("Shared cache unavailable; continuing with local embeddings", exc_info=True)
         self.active_embedder = None
         job.phase, job.done, job.total, job.message = "embedding", 0, 0, "Lade Embedding-Modell …"
 

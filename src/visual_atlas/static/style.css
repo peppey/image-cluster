@@ -92,7 +92,7 @@ button { min-height:40px; }
 .face-image { padding:0; color:var(--text); text-align:left; }
 :focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 @media (max-width:760px){
-  body { min-width:320px; overflow-x:hidden; }
+  body { overflow-x:hidden; }
   #app { flex-direction:column; }
   nav { width:100%; height:auto; min-height:56px; position:sticky; top:0; z-index:20; padding:6px 10px; }
   .brand { padding:4px 6px; min-height:44px; }

@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -83,6 +85,472 @@ _SCHEMA = (
 )
 _MAX_FILE_BYTES = 128 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
+_MAX_TRUST_RECORDS = 256
+_MAX_DIRECTORY_ENTRIES = 2048
+_MAX_TRUST_BYTES = 1024
+_MAX_CHECKSUM_BYTES = 4096
+_MODEL_FILENAME = re.compile(r"(yunet|sface)-([0-9a-f]{64})-([0-9a-f]{32})\.onnx")
+_PINNED_MODEL_SHA256 = {
+    "yunet": {
+        "face_detection_yunet_2023mar.onnx":
+            "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    },
+    "sface": {
+        "face_recognition_sface_2021dec.onnx":
+            "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+    },
+}
+
+
+def _matches_model_filename(name: str, kind: str, digest: str) -> bool:
+    match = _MODEL_FILENAME.fullmatch(name)
+    return bool(match and match.group(1) == kind and match.group(2) == digest)
+
+
+def pinned_face_model_sha256(kind: str, filename: str) -> str | None:
+    """Returns only independently pinned OpenCV Zoo model digests."""
+    return _PINNED_MODEL_SHA256.get(kind, {}).get(filename)
+
+
+def selected_checksum_sha256(path: Path, model: Path) -> str:
+    """Reads a separately selected sha256sum file without following links."""
+    if (not path.is_absolute() or not model.is_absolute() or path.parent == model.parent
+            or not model.name or "\n" in model.name or "\r" in model.name):
+        raise ValueError("Ungültige Prüfsummendatei")
+    directory = _open_directory(path.parent)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or not 0 < before.st_size <= _MAX_CHECKSUM_BYTES):
+                raise ValueError("Ungültige Prüfsummendatei")
+            contents = bytearray()
+            while len(contents) <= _MAX_CHECKSUM_BYTES:
+                chunk = os.read(fd, _MAX_CHECKSUM_BYTES + 1 - len(contents))
+                if not chunk:
+                    break
+                contents.extend(chunk)
+            after = os.fstat(fd)
+            current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if (len(contents) != before.st_size or len(contents) > _MAX_CHECKSUM_BYTES
+                    or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                        before.st_ctime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+                        after.st_ctime_ns)
+                    or (current.st_dev, current.st_ino, current.st_nlink)
+                    != (before.st_dev, before.st_ino, 1)):
+                raise ValueError("Prüfsummendatei wurde geändert")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+    try:
+        text = contents.decode("ascii")
+    except UnicodeError:
+        raise ValueError("Ungültige Prüfsummendatei") from None
+    match = re.fullmatch(r"([a-fA-F0-9]{64}) ([ *])([^\r\n]+)(?:\r?\n)?", text)
+    if not match or match.group(3) != model.name:
+        raise ValueError("Prüfsumme muss genau zur ausgewählten Modelldatei passen")
+    return match.group(1).lower()
+
+
+def discover_face_models(root: Path) -> dict[str, str | None]:
+    """Findet nur registrierte, erneut geprüfte Modelle im privaten Datenordner."""
+    result: dict[str, str | None] = {"yunet": None, "sface": None}
+    try:
+        directory = _open_faces_directory(root)
+    except (OSError, ValueError):
+        return result
+    try:
+        try:
+            records = _trust_record_names(directory)
+        except (OSError, ValueError):
+            return result
+        for record in records:
+            try:
+                data = _read_trust_record(directory, record)
+                kind, name, digest = data["kind"], data["file"], data["sha256"]
+                if result[kind] is None:
+                    _verify_registered_model(directory, name, kind, digest)
+                    result[kind] = str(root / "models" / "faces" / name)
+            except Exception:
+                # Auch OpenCV-Fehler dürfen weder Pfade ausgeben noch Modelle freigeben.
+                continue
+        return result
+    finally:
+        os.close(directory)
+
+
+def _open_directory(path: Path, *, protected: bool = False) -> int:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Absoluter Pfad ohne Traversierung erforderlich")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for component in path.parts[1:]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            info = os.fstat(fd)
+            if protected and (info.st_uid not in (0, os.geteuid())
+                              or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+                raise ValueError("Verzeichnisweg ist nicht geschützt")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_faces_directory(root: Path, *, create: bool = False) -> int:
+    if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")
+            or not hasattr(os, "O_DIRECTORY")):
+        raise ValueError("Sicherer Modellzugriff ist auf dieser Plattform nicht verfügbar")
+    root_fd = _open_directory(root, protected=True)
+    try:
+        root_info = os.fstat(root_fd)
+        if root_info.st_uid != os.geteuid() or root_info.st_mode & 0o077:
+            raise ValueError("Datenordner ist nicht privat")
+        models_fd = os.open("models", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=root_fd)
+        try:
+            models_info = os.fstat(models_fd)
+            if models_info.st_uid != os.geteuid() or models_info.st_mode & 0o022:
+                raise ValueError("Modellordner ist nicht geschützt")
+            if create:
+                try:
+                    os.mkdir("faces", 0o700, dir_fd=models_fd)
+                except FileExistsError:
+                    pass
+            faces_fd = os.open("faces", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                               dir_fd=models_fd)
+        finally:
+            os.close(models_fd)
+    finally:
+        os.close(root_fd)
+    faces_info = os.fstat(faces_fd)
+    if faces_info.st_uid != os.geteuid() or faces_info.st_mode & 0o077:
+        os.close(faces_fd)
+        raise ValueError("Gesichtsmodellordner ist nicht privat")
+    return faces_fd
+
+
+def _private_file_info(fd: int, maximum: int) -> os.stat_result:
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            or not 0 < info.st_size <= maximum):
+        raise ValueError("Unsichere Datei")
+    return info
+
+
+def _trust_record_names(directory: int) -> list[str]:
+    records: list[str] = []
+    with os.scandir(directory) as entries:
+        for count, entry in enumerate(entries, 1):
+            if count > _MAX_DIRECTORY_ENTRIES:
+                raise ValueError("Zu viele Dateien im Modellordner")
+            if re.fullmatch(r"\.trust-(?:yunet|sface)-[0-9a-f]{32}\.json", entry.name):
+                records.append(entry.name)
+                if len(records) > _MAX_TRUST_RECORDS:
+                    raise ValueError("Zu viele Vertrauenseinträge")
+    return sorted(records)
+
+
+def _read_private_at(directory: int, name: str, maximum: int, *, hash_only: bool = False) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        before = _private_file_info(fd, maximum)
+        data = bytearray()
+        digest = hashlib.sha256()
+        count = 0
+        while count <= maximum:
+            chunk = os.read(fd, min(1024 * 1024, maximum + 1 - count))
+            if not chunk:
+                break
+            count += len(chunk)
+            if hash_only:
+                digest.update(chunk)
+            else:
+                data.extend(chunk)
+        after = _private_file_info(fd, maximum)
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (count != before.st_size or count > maximum
+                or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or (current.st_dev, current.st_ino, current.st_nlink)
+                != (before.st_dev, before.st_ino, 1)):
+            raise ValueError("Datei wurde geändert")
+        return digest.digest() if hash_only else bytes(data)
+    finally:
+        os.close(fd)
+
+
+def _read_trust_record(directory: int, name: str) -> dict[str, str]:
+    def unique_pairs(pairs: list[tuple[str, str]]) -> dict[str, str]:
+        data: dict[str, str] = {}
+        for key, value in pairs:
+            if key in data:
+                raise ValueError("Doppelter Registereintrag")
+            data[key] = value
+        return data
+
+    data = json.loads(_read_private_at(directory, name, _MAX_TRUST_BYTES),
+                      object_pairs_hook=unique_pairs)
+    if (not isinstance(data, dict) or set(data) != {"kind", "file", "sha256"}
+            or not all(isinstance(value, str) for value in data.values())):
+        raise ValueError("Ungültiges Vertrauensregister")
+    kind, filename, digest = data["kind"], data["file"], data["sha256"]
+    if (kind not in ("yunet", "sface") or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not _matches_model_filename(filename, kind, digest)
+            or not name.startswith(f".trust-{kind}-")):
+        raise ValueError("Ungültiges Vertrauensregister")
+    return data
+
+
+def _verify_registered_model(directory: int, name: str, kind: str, digest: str) -> bytes:
+    model = _read_private_at(directory, name, _MAX_FILE_BYTES)
+    if hashlib.sha256(model).hexdigest() != digest:
+        raise ValueError("Modellintegrität fehlgeschlagen")
+    _check_model_type(model, kind)
+    if _read_private_at(directory, name, _MAX_FILE_BYTES, hash_only=True).hex() != digest:
+        raise ValueError("Modellintegrität fehlgeschlagen")
+    return model
+
+
+def _verify_model_set(root: Path, requested: dict[str, Path], *,
+                      check_type: bool) -> dict[str, bytes]:
+    directory_path = root / "models" / "faces"
+    if any(path.parent != directory_path for path in requested.values()):
+        raise ValueError("Modell nicht im privaten Register")
+    directory = _open_faces_directory(root)
+    try:
+        found: dict[str, tuple[str, dict[str, str]]] = {}
+        for record in _trust_record_names(directory):
+            try:
+                data = _read_trust_record(directory, record)
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                continue
+            kind = data["kind"]
+            if kind in requested and kind not in found and data["file"] == requested[kind].name:
+                found[kind] = (record, data)
+        if set(found) != set(requested):
+            raise ValueError("Modell ist nicht vertrauenswürdig registriert")
+        models: dict[str, bytes] = {}
+        for kind, (record, data) in found.items():
+            model = _read_private_at(directory, data["file"], _MAX_FILE_BYTES)
+            if hashlib.sha256(model).hexdigest() != data["sha256"]:
+                raise ValueError("Modellintegrität fehlgeschlagen")
+            if check_type:
+                _check_model_type(model, kind)
+            models[kind] = model
+        for record, data in found.values():
+            if (_read_private_at(directory, data["file"], _MAX_FILE_BYTES, hash_only=True).hex()
+                    != data["sha256"] or _read_trust_record(directory, record) != data):
+                raise ValueError("Modellintegrität fehlgeschlagen")
+        return models
+    finally:
+        os.close(directory)
+
+
+def verify_face_models(root: Path, yunet: Path, sface: Path) -> None:
+    """Prüft für beide konkreten Pfade Register, Rechte, Hash und Modelltyp."""
+    _verify_model_set(root, {"yunet": yunet, "sface": sface}, check_type=True)
+
+
+def verify_face_model(root: Path, kind: str, model: Path) -> None:
+    """Prüft einen konkret ausgewählten Registereintrag."""
+    if kind not in ("yunet", "sface"):
+        raise ValueError("Unbekannter Modelltyp")
+    _verify_model_set(root, {kind: model}, check_type=True)
+
+
+def face_model_snapshot(root: Path, yunet: Path, sface: Path) -> tuple[object, ...]:
+    """Erkennt Änderungen an bereits verifizierten Modellen ohne erneutes Laden."""
+    requested = {"yunet": yunet, "sface": sface}
+    if any(path.parent != root / "models" / "faces" for path in requested.values()):
+        raise ValueError("Modell nicht im privaten Register")
+    directory = _open_faces_directory(root)
+    try:
+        info = os.fstat(directory)
+        snapshot: list[object] = [info.st_dev, info.st_ino]
+        found: dict[str, tuple[object, ...]] = {}
+        for record in _trust_record_names(directory):
+            try:
+                data = _read_trust_record(directory, record)
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                continue
+            kind = data["kind"]
+            if kind not in found and data["file"] == requested[kind].name:
+                fd = os.open(data["file"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=directory)
+                try:
+                    model = _private_file_info(fd, _MAX_FILE_BYTES)
+                    current = os.stat(data["file"], dir_fd=directory, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino, current.st_nlink) != (
+                            model.st_dev, model.st_ino, 1):
+                        raise ValueError("Modell wurde ersetzt")
+                    found[kind] = (record, data["file"], data["sha256"], model.st_dev,
+                                   model.st_ino, model.st_size, model.st_mode,
+                                   model.st_uid, model.st_mtime_ns, model.st_ctime_ns)
+                finally:
+                    os.close(fd)
+        if set(found) != set(requested):
+            raise ValueError("Modell ist nicht vertrauenswürdig registriert")
+        snapshot.extend(found[kind] for kind in ("yunet", "sface"))
+        return tuple(snapshot)
+    finally:
+        os.close(directory)
+
+
+def register_face_model(root: Path, model: Path, kind: str, expected_sha256: str) -> str:
+    """Registriert ein zuvor ausdrücklich bestätigtes Importmodell atomar."""
+    digest = expected_sha256.lower()
+    if (kind not in ("yunet", "sface") or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or model.parent != root / "models" / "faces"
+            or not _matches_model_filename(model.name, kind, digest)):
+        raise ValueError("Ungültiger Registereintrag")
+    directory = _open_faces_directory(root)
+    try:
+        if len(_trust_record_names(directory)) >= _MAX_TRUST_RECORDS:
+            raise ValueError("Zu viele Vertrauenseinträge")
+        _verify_registered_model(directory, model.name, kind, digest)
+        name = f".trust-{kind}-{uuid.uuid4().hex}.json"
+        temporary = f".pending-{uuid.uuid4().hex}"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump({"kind": kind, "file": model.name, "sha256": digest}, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory,
+                    follow_symlinks=False)
+        finally:
+            os.unlink(temporary, dir_fd=directory)
+        try:
+            os.fsync(directory)
+        except OSError:
+            try:
+                os.unlink(name, dir_fd=directory)
+            except OSError:
+                pass
+            raise
+        return name
+    finally:
+        os.close(directory)
+
+
+def discard_face_registration(root: Path, name: str) -> None:
+    """Entfernt einen neu angelegten Eintrag nach fehlgeschlagenem Speichern."""
+    if not re.fullmatch(r"\.trust-(?:yunet|sface)-[0-9a-f]{32}\.json", name):
+        raise ValueError("Ungültiger Registereintrag")
+    directory = _open_faces_directory(root)
+    try:
+        os.unlink(name, dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _check_model_type(model_bytes: bytes, kind: str) -> None:
+    """Prüft die für den jeweiligen OpenCV-Zoo-Modelltyp benötigte Schnittstelle."""
+    import cv2
+
+    if kind == "yunet":
+        model = cv2.FaceDetectorYN.create("onnx", model_bytes, b"", (320, 320))
+        if model is None:
+            raise ValueError("Kein Detektor")
+        _, rows = model.detect(np.zeros((320, 320, 3), dtype=np.uint8))
+        if rows is not None and (len(rows.shape) != 2 or rows.shape[1] != 15
+                                 or not np.isfinite(rows).all()):
+            raise ValueError("Ungültige Detektorausgabe")
+    elif kind == "sface":
+        model = cv2.FaceRecognizerSF.create("onnx", model_bytes, b"")
+        if model is None:
+            raise ValueError("Kein Erkenner")
+        vector = np.asarray(model.feature(np.zeros((112, 112, 3), dtype=np.uint8)))
+        if vector.size != 128 or not np.isfinite(vector).all():
+            raise ValueError("Ungültige Erkennerausgabe")
+    else:
+        raise ValueError("Unbekannter Modelltyp")
+
+
+def import_face_model(source: Path, root: Path, kind: str, expected_sha256: str) -> Path:
+    """Kopiert nur ein ausdrücklich vertrauenswürdig identifiziertes Modell."""
+    if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")
+            or not hasattr(os, "O_DIRECTORY")):
+        raise ValueError("Sicherer Import ist auf dieser Plattform nicht verfügbar")
+    if kind == "yunet":
+        model_kind = "yunet"
+    elif kind == "sface":
+        model_kind = "sface"
+    else:
+        raise ValueError("Ungültiger Modelltyp oder SHA-256")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        raise ValueError("Ungültiger Modelltyp oder SHA-256")
+    expected_digest = bytes.fromhex(expected_sha256)
+    if not source.is_absolute() or source.suffix.casefold() != ".onnx":
+        raise ValueError("Ungültige Modelldatei")
+
+    source_dir = _open_directory(source.parent)
+    try:
+        source_fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=source_dir)
+    finally:
+        os.close(source_dir)
+    try:
+        info = os.fstat(source_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not 0 < info.st_size <= _MAX_FILE_BYTES):
+            raise ValueError("Ungültige Modelldatei")
+        model = bytearray()
+        digest = hashlib.sha256()
+        while len(model) <= _MAX_FILE_BYTES:
+            chunk = os.read(source_fd, min(1024 * 1024, _MAX_FILE_BYTES + 1 - len(model)))
+            if not chunk:
+                break
+            model.extend(chunk)
+            digest.update(chunk)
+        after = os.fstat(source_fd)
+        if (len(model) != info.st_size or len(model) > _MAX_FILE_BYTES
+                or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                or after.st_nlink != 1 or digest.digest() != expected_digest):
+            raise ValueError("Modelldatei geändert oder Prüfsumme falsch")
+        model_bytes = bytes(model)
+        _check_model_type(model_bytes, model_kind)
+        faces_fd = _open_faces_directory(root, create=True)
+        try:
+            temp_name = f".face-model-{uuid.uuid4().hex}.onnx"
+            out_fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=faces_fd)
+            linked = False
+            try:
+                with os.fdopen(out_fd, "wb") as out:
+                    out.write(model_bytes)
+                    out.flush()
+                    os.fsync(out.fileno())
+                name = f"{model_kind}-{digest.hexdigest()}-{uuid.uuid4().hex}.onnx"
+                os.link(temp_name, name, src_dir_fd=faces_fd, dst_dir_fd=faces_fd,
+                        follow_symlinks=False)
+                linked = True
+                os.fsync(faces_fd)
+                return root / "models" / "faces" / name
+            except BaseException:
+                if linked:
+                    try:
+                        os.unlink(name, dir_fd=faces_fd)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                os.unlink(temp_name, dir_fd=faces_fd)
+        finally:
+            os.close(faces_fd)
+    finally:
+        os.close(source_fd)
 
 
 @dataclass(frozen=True)
@@ -127,30 +595,34 @@ class YuNetSFace:
     """CPU-Backend mit expliziten lokalen ONNX-Dateien und optionalem OpenCV.
 
     OpenCV mit FaceDetectorYN und FaceRecognizerSF muss separat installiert sein.
-    Modellherkunft und -integrität sind vor dem Aufruf vom Betreiber zu prüfen;
-    der berechnete Hash identifiziert die verwendete Konfiguration, nicht deren
-    Vertrauenswürdigkeit. Eine Instanz serialisiert ihre OpenCV-Aufrufe.
+    Nur zuvor bestätigte und registrierte Importmodelle werden geladen.
+    Eine Instanz serialisiert ihre OpenCV-Aufrufe.
     """
 
     def __init__(self, yunet: Path, sface: Path, *, score_threshold: float = 0.9):
         if not math.isfinite(score_threshold) or not 0.9 <= score_threshold <= 1:
             raise ValueError("score_threshold muss zwischen 0,9 und 1 liegen")
+        paths = (Path(yunet), Path(sface))
+        try:
+            root = paths[0].parents[2]
+        except IndexError:
+            raise ValueError("Modell ist nicht vertrauenswürdig registriert") from None
+        models = _verify_model_set(root, {"yunet": paths[0], "sface": paths[1]},
+                                   check_type=True)
         # Kein impliziter Import, Modellaufruf oder Download beim Modulimport.
         try:
             import cv2
         except ImportError as exc:
             raise RuntimeError("OpenCV mit YuNet/SFace ist erforderlich") from exc
-        paths = (Path(yunet), Path(sface))
-        hashes = tuple(_file_hash(p) for p in paths)
+        hashes = tuple(hashlib.sha256(models[kind]).hexdigest()
+                       for kind in ("yunet", "sface"))
         try:
             self._detector = cv2.FaceDetectorYN.create(
-                str(paths[0]), "", (320, 320), score_threshold, 0.3, 5000
+                "onnx", models["yunet"], b"", (320, 320), score_threshold, 0.3, 5000
             )
-            self._recognizer = cv2.FaceRecognizerSF.create(str(paths[1]), "")
+            self._recognizer = cv2.FaceRecognizerSF.create("onnx", models["sface"], b"")
         except (AttributeError, cv2.error) as exc:
             raise RuntimeError("Lokale YuNet/SFace-Modelle konnten nicht geladen werden") from exc
-        if hashes != tuple(_file_hash(p) for p in paths):
-            raise RuntimeError("Modellgewichte wurden während des Ladens geändert")
         config = (f"faces-v1|{cv2.__version__}|{PIL.__version__}|{score_threshold!r}|"
                   f"0.3|5000|{hashes[0]}|{hashes[1]}")
         self._model_hash = hashlib.sha256(config.encode("ascii")).hexdigest()
@@ -187,14 +659,6 @@ class YuNetSFace:
                     result.append(Detection((left, top, right - left, bottom - top),
                                             confidence, quality, vector))
             return result
-
-
-def _file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        while chunk := file.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _vector(value: np.ndarray) -> np.ndarray:

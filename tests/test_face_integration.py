@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 
@@ -30,11 +31,22 @@ class SyntheticBackend:
 @pytest.fixture
 def face_client(ctx, tmp_path, monkeypatch):
     monkeypatch.setattr("visual_atlas.faces.YuNetSFace", SyntheticBackend)
+    monkeypatch.setattr("visual_atlas.faces._check_model_type", lambda *_: None)
     ctx.s.root.chmod(0o700)
+    (ctx.s.root / "models").chmod(0o755)
+    from visual_atlas.faces import import_face_model, register_face_model
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"{kind}.onnx"
+        data = kind.encode()
+        source.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        imported = import_face_model(source, ctx.s.root, kind, digest)
+        register_face_model(ctx.s.root, imported, kind, digest)
+        setattr(ctx.config, f"face_{kind}_path", str(imported))
     client = TestClient(create_app(ctx))
     result = client.put("/api/faces/settings", json={
-        "enabled": True, "yunet_path": str(tmp_path / "yunet.onnx"),
-        "sface_path": str(tmp_path / "sface.onnx"),
+        "enabled": True, "yunet_path": ctx.config.face_yunet_path,
+        "sface_path": ctx.config.face_sface_path,
     })
     assert result.status_code == 200, result.text
     return client
@@ -214,6 +226,8 @@ def test_lan_rejected_even_with_session(face_client, ctx):
 def test_private_directory_required_without_chmod(ctx, tmp_path, monkeypatch):
     monkeypatch.setattr("visual_atlas.faces.YuNetSFace", SyntheticBackend)
     ctx.s.root.chmod(0o755)
+    ctx.config.face_yunet_path = str(tmp_path / "a")
+    ctx.config.face_sface_path = str(tmp_path / "b")
     client = TestClient(create_app(ctx))
     result = client.put("/api/faces/settings", json={
         "enabled": True, "yunet_path": str(tmp_path / "a"), "sface_path": str(tmp_path / "b")})

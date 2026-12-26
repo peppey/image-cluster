@@ -14,10 +14,46 @@ from .config import DEVICES, ConfigStore
 from .db import Database, Repository
 from .embeddings import create_embedder, resolve_model_key
 from .errors import AtlasError, ConflictError, NotConfiguredError, NotFoundError, StorageError
+from .shared_cache import SharedCache
 from .sync import SyncService
 from .thumbnails import PreviewStore, ThumbnailStore
 
 log = logging.getLogger(__name__)
+
+
+def _absolute_no_symlink_path(path: str, label: str) -> Path:
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        raise AtlasError(f"Der Pfad für {label} muss absolut und ohne '..' angegeben werden.")
+    candidate = Path(os.path.abspath(candidate))
+    if candidate == Path(candidate.anchor):
+        raise AtlasError(f"Der Dateisystem-Stamm kann nicht als {label} verwendet werden.")
+    cursor = Path(candidate.anchor)
+    for part in candidate.parts[1:]:
+        cursor /= part
+        if cursor.is_symlink():
+            raise AtlasError(f"Symlinks im Pfad für {label} sind nicht erlaubt.")
+    # Keep the user's lexical choice: resolving after the checks could follow a
+    # symlink swapped in between and authorize a different cache directory.
+    # SharedCache opens each component without following symlinks at use time.
+    return candidate
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+def _validated_cache_path(path: str, protected: list[tuple[Path, str]]) -> Path:
+    cache = _absolute_no_symlink_path(path, "den gemeinsamen Cache")
+    for protected_path, label in protected:
+        try:
+            resolved = protected_path.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            raise AtlasError(f"Der Pfad für {label} kann nicht sicher geprüft werden.") from None
+        if _paths_overlap(cache, resolved):
+            raise AtlasError(f"Der gemeinsame Cache darf sich nicht mit {label} überschneiden.")
+    return cache
+
 
 if TYPE_CHECKING:
     from .faces import FaceStore
@@ -36,10 +72,22 @@ class Services:
         self.previews = PreviewStore(root / "previews")
         self.store = store
         self._face_store: FaceStore | None = None
+        self._face_store_snapshot: tuple[object, ...] | None = None
         self.sync = SyncService(
             self.repo, self.thumbs,
             lambda: create_embedder(store.config.model, store.config.device, root / "models"),
-            cfg.batch_size, cfg.workers, face_factory=self.face_store)
+            cfg.batch_size, cfg.workers, face_factory=self.face_store,
+            shared_cache_factory=self.shared_cache)
+
+    def shared_cache(self) -> SharedCache | None:
+        path = self.store.config.shared_cache_path
+        if not path:
+            return None
+        protected = [(self.root, "dem lokalen Datenordner")]
+        protected.extend((Path(source["path"]), "einer Bildquelle")
+                         for source in self.repo.list_sources())
+        validated = _validated_cache_path(path, protected)
+        return SharedCache(validated, writer=self.store.config.shared_cache_writer)
 
     def face_store(self) -> FaceStore | None:
         """Lädt lokale Modelle erst nach explizitem Opt-in und prüft Dateirechte."""
@@ -47,17 +95,34 @@ class Services:
         if not cfg.face_enabled:
             return None
         self.check_face_permissions()
-        if self._face_store is not None:
-            return self._face_store
         if not cfg.face_yunet_path or not cfg.face_sface_path:
-            raise AtlasError("Zwei lokale YuNet- und SFace-Modelldateien sind erforderlich.")
+            raise AtlasError("Bitte YuNet und SFace erneut ausdrücklich importieren.")
+        paths = (Path(cfg.face_yunet_path), Path(cfg.face_sface_path))
         try:
-            from .faces import FaceStore, YuNetSFace
-            self._face_store = FaceStore(
-                self.repo, YuNetSFace(Path(cfg.face_yunet_path), Path(cfg.face_sface_path)))
+            from .faces import FaceStore, YuNetSFace, face_model_snapshot, verify_face_models
+            if self._face_store is not None:
+                if face_model_snapshot(self.root, *paths) == self._face_store_snapshot:
+                    return self._face_store
+                self._face_store = None
+                self._face_store_snapshot = None
+            verify_face_models(self.root, *paths)
+            before = face_model_snapshot(self.root, *paths)
+        except Exception:
+            self._face_store = None
+            self._face_store_snapshot = None
+            raise AtlasError("Die lokalen Modelle sind nicht vertrauenswürdig registriert oder "
+                             "konnten nicht geprüft werden. Bitte YuNet und SFace aus "
+                             "vertrauenswürdiger Quelle erneut ausdrücklich importieren.") from None
+        try:
+            store = FaceStore(self.repo, YuNetSFace(*paths))
+            after = face_model_snapshot(self.root, *paths)
+            if before != after:
+                raise ValueError("Modellgewichte während des Ladens geändert")
+            self._face_store = store
+            self._face_store_snapshot = after
         except Exception:
             raise AtlasError("Die lokalen YuNet- und SFace-Modelle konnten nicht geladen werden. "
-                             "Bitte Modelldateien und OpenCV-Installation prüfen.") from None
+                             "Bitte OpenCV prüfen und die Modelle erneut ausdrücklich importieren.") from None
         return self._face_store
 
     def check_face_permissions(self) -> None:
@@ -151,6 +216,12 @@ class AppContext:
             if mode not in ("new", "migrate", "link"):
                 raise AtlasError("Unbekannter Modus.")
             old = Path(self.config.storage_path) if self.config.storage_path else None
+            if self.config.shared_cache_path:
+                protected = [(dst, "dem neuen lokalen Datenordner")]
+                if self._services:
+                    protected.extend((Path(source["path"]), "einer Bildquelle")
+                                     for source in self._services.repo.list_sources())
+                _validated_cache_path(self.config.shared_cache_path, protected)
             info = storage.check_location(dst, min_free_mb=self.config.min_free_mb, create=(mode != "link"))
             if mode == "link":
                 storage.link_existing(dst)
@@ -177,10 +248,15 @@ class AppContext:
             return {"path": self.config.storage_path, "old_path": str(old) if old else None}
 
     def update_settings(self, device: str | None, model: str | None, batch_size: int | None,
-                        workers: int | None) -> None:
+                        workers: int | None, shared_cache_path: str | None = None,
+                        shared_cache_writer: bool | None = None) -> None:
         if self._services and self._services.sync.running:
             raise ConflictError("Einstellungen können während einer Synchronisation nicht geändert werden.")
         c = self.config
+        cache_path = c.shared_cache_path
+        if shared_cache_path is not None:
+            requested = shared_cache_path.strip()
+            cache_path = self._validate_cache_path(requested) if requested else None
         if device is not None:
             if device not in DEVICES:
                 raise AtlasError(f"Unbekanntes Gerät: {device}")
@@ -193,19 +269,42 @@ class AppContext:
             c.batch_size = max(1, min(512, batch_size))
         if workers is not None:
             c.workers = max(1, min(32, workers))
+        if shared_cache_path is not None:
+            c.shared_cache_path = cache_path
+        if shared_cache_writer is not None:
+            c.shared_cache_writer = shared_cache_writer
         self.store.save()
         if self._services:
             sync = self._services.sync
             sync.batch_size, sync.workers = c.batch_size, c.workers
 
     # ----- Quellen -----
-    def add_source(self, path: str) -> int:
+    def _validate_cache_path(self, path: str) -> str:
+        protected: list[tuple[Path, str]] = []
+        if self.config.storage_path:
+            protected.append((Path(self.config.storage_path), "dem lokalen Datenordner"))
+        if self._services:
+            for source in self._services.repo.list_sources():
+                protected.append((Path(source["path"]), "einer Bildquelle"))
+        cache = _validated_cache_path(path, protected)
+        return str(cache)
+
+    def add_source(self, path: str, source_type: str = "local", source_id: str | None = None) -> int:
         p = os.path.abspath(os.path.expanduser(path))
         if not os.path.isdir(p):
             raise AtlasError(f"Ordner nicht erreichbar oder nicht vorhanden: {p}")
         if not os.access(p, os.R_OK | os.X_OK):
             raise AtlasError(f"Keine Leserechte für: {p}")
         storage_root = Path(self.config.storage_path or "").resolve() if self.config.storage_path else None
+        cache_root = None
+        if self.config.shared_cache_path:
+            cache_root = Path(self._validate_cache_path(self.config.shared_cache_path))
+            try:
+                source_real = Path(p).resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise AtlasError("Der Bildquellpfad kann nicht sicher geprüft werden.") from exc
+            if _paths_overlap(cache_root, source_real):
+                raise AtlasError("Der gemeinsame Cache darf sich nicht mit einer Bildquelle überschneiden.")
         for s in self.s.repo.list_sources():
             q = s["path"]
             if p == q:
@@ -214,7 +313,8 @@ class AppContext:
                 raise AtlasError(f"Der Ordner überschneidet sich mit der vorhandenen Quelle '{q}'.")
         if storage_root and (Path(p).resolve() == storage_root or storage_root in Path(p).resolve().parents):
             raise AtlasError("Der Datenordner der Anwendung kann keine Bildquelle sein.")
-        return self.s.repo.add_source(p)
+        kind = "shared" if source_type in ("shared", "nas") else "local"
+        return self.s.repo.add_source(p, kind, source_id)
 
     def remove_source(self, source_id: int) -> None:
         with self._lock:

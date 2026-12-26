@@ -12,7 +12,8 @@ import pytest
 from PIL import Image
 
 from visual_atlas.db import Database, Repository
-from visual_atlas.faces import Detection, FaceStore, YuNetSFace
+from visual_atlas.faces import (Detection, FaceStore, YuNetSFace, import_face_model,
+                                register_face_model)
 
 
 class SyntheticBackend:
@@ -378,6 +379,8 @@ def test_yunet_uses_local_weights_and_hashes_configuration(tmp_path, monkeypatch
             return image
 
         def feature(self, crop):
+            if crop.shape[:2] == (112, 112):
+                return np.ones((1, 128), dtype=np.float32)
             return np.array([[1.0, 0.0]])
 
     fake = SimpleNamespace(
@@ -386,9 +389,20 @@ def test_yunet_uses_local_weights_and_hashes_configuration(tmp_path, monkeypatch
         FaceRecognizerSF=SimpleNamespace(create=lambda *args: Recognizer()),
     )
     monkeypatch.setitem(sys.modules, "cv2", fake)
-    yunet, sface = tmp_path / "y.onnx", tmp_path / "s.onnx"
-    yunet.write_bytes(b"synthetic-detector")
-    sface.write_bytes(b"synthetic-recognizer")
+    root = tmp_path / "data"
+    root.mkdir(mode=0o700)
+    (root / "models").mkdir(mode=0o700)
+
+    def imported(kind, content):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        path = import_face_model(source, root, kind, digest)
+        register_face_model(root, path, kind, digest)
+        return path
+
+    yunet = imported("yunet", b"synthetic-detector")
+    sface = imported("sface", b"synthetic-recognizer")
     model = YuNetSFace(yunet, sface)
     result = model.analyze(Image.new("RGB", (40, 40)))
     assert calls == [(40, 40)]
@@ -396,6 +410,10 @@ def test_yunet_uses_local_weights_and_hashes_configuration(tmp_path, monkeypatch
     assert "array" not in repr(result[0])
     assert model.model_hash != YuNetSFace(yunet, sface, score_threshold=0.95).model_hash
     sface.write_bytes(b"changed")
-    assert model.model_hash != YuNetSFace(yunet, sface).model_hash
+    with pytest.raises(ValueError):
+        YuNetSFace(yunet, sface)
+    replacement = imported("sface", b"changed")
+    assert model.model_hash != YuNetSFace(yunet, replacement).model_hash
+    replacement.unlink()
     with pytest.raises(FileNotFoundError):
-        YuNetSFace(yunet, tmp_path / "missing")
+        YuNetSFace(yunet, replacement)

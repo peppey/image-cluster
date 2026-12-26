@@ -32,6 +32,14 @@ class ImageEmbedder(ABC):
     def load(self) -> None:
         """Lädt Gewichte (teuer). Wird vor der ersten Nutzung aufgerufen."""
 
+    def shared_cache_identity(self) -> dict[str, str] | None:
+        """Return verifiable implementation identity, or disable shared reuse.
+
+        Backends must include actual weights and their model preprocessing. The
+        pipeline adds its own image-loading preprocessing identity.
+        """
+        return None
+
     @abstractmethod
     def embed_images(self, images: Sequence[Image.Image]) -> np.ndarray:
         """Gibt L2-normalisierte float32-Matrix [n, dim] zurück."""

@@ -31,6 +31,8 @@ class AppConfig:
     face_yunet_path: str | None = None
     face_sface_path: str | None = None
     cluster_person_weight: float = 0.0
+    shared_cache_path: str | None = None
+    shared_cache_writer: bool = False
 
 
 def default_config_dir() -> Path:

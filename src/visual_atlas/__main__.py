@@ -15,7 +15,7 @@ def main() -> None:
 
     from .api import create_app
 
-    p = argparse.ArgumentParser(prog="visual-atlas", description="Visual Atlas – lokale Bildsammlung")
+    p = argparse.ArgumentParser(prog="visual-atlas", description="Fotoatlas – lokale Bildsammlung")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--lan", action="store_true", help="HTTPS-LAN-Zugriff ausdrücklich aktivieren")
