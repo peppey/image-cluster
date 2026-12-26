@@ -10,11 +10,24 @@ to application logs. This is a device/provider-local handle, not a portable NAS
 identity. SAF does not reliably identify whether a selected URI is physically
 local or remote.
 
-The app itself has no network permission or remote service. The separate
-“Netzwerk/NAS-Anbieter” picker is only a user-intent entry point to Android's
-SAF provider picker; Fotoatlas cannot verify that the selected provider is a NAS
-or that it is remote. A selected provider may need connectivity, and that
-provider behavior is outside the current offline/NAS support contract.
+The app has no Internet/cloud service and does not send photo, name, face, or
+credential data off the device. It declares Android's LAN `INTERNET`
+permission solely for the explicitly configured, native SMB2/3 LAN client.
+The separate “Netzwerk/NAS-Anbieter” picker is only a user-intent entry point
+to Android's SAF provider picker; Fotoatlas cannot verify that an SAF provider
+is a NAS or that it is remote. SMB connections stay on TCP port 445 and require
+SMB 2.1 or newer dialects; SMB 1 and automatic protocol-downgrade fallbacks are
+not configured.
+
+An SMB source is explicitly entered as host, share, optional bounded root,
+domain, and username. The password is entered once and encrypted in app-private
+storage using an AES-GCM key kept in Android Keystore. The source URI stores no
+password and is shown only as a stable local catalog key. SMB listing and reads
+are bounded, recursively traverse at most 64 levels and 50,000 entries, limit
+files to 256 MiB, use read-only operations, 10-second transport/transact
+timeouts, and preserve all existing catalog rows unless a complete scan
+succeeded. Lost connectivity, bad credentials, cancellation, or incomplete reads
+produce errors and never prune the source.
 
 ## Current scope
 
@@ -103,9 +116,11 @@ still delay an active read.
 This is **not yet desktop feature parity**. No production ONNX weights or
 validated real-checkpoint export is included. Results are model-package-specific
 and cannot be assumed compatible with desktop
-`ViT-B-32` / `laion2b_s34b_b79k`. Android supports only OS-provided SAF
-providers, which may expose remote storage if configured by the user; direct
-NAS/SMB setup, guaranteed offline NAS behavior, and the desktop
+`ViT-B-32` / `laion2b_s34b_b79k`. Android supports OS-provided SAF
+providers, which may expose remote storage if configured by the user, and a
+native SMB2/3 LAN client. A real NAS/SMB server, credential, and provider
+interoperability test has not been performed here. Guaranteed offline NAS
+behavior and the desktop
 `fotoatlas.shared-cache` format are not implemented. Private local vectors and
 thumbnails are never written to a shared cache. EXIF capture-date filtering,
 face features, and background/WorkManager scheduling are also absent. The

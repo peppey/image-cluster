@@ -82,7 +82,7 @@ internal class LocalCatalog(context: Context) :
 
     @Synchronized
     fun addSource(uri: Uri, name: String, type: String = SOURCE_DEVICE): String {
-        require(type in setOf(SOURCE_DEVICE, SOURCE_DOCUMENT_PROVIDER))
+        require(type in setOf(SOURCE_DEVICE, SOURCE_DOCUMENT_PROVIDER, SOURCE_SMB))
         val encoded = uri.toString()
         val id = SourceIdentity.stableId(encoded)
         writableDatabase.insertWithOnConflict(
@@ -348,5 +348,6 @@ internal class LocalCatalog(context: Context) :
     companion object {
         const val SOURCE_DEVICE = "device"
         const val SOURCE_DOCUMENT_PROVIDER = "document-provider"
+        const val SOURCE_SMB = "smb"
     }
 }

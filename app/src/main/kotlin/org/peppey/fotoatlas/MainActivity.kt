@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     )
 
     private lateinit var catalog: LocalCatalog
+    private lateinit var smbCredentials: SmbCredentialStore
     private lateinit var sourceList: LinearLayout
     private lateinit var photoGrid: GridLayout
     private lateinit var status: TextView
@@ -60,6 +61,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         catalog = LocalCatalog(this)
+        smbCredentials = SmbCredentialStore(this)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val screen = createScreen()
         setContentView(screen)
@@ -171,6 +173,9 @@ class MainActivity : Activity() {
                     }
                     .setNegativeButton("Abbrechen", null)
                     .show()
+            }, weighted())
+            addView(button("SMB2/3-Freigabe") {
+                promptSmbSource()
             }, weighted())
             addView(button("Fotos auswählen") {
                 startActivityForResult(
@@ -311,6 +316,96 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun promptSmbSource() {
+        val host = EditText(this).apply {
+            hint = "NAS-Adresse oder LAN-IP"
+            contentDescription = "NAS-Adresse"
+        }
+        val share = EditText(this).apply {
+            hint = "Freigabename"
+            contentDescription = "SMB-Freigabe"
+        }
+        val root = EditText(this).apply {
+            hint = "Optionaler Unterordner"
+            contentDescription = "Optionaler SMB-Unterordner"
+        }
+        val domain = EditText(this).apply {
+            hint = "Optionaler Domainname"
+            contentDescription = "Optionaler SMB-Domainname"
+        }
+        val username = EditText(this).apply {
+            hint = "Benutzername"
+            contentDescription = "SMB-Benutzername"
+        }
+        val password = EditText(this).apply {
+            hint = "Passwort"
+            contentDescription = "SMB-Passwort"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            listOf(host, share, root, domain, username, password).forEach(::addView)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("SMB2/3-Freigabe hinzufügen")
+            .setMessage("Nur ausgewählte Freigabe und Unterordner werden gelesen. Zugriff bleibt auf Port 445; SMB1 und unsichere Downgrades sind ausgeschlossen.")
+            .setView(form)
+            .setNegativeButton("Abbrechen", null)
+            .setPositiveButton("Hinzufügen") { _, _ ->
+                val hostText = host.text.toString()
+                val shareText = share.text.toString()
+                val rootText = root.text.toString()
+                val domainText = domain.text.toString()
+                val usernameText = username.text.toString()
+                val passwordText = password.text.toString()
+                password.text.clear()
+                status.text = "SMB-Freigabe wird geprüft …"
+                status.contentDescription = status.text
+                worker.execute {
+                    val result = runCatching {
+                        require(passwordText.isNotEmpty()) { "Ein Passwort ist erforderlich" }
+                        val sourceUri = SmbSource.buildUri(
+                            hostText,
+                            shareText,
+                            rootText,
+                            domainText,
+                            usernameText,
+                        )
+                        val credentials = SmbCredentials(passwordText.toCharArray())
+                        try {
+                            SmbSource.parse(sourceUri).listRecursively(credentials) { stopped.get() }
+                        } finally {
+                            credentials.clear()
+                        }
+                        smbCredentials.save(sourceUri, passwordText)
+                        catalog.addSource(
+                            Uri.parse(sourceUri),
+                            "SMB ${hostText.trim()} / ${shareText.trim()}",
+                            LocalCatalog.SOURCE_SMB,
+                        )
+                        sourceUri
+                    }
+                    runOnUiThread {
+                        result.fold(
+                            { sourceUri ->
+                                refreshSources()
+                                status.text = "SMB2/3-Freigabe hinzugefügt und getestet. Das Passwort wird verschlüsselt auf diesem Gerät gespeichert."
+                                status.contentDescription = status.text
+                                runCatching { smbCredentials.load(sourceUri)?.clear() }
+                            },
+                            { error ->
+                                status.text = "SMB-Freigabe nicht hinzugefügt: ${error.message ?: "Verbindung oder Zugangsdaten ungültig"}"
+                                status.contentDescription = status.text
+                            },
+                        )
+                    }
+                }
+            }
+            .show()
+    }
+
     private fun addSelectedSource(
         uri: Uri,
         result: Intent,
@@ -372,6 +467,8 @@ class MainActivity : Activity() {
                 text = when (source.type) {
                     LocalCatalog.SOURCE_DOCUMENT_PROVIDER ->
                         "${source.name} · Anbieter gewählt (Netzwerk nicht verifiziert) · ${source.photoCount} Bilder"
+                    LocalCatalog.SOURCE_SMB ->
+                        "${source.name} · SMB2/3, nur lesen · ${source.photoCount} Bilder"
                     else -> "${source.name} · SAF-Auswahl (Speicherort nicht verifiziert) · ${source.photoCount} Bilder"
                 }
                 textSize = 14f
@@ -394,6 +491,9 @@ class MainActivity : Activity() {
     private fun removeSourceNow(source: SourceRecord) {
         val uri = Uri.parse(source.uri)
         catalog.removeSource(uri)
+        if (source.type == LocalCatalog.SOURCE_SMB) {
+            smbCredentials.remove(source.uri)
+        }
         val releaseFailed = runCatching {
             contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }.isFailure
@@ -755,9 +855,26 @@ class MainActivity : Activity() {
                     var sourceComplete = true
                     val seenPhotos = mutableSetOf<String>()
                     try {
-                        queryName(uri, cancellation)?.takeIf { it.isNotBlank() }
-                            ?.let { catalog.renameSource(uri, it) }
-                        val documents = if (DocumentsContract.isTreeUri(uri)) {
+                        if (source.type != LocalCatalog.SOURCE_SMB) {
+                            queryName(uri, cancellation)?.takeIf { it.isNotBlank() }
+                                ?.let { catalog.renameSource(uri, it) }
+                        }
+                        val smbEntries = if (source.type == LocalCatalog.SOURCE_SMB) {
+                            val credentials = smbCredentials.load(source.uri)
+                                ?: throw IllegalStateException("SMB credentials unavailable")
+                            try {
+                                SmbSource.parse(source.uri).listRecursively(credentials) { stopped.get() }
+                            } finally {
+                                credentials.clear()
+                            }
+                        } else {
+                            null
+                        }
+                        val documents = if (source.type == LocalCatalog.SOURCE_SMB) {
+                            smbEntries!!.map { entry ->
+                                Uri.parse(smbPhotoUri(source.uri, entry.relativePath))
+                            }
+                        } else if (DocumentsContract.isTreeUri(uri)) {
                             treeDocuments(uri, cancellation)
                         } else {
                             listOf(uri)
@@ -769,17 +886,27 @@ class MainActivity : Activity() {
                                 break
                             }
                             try {
-                                val metadata = queryMetadata(document, cancellation)
+                                val smbEntry = if (source.type == LocalCatalog.SOURCE_SMB) {
+                                    smbEntries!!.firstOrNull {
+                                        smbPhotoUri(source.uri, it.relativePath) == document.toString()
+                                    }
+                                } else null
+                                val metadata = if (smbEntry != null) {
+                                    DocumentMetadata(
+                                        smbEntry.name,
+                                        smbEntry.modifiedMillis,
+                                        smbEntry.size,
+                                        mimeTypeForName(smbEntry.name),
+                                    )
+                                } else {
+                                    queryMetadata(document, cancellation)
+                                }
                                 if (metadata == null) {
-                                    failed++
-                                    sourceComplete = false
-                                    continue
+                                    failed++; sourceComplete = false; continue
                                 }
                                 val mimeType = metadata.mimeType
                                 if (mimeType == null) {
-                                    failed++
-                                    sourceComplete = false
-                                    continue
+                                    failed++; sourceComplete = false; continue
                                 }
                                 if (!mimeType.startsWith("image/")) continue
                                 seenPhotos += document.toString()
@@ -789,14 +916,28 @@ class MainActivity : Activity() {
                                     catalog.photo(document)?.let { embedIfNeeded(document, it) }
                                     continue
                                 }
-                                val asset = contentResolver.openAssetFileDescriptor(
-                                    document,
-                                    "r",
-                                    cancellation,
-                                ) ?: throw IllegalStateException("Unavailable document")
-                                val hash = asset.use { descriptor ->
-                                    descriptor.createInputStream().use {
-                                        SourceIdentity.sha256(it, MAX_IMAGE_BYTES) { stopped.get() }
+                                val hash = if (smbEntry != null) {
+                                    val credentials = smbCredentials.load(source.uri)
+                                        ?: throw IllegalStateException("SMB credentials unavailable")
+                                    try {
+                                        val input = SmbSource.parse(source.uri)
+                                            .openRead(smbEntry.relativePath, credentials)
+                                            input.use {
+                                                SourceIdentity.sha256(it, MAX_IMAGE_BYTES) { stopped.get() }
+                                            }
+                                    } finally {
+                                        credentials.clear()
+                                    }
+                                } else {
+                                    val asset = contentResolver.openAssetFileDescriptor(
+                                        document,
+                                        "r",
+                                        cancellation,
+                                    ) ?: throw IllegalStateException("Unavailable document")
+                                    asset.use { descriptor ->
+                                        descriptor.createInputStream().use {
+                                            SourceIdentity.sha256(it, MAX_IMAGE_BYTES) { stopped.get() }
+                                        }
                                     }
                                 }
                                 val photo = PhotoRecord(
@@ -1079,10 +1220,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun smbPhotoUri(sourceUri: String, relativePath: String): String =
+        "$sourceUri#${java.net.URLEncoder.encode(relativePath, Charsets.UTF_8.name())}"
+
+    private fun sourceUriFromPhotoUri(uri: Uri): String =
+        uri.toString().substringBefore('#')
+
+    private fun photoRelativePath(uri: Uri): String =
+        java.net.URLDecoder.decode(uri.fragment.orEmpty(), Charsets.UTF_8.name())
+
+    private fun mimeTypeForName(name: String): String =
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "heic", "heif" -> "image/heif"
+            else -> ""
+        }
+
     private fun decodeThumbnail(uri: Uri, maxDimension: Int = 480): Bitmap? = runCatching {
         val snapshot = File.createTempFile("fotoatlas-view-", ".image", cacheDir)
         try {
-            val input = contentResolver.openInputStream(uri) ?: return null
+            val input = if (uri.scheme == "smb") {
+                val sourceUri = sourceUriFromPhotoUri(uri)
+                val credentials = smbCredentials.load(sourceUri)
+                    ?: throw IllegalStateException("SMB credentials unavailable")
+                val input = SmbSource.parse(sourceUri).openRead(photoRelativePath(uri), credentials)
+                credentials.clear()
+                input
+            } else {
+                contentResolver.openInputStream(uri) ?: return null
+            }
             input.use { source ->
                 snapshot.outputStream().buffered().use { output ->
                     val buffer = ByteArray(32 * 1024)
