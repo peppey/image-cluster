@@ -376,6 +376,9 @@ views.clusters = async (el) => {
       <g id="cluster-layer">${data.clusters.map((c, i) => {
         const color = palette[i % palette.length], r = c.radius, representative = c.representatives[0];
         const shortName = c.name.length > 16 ? `${c.name.slice(0, 15)}…` : c.name;
+        const labelFontSize = Math.min(.12, r * .18);
+        const nameY = c.y + r * .48;
+        const countY = nameY + Math.max(labelFontSize * 1.75, r * .25);
         return `<g class="cluster-island" tabindex="0" role="button" data-cluster="${c.id}"
           aria-label="${esc(c.name)}, ${c.count} Bilder">
           <title>${esc(c.name)} · ${c.count} Bilder</title>
@@ -385,8 +388,8 @@ views.clusters = async (el) => {
           ${representative && i < 80 ? `<image loading="lazy" href="/api/images/${representative}/thumbnail"
           x="${c.x - r * .39}" y="${c.y - r * .51}" width="${r * .78}" height="${r * .78}"
           preserveAspectRatio="xMidYMid slice" clip-path="url(#clip-${c.id})"/>` : ""}
-          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .44}">${esc(shortName)}</text>
-          <text class="cluster-svg-label" x="${c.x}" y="${c.y + r * .59}">${c.count} Bilder</text></g>`;
+          <text class="cluster-svg-label" x="${c.x}" y="${nameY}" style="font-size:${labelFontSize}px">${esc(shortName)}</text>
+          <text class="cluster-svg-label" x="${c.x}" y="${countY}" style="font-size:${labelFontSize}px">${c.count} Bilder</text></g>`;
       }).join("")}${data.outliers.slice(0, 300).map(p => `<circle class="cluster-point" cx="${p.x}" cy="${p.y}" r=".025"/>`).join("")}
       </g>`;
 
