@@ -552,18 +552,28 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         from .faces import (FaceModelDownloadCancelled, discard_face_registration,
                             discard_imported_face_model, discover_face_models,
                             download_face_model,
-                            face_model_download_info, pinned_face_model_sha256,
+                            _FACE_DOWNLOAD_TIMEOUT, face_model_download_info,
+                            pinned_face_model_sha256,
                             register_face_model, verify_face_model)
 
         target = None
         target_root = None
         registration = None
         received_bytes = 0
+        model_info = face_model_download_info()[kind]
+        deadline = time.monotonic() + _FACE_DOWNLOAD_TIMEOUT
         outcome = "failed"
         outcome_message = "Modell konnte nicht verifiziert oder gespeichert werden."
         try:
-            update_face_download(job_id, state="running", phase="downloading", received=0,
-                                 message="Verbindung zu OpenCV Zoo wird hergestellt.")
+            with face_download_lock:
+                if face_download_job["id"] != job_id:
+                    return
+                if cancel.is_set() or face_download_job["state"] == "cancelling":
+                    raise FaceModelDownloadCancelled
+                if face_download_job["state"] != "running":
+                    raise FaceModelDownloadCancelled
+                face_download_job.update(phase="downloading", received=0,
+                                         message="Verbindung zu OpenCV Zoo wird hergestellt.")
             with face_access(enabled=False, load=False) as service:
                 target_root = service.root
                 if (getattr(ctx.config, f"face_{kind}_path")
@@ -573,26 +583,27 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                                        "und bleibt unverändert.")
                     return
 
-            model_info = face_model_download_info()[kind]
-
             def progress(received, total):
                 nonlocal received_bytes
                 received_bytes = received
                 update_face_download(job_id, received=received, total=total)
 
             target = download_face_model(target_root, kind, cancelled=cancel,
-                                        progress=progress)
+                                        progress=progress, deadline=deadline)
             with face_download_lock:
-                cancelled_before_verify = cancel.is_set()
-                if not cancelled_before_verify:
-                    if face_download_job["id"] == job_id:
-                        face_download_job.update(
+                cancelled_before_verify = (
+                    cancel.is_set() or face_download_job["id"] != job_id)
+                deadline_before_verify = time.monotonic() >= deadline
+                if not cancelled_before_verify and not deadline_before_verify:
+                    face_download_job.update(
                         phase="verifying",
                         message="Modellintegrität und OpenCV-Kompatibilität geprüft.")
             if cancelled_before_verify:
                 discard_imported_face_model(target_root, target)
                 target = None
                 raise FaceModelDownloadCancelled
+            if deadline_before_verify:
+                raise TimeoutError("Modell-Download-Zeitlimit erreicht")
 
             with face_access(enabled=False, load=False) as service:
                 if service.root != target_root:
@@ -601,7 +612,9 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                         or discover_face_models(target_root)[kind]):
                     raise FileExistsError("Ein lokales Modell wurde inzwischen importiert.")
                 with face_download_lock:
-                    cancelled_before_commit = cancel.is_set()
+                    cancelled_before_commit = (
+                        cancel.is_set() or face_download_job["id"] != job_id
+                        or face_download_job["state"] != "running")
                     if not cancelled_before_commit:
                         if face_download_job["id"] == job_id:
                             face_download_job.update(
@@ -611,6 +624,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     discard_imported_face_model(target_root, target)
                     target = None
                     raise FaceModelDownloadCancelled
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Modell-Download-Zeitlimit erreicht")
                 digest = pinned_face_model_sha256(kind, model_info["filename"])
                 registration = register_face_model(target_root, target, kind, digest)
                 attribute = f"face_{kind}_path"
