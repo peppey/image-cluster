@@ -1,4 +1,4 @@
-# Visual Atlas
+# Fotoatlas
 
 Lokale, datenschutzfreundliche Verwaltung großer Bildsammlungen: Import mit inkrementeller Synchronisation,
 lokale Bild-Embeddings, Bilderübersicht und semantische 2D-Cluster-Inseln.
@@ -89,9 +89,27 @@ Für die optionale Funktion werden das Extra `faces` und zwei **lokal vorhandene
 und SFace benötigt. Visual Atlas liefert keine Gesichtsmodellgewichte mit und lädt keine herunter. Die Dateien
 müssen ausdrücklich in den lokalen Einstellungen gewählt und die Erkennung aktiviert werden; anschließend
 werden Bilder bei der Synchronisation lokal verarbeitet.
-Der Datenordner muss unter Unix dem aktuellen Benutzer gehören und für andere Benutzer gesperrt sein;
-vorhandene Rechte werden nicht automatisch geändert. Unter Windows ist die Funktion derzeit nicht
-verfügbar, da die Zugriffsrechte dort noch nicht geprüft werden können.
+Der Import öffnet native Dateiauswahlen und speichert nur bestätigte Modelle im privaten Modellordner.
+Bekannte OpenCV-Zoo-Dateien werden mit fest hinterlegten SHA-256-LFS-Digests erkannt und geprüft:
+YuNet `face_detection_yunet_2023mar.onnx` (`8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`)
+und SFace `face_recognition_sface_2021dec.onnx` (`0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79`).
+Die Digests stammen aus den Modell-LFS-Zeigern im [OpenCV Zoo](https://github.com/opencv/opencv_zoo);
+ein passender Name allein genügt nicht. Für andere Modellversionen wählen Sie anschließend eine
+unabhängig aus vertrauenswürdiger Quelle bezogene `sha256sum`-Datei aus einem anderen Ordner aus
+(eine Zeile mit Digest und exakt dem Modell-Dateinamen); mitgelieferte Sidecar-Dateien werden nicht
+akzeptiert. Die Anwendung folgt keinen Symlinks und prüft Modelltyp und Dateihash, bevor
+die privaten Modellbytes an OpenCV übergeben werden. Prüfsummen belegen für sich genommen weder
+Herkunft noch Lizenz; Trainerdaten und Rechte bleiben vorab selbst zu prüfen. Es werden keine Gewichte
+gebündelt, heruntergeladen oder an externe Dienste übertragen.
+Zuvor ausdrücklich importierte und privat registrierte Modelle können nach erneuter Prüfung automatisch
+erkannt werden; ältere, nicht registrierte Modelleinstellungen bleiben erhalten, müssen aber vor der
+Aktivierung erneut vertrauenswürdig importiert werden. Für die sicheren Buffer-Overloads wird
+`opencv-python-headless>=4.13.0.92` benötigt. Auf POSIX-Systemen werden Datei-Deskriptoren,
+Symlink-/Hardlink-Schutz und private Verzeichnisrechte verwendet; der Import ist damit nicht an Linux
+`/proc/self/fd` gebunden. macOS wurde in der verfügbaren Linux-Umgebung nicht direkt ausgeführt und muss
+auf einem Mac gegengeprüft werden. Windows bleibt deaktiviert, weil sichere ACL-Prüfungen hier nicht
+implementiert sind. Vorhandene Rechte werden nicht automatisch geändert; Dateisystem-ACLs und
+spätere Rechteänderungen müssen Betreiber weiterhin berücksichtigen.
 
 Für selbst beschaffte Gewichte sind Herkunft, Integrität, Lizenz und gegebenenfalls kommerzielle Nutzbarkeit
 vorher selbst zu prüfen. Dieses Projekt kann keine Lizenz oder kommerzielle Nutzbarkeit beliebiger Dateien
@@ -122,6 +140,27 @@ wieder erkannt werden.
 In dieser Umgebung wurden keine echten Modellgewichte getestet; die synthetischen Tests belegen keine
 Erkennungsqualität oder Fehlerraten für reale Personen. Für die Gesichtsanalyse sind einzelne Dateien
 auf 128 MiB und 40 Millionen Pixel begrenzt.
+
+## Mehrere Geräte und NAS
+
+Fotoatlas speichert SQLite, Gesichter, Namen, Clusterlayouts, private Bildquellen und Einstellungen
+auf jedem Gerät lokal. Bestehende Quellen werden beim Upgrade als lokale Quelle weitergeführt. NAS-
+Ordner müssen ausdrücklich als gemeinsame Quelle angelegt werden. NAS-Originale werden nur gelesen.
+
+Ein optionaler gemeinsamer Cache kann auf einer NAS-Freigabe liegen, ist aber standardmäßig read-only.
+Ein Gerät erzeugt beim Hinzufügen einer gemeinsamen Quelle eine Kennung. Dieselbe Kennung muss beim
+Hinzufügen derselben Quelle auf den anderen Geräten eingetragen werden; sie ist in der Quellenliste
+sichtbar. Vergeben Sie keine privaten Namen als Kennung.
+
+Nur ein ausdrücklich als Writer eingestelltes Gerät darf den Cache beschreiben. Der Cache enthält
+Bild-Embeddings, keine Vorschaubilder, Gesichtsdaten, Personennamen oder Clusterlayouts. Nur
+Einträge für ausdrücklich gemeinsame Quellen werden verwendet. Die gemeinsamen relativen Bildpfade
+sind für alle Cache-Nutzer lesbar. Ein fehlender oder beschädigter Cache führt zur lokalen Berechnung.
+Hashwerte erkennen Beschädigungen, authentifizieren aber keine Schreibenden: Der NAS-Ordner muss
+über Zugriffsrechte vor nicht vertrauenswürdigen Änderungen geschützt werden.
+Cache-Einträge aus früheren experimentellen Versionen können inkompatibel sein; in diesem Fall wird
+lokal gerechnet. Der Cache ist kein Backup und enthält keine SQLite-Datenbank. Auf Plattformen ohne
+sichere descriptor-relative Dateisystemzugriffe bleibt der Cache deaktiviert.
 
 ## Smartphone im selben Heimnetz (optional)
 

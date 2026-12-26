@@ -66,8 +66,12 @@ async function faceContext() {
   if (!canManageFaces()) return { available: false, enabled: false, people: [] };
   try {
     const settings = await api("/faces/settings");
-    const people = settings.enabled ? (await api("/people")).people : [];
-    return { available: true, ...settings, people };
+    try {
+      const people = settings.enabled ? (await api("/people")).people : [];
+      return { available: true, ...settings, people };
+    } catch (e) {
+      return { available: true, ...settings, people: [], error: e.message };
+    }
   } catch (e) {
     return { available: false, enabled: false, people: [], error: e.message };
   }
@@ -85,6 +89,16 @@ function faceCrop(face, image) {
 async function pickFolder(title) {
   try { return (await api("/dialog/folder?title=" + encodeURIComponent(title), { method: "POST" })).path; }
   catch (e) { toast(e.message, true); return null; }
+}
+
+async function pickFaceModel(kind) {
+  try {
+    const label = kind === "yunet" ? "YuNet" : "SFace";
+    if (!confirm(`Nur ein vertrauenswürdiges ${label}-Modell importieren. Bekannte OpenCV-Zoo-Modelle werden automatisch geprüft. Für andere Modelle wählen Sie anschließend eine SHA-256-Datei aus einem separaten Ordner, die Sie unabhängig aus einer vertrauenswürdigen Quelle bezogen haben. Keine mitgelieferte Prüfsummen-Sidecar-Datei verwenden. Eine Prüfsumme beweist weder Herkunft noch Lizenz; es werden keine Dateien heruntergeladen. Fortfahren?`)) return;
+    const result = await api("/faces/models/import", { method: "POST", body: { kind, trusted: true } });
+    if (result.cancelled) return;
+    toast(kind === "yunet" ? "YuNet-Modell lokal importiert." : "SFace-Modell lokal importiert.");
+  } catch (e) { toast(e.message, true); }
 }
 
 let poller = null;
@@ -227,7 +241,7 @@ views.persons = async (el) => {
 };
 
 views.setup = async (el) => {
-  el.innerHTML = `<div class="setup panel"><h1>Willkommen bei Visual Atlas</h1>
+  el.innerHTML = `<div class="setup panel"><h1>Willkommen bei Fotoatlas</h1>
     <p class="muted">Wähle einen Ordner für Datenbank, Embeddings und Thumbnails. Deine Originalbilder werden dort <b>nicht</b> kopiert.
     Verarbeitung und Embeddings laufen vollständig lokal.</p>
     <div class="row"><input class="grow" type="text" id="p" placeholder="/pfad/zum/datenordner"><button class="secondary" id="pick">Ordner wählen …</button></div>
@@ -283,19 +297,29 @@ views.sources = async (el) => {
     el.innerHTML = `<div class="row"><h1 class="grow">Bildquellen</h1>
       <button id="sync-all" data-sync-all ${!list.length || j.running ? "disabled" : ""}>Alle synchronisieren</button></div>
       <div class="panel"><div class="row"><input class="grow" type="text" id="p" placeholder="/pfad/zu/bildern">
+        <label class="small">Art <select id="source-kind"><option value="local">Lokale Bilder auf diesem Gerät</option><option value="shared">NAS / geteilt (nur lesen)</option></select></label>
         <button class="secondary" id="pick">Ordner wählen …</button><button id="add">Hinzufügen</button></div>
+        <label id="source-id-label" class="small" hidden>Gemeinsame Quellen-ID (optional, vom anderen Gerät übernehmen)
+          <input type="text" id="source-id" maxlength="64" autocomplete="off" placeholder="Leer lassen: neue ID erzeugen"></label>
         <p class="small muted" style="margin:8px 0 0">Unterordner werden rekursiv durchsucht. Originale werden nie verändert, verschoben oder gelöscht.</p></div>
       <div id="prog">${progressHtml(j)}</div>
-      <div class="panel">${list.length ? `<table class="sources-table"><tr><th>Ordner</th><th>Bilder</th><th>Status</th><th>Letzte Sync</th><th></th></tr>
-        ${list.map(s => `<tr><td>${esc(s.path)}</td><td>${s.image_count}${s.missing_count ? ` <span class="muted small">(+${s.missing_count} fehlend)</span>` : ""}${s.error_count ? ` <span class="err small">${s.error_count} fehlerhaft</span>` : ""}</td>
+      <div class="panel">${list.length ? `<table class="sources-table"><tr><th>Ordner</th><th>Art</th><th>Bilder</th><th>Status</th><th>Letzte Sync</th><th></th></tr>
+        ${list.map(s => `<tr><td>${esc(s.path)}</td><td>${s.source_type === "shared" || s.source_type === "nas" ? `NAS / geteilt · nur lesen<br><span class="small">Quellen-ID (kopieren): <code>${esc(s.source_id)}</code></span>` : "Lokal auf diesem Gerät"}</td><td>${s.image_count}${s.missing_count ? ` <span class="muted small">(+${s.missing_count} fehlend)</span>` : ""}${s.error_count ? ` <span class="err small">${s.error_count} fehlerhaft</span>` : ""}</td>
           <td>${s.reachable ? '<span class="badge ok">erreichbar</span>' : '<span class="badge err">nicht erreichbar</span>'}</td>
           <td class="muted">${esc(fmtTime(s.last_sync_at))}</td>
           <td style="text-align:right"><button class="secondary" data-sync="${s.id}" ${j.running ? "disabled" : ""}>Synchronisieren</button>
           <button class="danger" data-rm="${s.id}" data-path="${esc(s.path)}">Entfernen</button></td></tr>`).join("")}</table>`
         : `<div class="empty">Noch keine Bildquellen.</div>`}</div>`;
-    const add = guard(async () => { await api("/sources", { method: "POST", body: { path: $("#p").value.trim() } }); toast("Quelle hinzugefügt – jetzt synchronisieren."); draw(); });
+    const add = guard(async () => {
+      const source_type = $("#source-kind").value;
+      const source_id = source_type === "shared" ? $("#source-id").value.trim() : "";
+      if (source_id && !/^[A-Za-z0-9_-]{1,64}$/.test(source_id)) return toast("Quellen-ID: nur ASCII-Buchstaben, Ziffern, _ und - (maximal 64).", true);
+      await api("/sources", { method: "POST", body: { path: $("#p").value.trim(), source_type, source_id: source_id || null } });
+      toast("Quelle hinzugefügt – jetzt synchronisieren."); await draw();
+    });
     $("#add").onclick = add;
-    $("#pick").onclick = async () => { const p = await pickFolder("Bildordner wählen"); if (p) { $("#p").value = p; add(); } };
+    $("#source-kind").onchange = () => { $("#source-id-label").hidden = $("#source-kind").value !== "shared"; };
+    $("#pick").onclick = async () => { const p = await pickFolder("Bildordner wählen"); if (p) $("#p").value = p; };
     el.onclick = guard(async e => {
       const b = e.target.closest("button"); if (!b) return;
       if (b.dataset.syncAll !== undefined) await startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw());
@@ -922,7 +946,7 @@ views.settings = async (el) => {
     <div class="panel"><h2 style="margin-top:0">Embedding-Modell</h2>
       <p>Aktiv: <b>${esc(ms.resolved)}</b> ${ms.current ? `<span class="muted">(${esc(ms.current.name)}, Version ${esc(ms.current.version)}, ${ms.current.dim} Dim.)</span>` : '<span class="muted">(noch nicht geladen)</span>'}
         ${ms.semantic ? '<span class="badge ok">semantisch</span>' : '<span class="badge warn">Fallback, nicht semantisch</span>'}</p>
-      <div class="row"><label>Modell <select id="model">
+      <div class="row"><label style="display:flex;flex-wrap:wrap;gap:4px;max-width:100%">Modell <select id="model" style="max-width:100%">
         ${["auto", "builtin-color", "open_clip:ViT-B-32:laion2b_s34b_b79k", "open_clip:ViT-B-16-SigLIP:webli"].map(m => `<option ${m === s.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</select></label>
         <label>Gerät <select id="device">${["auto", "cpu", "cuda", "mps"].map(m => `<option ${m === s.device ? "selected" : ""}>${m}</option>`).join("")}</select></label>
         <label>Batchgröße <input type="number" id="bs" min="1" max="512" value="${s.batch_size}" style="width:80px"></label>
@@ -931,6 +955,22 @@ views.settings = async (el) => {
       <p class="small muted">Bei Modellwechsel werden Embeddings des neuen Modells bei der nächsten Synchronisation erzeugt; vorhandene Embeddings anderer Modelle bleiben erhalten.</p>
       <table><tr><th>Modell</th><th>Version</th><th>Embeddings</th></tr>${ms.models.map(m => `<tr><td>${esc(m.id)}</td><td>${esc(m.version)}</td><td>${m.embedding_count}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">Noch keine.</td></tr>'}</table>
       <div class="row" style="margin-top:12px"><button class="danger" id="rebuild">Embeddings des aktiven Modells neu erstellen</button></div></div>`;
+  el.insertAdjacentHTML("beforeend", `<div class="panel"><h2 style="margin-top:0">Gemeinsamer NAS-Cache (optional)</h2>
+    <p class="small muted">Nur Bild-Embedding-Vektoren werden geteilt, keine Thumbnails.
+      Der Cache ist standardmäßig schreibgeschützt; höchstens ein Gerät darf schreiben.
+      Relative Dateinamen sind für Cache-Leser sichtbar. Gesichter, Personennamen,
+      absolute private Pfade und Clusterlayouts werden nicht in den Cache geschrieben.</p>
+    <div class="row"><input class="grow" type="text" id="shared-cache-path" value="${esc(s.shared_cache_path || "")}" placeholder="Optionaler Ordner auf der NAS-Freigabe">
+      <label><input type="checkbox" id="shared-cache-writer" ${s.shared_cache_writer ? "checked" : ""}> Dieses Gerät darf schreiben</label>
+      <button id="shared-cache-save" class="secondary">NAS-Cache speichern</button></div>
+    <p class="small">Format: <code>fotoatlas.shared-cache</code>, Version 1 · Nur kompatible Datei-/Modell-/Preprocessing-/Dimensions-Hashes werden wiederverwendet.</p></div>`);
+  $("#shared-cache-save").onclick = guard(async () => {
+    await api("/settings", { method:"PUT", body:{
+      shared_cache_path: $("#shared-cache-path").value.trim(),
+      shared_cache_writer: $("#shared-cache-writer").checked
+    }});
+    toast("Gemeinsamer NAS-Cache gespeichert.");
+  });
   el.insertAdjacentHTML("beforeend", `<div class="panel"><h2 style="margin-top:0">Sicherer Heimnetz-Zugriff</h2>
     <p>${lan.password_configured ? '<span class="badge ok">Passwort eingerichtet</span>' : '<span class="badge warn">Nicht eingerichtet</span>'}
       · Servermodus: ${lan.enabled ? '<span class="badge ok">HTTPS-LAN aktiviert</span>' : "nur localhost"}</p>
@@ -969,16 +1009,19 @@ views.settings = async (el) => {
   if (canManageFaces()) {
     const faces = await faceContext();
     el.insertAdjacentHTML("beforeend", `<section class="panel face-settings"><h2>Lokale Gesichtserkennung (Opt-in)</h2>${faceNotice}
-      ${faces.error ? `<p class="err">Schnittstelle nicht verfügbar: ${esc(faces.error)}</p>` : ""}
+      ${faces.error ? `<p class="err">Gesichtsfunktion nicht verfügbar: ${esc(faces.error)}</p>` : ""}
       <form id="face-settings-form">
         <label><input id="face-enabled" type="checkbox" ${faces.enabled ? "checked" : ""}>
           Gesichtserkennung ausdrücklich aktivieren</label>
-        <label>YuNet · absolute lokale ONNX-Datei <input id="face-yunet" type="text"
-          value="${esc(faces.yunet_path || "")}" placeholder="/lokale/modelle/face_detection_yunet.onnx" autocomplete="off"></label>
-        <label>SFace · absolute lokale ONNX-Datei <input id="face-sface" type="text"
-          value="${esc(faces.sface_path || "")}" placeholder="/lokale/modelle/face_recognition_sface.onnx" autocomplete="off"></label>
-        <p class="small muted">Keine automatischen Downloads. Modelle müssen bereits lokal vorhanden sein.
-          Aktivierung prüft Modell-Dateien und private Dateirechte. Ausschalten löscht vorhandene Daten nicht.</p>
+        <div class="row"><span class="grow"><b>YuNet</b><br><span class="small muted">${faces.yunet_available ? "Modellpfad konfiguriert" : "Noch keine lokale Modell-Datei"}</span></span>
+          <button type="button" class="secondary" id="face-yunet-import">ONNX-Datei auswählen …</button></div>
+        <div class="row"><span class="grow"><b>SFace</b><br><span class="small muted">${faces.sface_available ? "Modellpfad konfiguriert" : "Noch keine lokale Modell-Datei"}</span></span>
+          <button type="button" class="secondary" id="face-sface-import">ONNX-Datei auswählen …</button></div>
+        <p class="small muted">Keine Downloads oder gebündelten Gewichte. Nur Modelle aus vertrauenswürdiger Quelle importieren;
+          die Prüfsumme muss unabhängig bezogen werden. Sie allein belegt keine Herkunft. OpenCV lädt die Datei lokal;
+          die Schnittstellenprüfung beweist weder Herkunft noch Sicherheit. Registrierte Importe können nach erneuter
+          Prüfung automatisch erkannt werden; bestehende Modellpfade bleiben erhalten.
+          Lizenz: YuNet MIT, SFace Apache-2.0 laut OpenCV-Zoo; Rechte und Trainerdaten selbst prüfen.</p>
         <div class="row"><button ${faces.available ? "" : "disabled"}>Gesichtseinstellungen speichern</button>
           <a href="#persons">Personen und Vorschläge verwalten</a>
           <button type="button" class="danger" id="face-index-delete" ${faces.available ? "" : "disabled"}>Gesamten Gesichtsindex löschen</button></div>
@@ -986,13 +1029,15 @@ views.settings = async (el) => {
         Funktion aus. Originalbilder und der Themenindex bleiben erhalten; Backups werden dadurch nicht gelöscht.</p></section>`);
     $("#face-settings-form").onsubmit = guard(async e => {
       e.preventDefault();
-      const body = { enabled: $("#face-enabled").checked, yunet_path: $("#face-yunet").value.trim() || null,
-        sface_path: $("#face-sface").value.trim() || null };
-      if (body.enabled && (!body.yunet_path || !body.sface_path)) return toast("Zwei explizite absolute lokale Modellpfade sind erforderlich.", true);
+      const body = { enabled: $("#face-enabled").checked, yunet_path: faces.yunet_path || null,
+        sface_path: faces.sface_path || null };
+      if (body.enabled && (!body.yunet_path || !body.sface_path)) return toast("Bitte YuNet und SFace per Dateiauswahl bereitstellen.", true);
       await api("/faces/settings", { method: "PUT", body });
       toast(body.enabled ? "Lokal aktiviert. Jetzt synchronisieren, um Gesichter zu indexieren." : "Gesichtserkennung ausgeschaltet.");
       await route();
     });
+    $("#face-yunet-import").onclick = async () => { await pickFaceModel("yunet"); await route(); };
+    $("#face-sface-import").onclick = async () => { await pickFaceModel("sface"); await route(); };
     $("#face-index-delete").onclick = guard(async () => {
       if (!confirm("Gesamten Gesichtsindex mit allen Personen und Korrekturen unwiderruflich löschen?\nGesichtserkennung wird ausgeschaltet. Originalbilder bleiben erhalten.")) return;
       await api("/faces/index", { method: "DELETE" });
@@ -1028,7 +1073,7 @@ async function route() {
 function showLogin() {
   const el = $("#view");
   $("#nav").hidden = true;
-  el.innerHTML = `<form class="panel login" id="login-form"><h1>Visual Atlas anmelden</h1>
+  el.innerHTML = `<form class="panel login" id="login-form"><h1>Fotoatlas anmelden</h1>
     <p class="muted">Geschützter Zugriff im privaten Heimnetz. Der Host muss eingeschaltet und im selben WLAN/VPN erreichbar sein.</p>
     <label for="login-password">Passwort</label><input type="password" id="login-password" autocomplete="current-password" required>
     <button style="margin-top:12px">Anmelden</button></form>`;

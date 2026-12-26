@@ -1,0 +1,874 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from visual_atlas.api import create_app
+from visual_atlas.app import AppContext
+from visual_atlas.config import ConfigStore
+from visual_atlas.faces import (YuNetSFace, discover_face_models, import_face_model,
+                                pinned_face_model_sha256, register_face_model,
+                                selected_checksum_sha256)
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.fixture
+def cv2_mock(monkeypatch):
+    class Detector:
+        @staticmethod
+        def create(_framework, model_bytes, *_args):
+            if model_bytes != b"yunet":
+                raise ValueError("unexpected model buffer")
+            return Detector()
+
+        def detect(self, _image):
+            return 0, None
+
+    class Recognizer:
+        @staticmethod
+        def create(_framework, model_bytes, *_args):
+            if model_bytes != b"sface":
+                raise ValueError("unexpected model buffer")
+            return Recognizer()
+
+        def feature(self, _image):
+            return np.ones((1, 128), dtype=np.float32)
+
+    module = SimpleNamespace(FaceDetectorYN=Detector, FaceRecognizerSF=Recognizer,
+                             __version__="test", error=ValueError)
+    monkeypatch.setitem(sys.modules, "cv2", module)
+    return module
+
+
+@pytest.fixture
+def private_root(ctx):
+    ctx.s.root.chmod(0o700)
+    (ctx.s.root / "models").chmod(0o700)
+    return ctx.s.root
+
+
+def select(monkeypatch, path):
+    if path:
+        path = Path(path)
+        checksum_dir = path.parent / "checksums"
+        checksum_dir.mkdir(exist_ok=True)
+        checksum = checksum_dir / (path.name + ".sha256")
+        checksum.write_text(f"{sha(path.read_bytes())} *{path.name}\n")
+    else:
+        checksum = None
+
+    def run(*args, **kwargs):
+        checksum_dialog = "--checksum" in args[0] or "--pick-checksum" in args[0]
+        chosen = checksum if checksum_dialog else path
+        return subprocess.CompletedProcess(args[0], 0, (str(chosen) if chosen else "") + "\n", "")
+
+    monkeypatch.setattr("visual_atlas.api.subprocess.run", run)
+
+
+def body(kind="yunet"):
+    return {"kind": kind, "trusted": True}
+
+
+def test_verified_open_cv_zoo_lfs_pins():
+    assert pinned_face_model_sha256("yunet", "face_detection_yunet_2023mar.onnx") == (
+        "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    )
+    assert pinned_face_model_sha256("sface", "face_recognition_sface_2021dec.onnx") == (
+        "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+    )
+    assert pinned_face_model_sha256("yunet", "renamed.onnx") is None
+
+
+def test_selected_checksum_is_bound_to_selected_filename(tmp_path):
+    model = tmp_path / "trusted-model.onnx"
+    model.write_bytes(b"synthetic")
+    checksum_dir = tmp_path / "checksums"
+    checksum_dir.mkdir()
+    checksum = checksum_dir / "trusted-model.sha256"
+    checksum.write_text(f"{sha(model.read_bytes())} *{model.name}\n")
+    assert selected_checksum_sha256(checksum, model) == sha(b"synthetic")
+    checksum.write_text(f"{sha(b'other')} *{model.name}\n")
+    assert selected_checksum_sha256(checksum, model) == sha(b"other")
+    checksum.write_text(f"{sha(b'other')} *different.onnx\n")
+    with pytest.raises(ValueError):
+        selected_checksum_sha256(checksum, model)
+    checksum.write_text(f"{sha(b'other')}  {model.name}\n{sha(b'other')}  {model.name}\n")
+    with pytest.raises(ValueError):
+        selected_checksum_sha256(checksum, model)
+    with pytest.raises(ValueError):
+        selected_checksum_sha256(tmp_path / (model.name + ".sha256"), model)
+
+
+def test_selected_checksum_rejects_links(tmp_path):
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"model")
+    checksums = tmp_path / "checksums"
+    checksums.mkdir()
+    target = checksums / "target.sha256"
+    target.write_text(f"{sha(b'model')} *model.onnx\n")
+    for name, link in (("symlink", lambda path: path.symlink_to(target)),
+                       ("hardlink", lambda path: os.link(target, path))):
+        path = checksums / name
+        link(path)
+        with pytest.raises((OSError, ValueError)):
+            selected_checksum_sha256(path, model)
+
+
+@pytest.mark.parametrize(("kind", "digest"), [
+    ("../yunet", sha(b"yunet")),
+    ("yunet/../../escape", sha(b"yunet")),
+    ("yunet|sface", sha(b"yunet")),
+    ("yunet", "../" + "a" * 61),
+    ("yunet", "a" * 63 + "\n"),
+    ("yunet", "a" * 63 + "\x00"),
+    ("yunet", "g" * 64),
+])
+def test_import_rejects_untrusted_name_components_before_creating_files(
+        kind, digest, private_root, tmp_path, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    with pytest.raises(ValueError):
+        import_face_model(source, private_root, kind, digest)
+    assert not (private_root / "models" / "faces").exists()
+
+
+def test_import_uses_generated_descriptor_relative_names(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    real_open, real_link = os.open, os.link
+    creates, links = [], []
+
+    def recording_open(path, flags, mode=0o777, *, dir_fd=None):
+        if flags & os.O_CREAT:
+            creates.append((path, flags, mode, dir_fd))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def recording_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+        links.append((src, dst, src_dir_fd, dst_dir_fd, follow_symlinks))
+        return real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd,
+                         follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr("visual_atlas.faces.os.open", recording_open)
+    monkeypatch.setattr("visual_atlas.faces.os.link", recording_link)
+    target = import_face_model(source, private_root, "yunet", sha(b"yunet").upper())
+    assert len(creates) == len(links) == 1
+    temporary, flags, mode, directory = creates[0]
+    assert re.fullmatch(r"\.face-model-[0-9a-f]{32}\.onnx", temporary)
+    assert flags & os.O_EXCL and flags & os.O_NOFOLLOW
+    assert mode == 0o600 and directory is not None
+    src, dst, src_dir, dst_dir, follow = links[0]
+    assert src == temporary and src_dir == dst_dir == directory and not follow
+    assert dst == target.name
+    match = re.fullmatch(r"(yunet|sface)-([0-9a-f]{64})-([0-9a-f]{32})\.onnx", dst)
+    assert match and match.group(1, 2) == ("yunet", sha(b"yunet"))
+    assert target.parent == private_root / "models" / "faces"
+    assert target.read_bytes() == b"yunet"
+
+
+def test_import_destination_collision_preserves_existing_file(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    monkeypatch.setattr("visual_atlas.faces.uuid.uuid4", lambda: SimpleNamespace(hex="0" * 32))
+    target = import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    with pytest.raises(FileExistsError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    assert target.read_bytes() == b"yunet"
+    assert list(target.parent.glob(".face-model-*.onnx")) == []
+
+
+def test_import_and_loader_do_not_depend_on_procfs(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(
+        Path, "is_dir",
+        lambda path: False if str(path) == "/proc/self/fd" else real_is_dir(path),
+    )
+    models = []
+    for kind, data in (("yunet", b"yunet"), ("sface", b"sface")):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(data)
+        digest = sha(data)
+        imported = import_face_model(source, private_root, kind, digest)
+        register_face_model(private_root, imported, kind, digest)
+        models.append(imported)
+    assert YuNetSFace(*models).model_hash
+
+
+@pytest.mark.parametrize(("kind", "digest", "filename"), [
+    ("yunet|sface", "a" * 64, "yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 63 + ")", "yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 64, "../yunet-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 64, "yunet-" + "a" * 64 + "-(.*).onnx"),
+    ("yunet", "a" * 64, "sface-" + "a" * 64 + "-" + "0" * 32 + ".onnx"),
+    ("yunet", "a" * 64, "yunet-" + "b" * 64 + "-" + "0" * 32 + ".onnx"),
+])
+def test_register_rejects_regex_and_path_metacharacters(
+        kind, digest, filename, private_root):
+    model = private_root / "models" / "faces" / filename
+    with pytest.raises(ValueError):
+        register_face_model(private_root, model, kind, digest)
+    assert not (private_root / "models" / "faces").exists()
+
+
+def test_import_replacement_and_activation_integrity(ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    yunet = tmp_path / "chosen.onnx"
+    yunet.write_bytes(b"yunet")
+    select(monkeypatch, yunet)
+    response = client.post("/api/faces/models/import", json=body())
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    first = Path(ctx.config.face_yunet_path)
+    assert first.read_bytes() == b"yunet"
+    assert first.stat().st_mode & 0o777 == 0o600
+    assert first.parent.stat().st_mode & 0o777 == 0o700
+    assert str(yunet) not in response.text
+
+    sface = tmp_path / "other.onnx"
+    sface.write_bytes(b"sface")
+    select(monkeypatch, sface)
+    assert client.post("/api/faces/models/import", json=body("sface")).status_code == 200
+    second = Path(ctx.config.face_sface_path)
+    YuNetSFace(first, second)
+    first.write_bytes(b"altered")
+    with pytest.raises(ValueError):
+        YuNetSFace(first, second)
+    first.write_bytes(b"yunet")
+
+    select(monkeypatch, yunet)
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    assert Path(ctx.config.face_yunet_path) != first
+    assert first.read_bytes() == b"yunet"
+
+
+def test_pinned_model_import_skips_checksum_dialog(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "face_detection_yunet_2023mar.onnx"
+    source.write_bytes(b"yunet")
+    monkeypatch.setattr(
+        "visual_atlas.faces.pinned_face_model_sha256",
+        lambda kind, filename: sha(b"yunet")
+        if (kind, filename) == ("yunet", source.name) else None,
+    )
+
+    def run(args, **kwargs):
+        assert "--checksum" not in args and "--pick-checksum" not in args
+        return subprocess.CompletedProcess(args, 0, str(source) + "\n", "")
+
+    monkeypatch.setattr("visual_atlas.api.subprocess.run", run)
+    response = TestClient(create_app(ctx)).post("/api/faces/models/import", json=body())
+    assert response.status_code == 200
+    assert Path(ctx.config.face_yunet_path).read_bytes() == b"yunet"
+
+
+def test_failed_import_never_replaces_configured_model(ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    previous = Path(ctx.config.face_yunet_path)
+    source.write_bytes(b"sface")
+    for request in (body(), body()):
+        response = client.post("/api/faces/models/import", json=request)
+        assert response.status_code == 400
+        assert "unexpected model buffer" not in response.text and str(source) not in response.text
+        assert Path(ctx.config.face_yunet_path) == previous
+        assert previous.read_bytes() == b"yunet"
+    source.write_bytes(b"yunet")
+    monkeypatch.setattr(ctx.store, "save", lambda: (_ for _ in ()).throw(OSError("secret")))
+    response = client.post("/api/faces/models/import", json=body())
+    assert response.status_code == 400 and "secret" not in response.text
+    assert Path(ctx.config.face_yunet_path) == previous and previous.exists()
+
+
+def test_import_rejects_checksum_for_another_filename(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    checksum_dir = tmp_path / "checksums"
+    checksum_dir.mkdir()
+    checksum = checksum_dir / "source.sha256"
+    checksum.write_text(f"{sha(b'yunet')} *different-model.onnx\n")
+    results = [str(source) + "\n", str(checksum) + "\n"]
+    monkeypatch.setattr(
+        "visual_atlas.api.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, results.pop(0), ""),
+    )
+    response = client.post("/api/faces/models/import", json=body())
+    assert response.status_code == 400
+    assert "different-model" not in response.text and str(tmp_path) not in response.text
+    assert ctx.config.face_yunet_path is None
+    assert not (private_root / "models" / "faces").exists()
+
+
+def test_cancel_invalid_body_and_native_failure(ctx, private_root, monkeypatch):
+    client = TestClient(create_app(ctx))
+    select(monkeypatch, "")
+    assert client.post("/api/faces/models/import", json=body()).json() == {"cancelled": True}
+    for request in ({**body(), "path": "/etc/passwd"}, {**body(), "trusted": False},
+                    {**body(), "trusted": 1},
+                    {**body(), "expected_sha256": "z" * 64}):
+        response = client.post("/api/faces/models/import", json=request)
+        assert response.status_code in (400, 422)
+        assert response.headers["cache-control"] == "no-store"
+    monkeypatch.setattr("visual_atlas.api.subprocess.run", lambda *a, **k:
+                        (_ for _ in ()).throw(OSError("secret")))
+    response = client.post("/api/faces/models/import", json=body())
+    assert response.status_code == 400 and "secret" not in response.text
+    assert ctx.config.face_yunet_path is None
+
+
+def test_symlinks_hardlinks_private_directories_and_bounds(private_root, tmp_path, cv2_mock, monkeypatch):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    link = tmp_path / "link.onnx"
+    link.symlink_to(source)
+    with pytest.raises((OSError, ValueError)):
+        import_face_model(link, private_root, "yunet", sha(b"yunet"))
+    alias = tmp_path / "alias.onnx"
+    os.link(source, alias)
+    with pytest.raises(ValueError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    alias.unlink()
+    parent = tmp_path / "linked-dir"
+    parent.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        import_face_model(parent / source.name, private_root, "yunet", sha(b"yunet"))
+    private_root.chmod(0o755)
+    with pytest.raises(ValueError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    private_root.chmod(0o700)
+    monkeypatch.setattr("visual_atlas.faces._MAX_FILE_BYTES", 4)
+    with pytest.raises(ValueError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+
+
+def test_destination_symlink_and_tampering(ctx, private_root, tmp_path, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (private_root / "models" / "faces").symlink_to(outside, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    assert not list(outside.iterdir())
+
+
+def test_missing_opencv_fails_closed(private_root, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    with pytest.raises(ImportError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    assert not (private_root / "models" / "faces").exists()
+
+
+def test_private_root_allows_readable_but_not_writable_models_dir(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    models = private_root / "models"
+    models.chmod(0o755)
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    assert models.stat().st_mode & 0o777 == 0o755
+    assert discover_face_models(private_root)["yunet"] == ctx.config.face_yunet_path
+    models.chmod(0o775)
+    assert discover_face_models(private_root)["yunet"] is None
+    assert client.post("/api/faces/models/import", json=body()).status_code == 400
+    assert models.stat().st_mode & 0o777 == 0o775
+
+
+def test_source_changed_during_copy_is_rejected(private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    original_read = os.read
+    modified = False
+
+    def racing_read(fd, size):
+        nonlocal modified
+        data = original_read(fd, size)
+        if data and not modified:
+            modified = True
+            source.write_bytes(b"sface")
+        return data
+
+    monkeypatch.setattr("visual_atlas.faces.os.read", racing_read)
+    with pytest.raises(ValueError):
+        import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    assert not (private_root / "models" / "faces").exists()
+
+
+def test_imported_model_hardlink_rejected_on_activation(private_root, tmp_path, cv2_mock):
+    yunet = tmp_path / "yunet.onnx"
+    sface = tmp_path / "sface.onnx"
+    yunet.write_bytes(b"yunet")
+    sface.write_bytes(b"sface")
+    imported_yunet = import_face_model(yunet, private_root, "yunet", sha(b"yunet"))
+    imported_sface = import_face_model(sface, private_root, "sface", sha(b"sface"))
+    os.link(imported_yunet, tmp_path / "extra-link")
+    with pytest.raises(ValueError):
+        YuNetSFace(imported_yunet, imported_sface)
+
+
+def test_imported_digest_is_checked_after_restart(ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    for kind, data in (("yunet", b"yunet"), ("sface", b"sface")):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(data)
+        select(monkeypatch, source)
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
+    assert client.put("/api/faces/settings", json={"enabled": True}).status_code == 200
+    model = Path(ctx.config.face_yunet_path)
+    ctx.close()
+    model.write_bytes(b"tampered")
+    restarted = AppContext(ConfigStore(tmp_path / "cfg"))
+    try:
+        result = TestClient(create_app(restarted)).get("/api/people")
+        assert result.status_code == 400
+        assert str(model) not in result.text
+    finally:
+        restarted.close()
+
+
+def test_lan_and_origin_blocked_before_dialog(ctx, private_root, monkeypatch):
+    monkeypatch.setattr("visual_atlas.api.subprocess.run",
+                        lambda *a, **k: pytest.fail("dialog must not run"))
+    ctx.config.lan_password_hash = "configured"
+    client = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                        base_url="https://atlas.test", client=("192.168.1.25", 1234))
+    response = client.post("/api/faces/models/import", json=body(),
+                           headers={"origin": "https://atlas.test"})
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    local = TestClient(create_app(ctx))
+    assert local.post("/api/faces/models/import", json=body(),
+                      headers={"origin": "https://evil.test"}).status_code == 403
+
+
+def test_settings_cannot_replace_paths_but_preserves_legacy(ctx, private_root, tmp_path, monkeypatch):
+    class Backend:
+        def __init__(self, *_args):
+            self.model_hash = "legacy"
+
+    monkeypatch.setattr("visual_atlas.faces.YuNetSFace", Backend)
+    ctx.config.face_yunet_path = str(tmp_path / "legacy-yunet.onnx")
+    ctx.config.face_sface_path = str(tmp_path / "legacy-sface.onnx")
+    client = TestClient(create_app(ctx))
+    response = client.put("/api/faces/settings", json={
+        "enabled": True, "yunet_path": str(tmp_path / "arbitrary.onnx"),
+        "sface_path": ctx.config.face_sface_path,
+    })
+    assert response.status_code == 400
+    assert not ctx.config.face_enabled
+    assert ctx.config.face_yunet_path.endswith("legacy-yunet.onnx")
+    result = client.put("/api/faces/settings", json={"enabled": True})
+    assert result.status_code == 400
+    assert "importieren" in result.json()["error"]["message"]
+    assert not ctx.config.face_enabled
+    assert ctx.config.face_yunet_path.endswith("legacy-yunet.onnx")
+
+
+def test_enabled_legacy_configuration_requires_and_allows_sequential_reimport(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    ctx.config.face_yunet_path = str(tmp_path / "legacy-yunet.onnx")
+    ctx.config.face_sface_path = str(tmp_path / "legacy-sface.onnx")
+    ctx.config.face_enabled = True
+    ctx.store.save()
+    client = TestClient(create_app(ctx))
+    result = client.get("/api/people")
+    assert result.status_code == 400 and "importieren" in result.text
+    assert str(tmp_path) not in result.text
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(kind.encode())
+        select(monkeypatch, source)
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
+        assert ctx.config.face_enabled
+        if kind == "yunet":
+            assert ctx.config.face_sface_path.endswith("legacy-sface.onnx")
+            assert client.get("/api/people").status_code == 400
+    assert client.get("/api/people").status_code == 200
+    saved = ConfigStore(tmp_path / "cfg").config
+    assert saved.face_enabled and saved.face_yunet_path == ctx.config.face_yunet_path
+
+
+@pytest.mark.parametrize("attack", ["missing", "corrupt", "symlink", "hardlink"])
+def test_backend_reload_rejects_modified_registration(
+        attack, ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(kind.encode())
+        select(monkeypatch, source)
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
+    assert client.put("/api/faces/settings", json={"enabled": True}).status_code == 200
+    paths = (Path(ctx.config.face_yunet_path), Path(ctx.config.face_sface_path))
+    ctx.close()
+    record = next(paths[0].parent.glob(".trust-yunet-*.json"))
+    if attack == "missing":
+        record.unlink()
+    elif attack == "corrupt":
+        record.write_text("{}")
+    elif attack == "symlink":
+        moved = tmp_path / "record"
+        record.rename(moved)
+        record.symlink_to(moved)
+    else:
+        os.link(record, tmp_path / "record")
+    with pytest.raises((OSError, ValueError)):
+        YuNetSFace(*paths)
+    restarted = AppContext(ConfigStore(tmp_path / "cfg"))
+    try:
+        result = TestClient(create_app(restarted)).get("/api/people")
+        assert result.status_code == 400
+        assert "importieren" in result.text and str(tmp_path) not in result.text
+        assert restarted.config.face_enabled
+        assert restarted.config.face_yunet_path == str(paths[0])
+    finally:
+        restarted.close()
+
+
+def test_unregistered_model_names_do_not_trigger_backend(
+        private_root, tmp_path, monkeypatch, cv2_mock):
+    models = private_root / "models" / "faces"
+    models.mkdir(mode=0o700)
+    paths = tuple(models / f"{kind}-{sha(kind.encode())}-{'a' * 32}.onnx"
+                  for kind in ("yunet", "sface"))
+    for path, data in zip(paths, (b"yunet", b"sface")):
+        path.write_bytes(data)
+        path.chmod(0o600)
+    monkeypatch.setattr("visual_atlas.faces._check_model_type",
+                        lambda *_: pytest.fail("unregistered ONNX must not be loaded"))
+    with pytest.raises(ValueError):
+        YuNetSFace(*paths)
+
+
+def test_legacy_paths_are_checked_before_backend_constructor(
+        ctx, private_root, tmp_path, monkeypatch):
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"legacy-{kind}.onnx"
+        source.write_bytes(kind.encode())
+        setattr(ctx.config, f"face_{kind}_path", str(source))
+    ctx.config.face_enabled = True
+    monkeypatch.setattr("visual_atlas.faces.YuNetSFace",
+                        lambda *_: pytest.fail("unregistered backend must not be constructed"))
+    response = TestClient(create_app(ctx)).get("/api/people")
+    assert response.status_code == 400
+    assert "importieren" in response.text and str(tmp_path) not in response.text
+    assert ctx.config.face_enabled
+
+
+def test_backend_validates_both_registrations_before_model_parsing(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    yunet = Path(ctx.config.face_yunet_path)
+    sface = yunet.parent / f"sface-{sha(b'sface')}-{'a' * 32}.onnx"
+    sface.write_bytes(b"sface")
+    sface.chmod(0o600)
+    monkeypatch.setattr("visual_atlas.faces._check_model_type",
+                        lambda *_: pytest.fail("unregistered pair must not reach OpenCV"))
+    with pytest.raises(ValueError):
+        YuNetSFace(yunet, sface)
+
+
+@pytest.mark.parametrize("attack", ["model", "model-link", "model-symlink", "record", "permissions"])
+def test_cached_backend_is_invalidated_after_model_or_trust_change(
+        attack, ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(kind.encode())
+        select(monkeypatch, source)
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
+    assert client.put("/api/faces/settings", json={"enabled": True}).status_code == 200
+    assert client.get("/api/people").status_code == 200
+    model = Path(ctx.config.face_yunet_path)
+    if attack == "model":
+        model.write_bytes(b"tampered")
+    elif attack == "model-link":
+        os.link(model, tmp_path / "model-link")
+    elif attack == "model-symlink":
+        moved = tmp_path / "model-moved"
+        model.rename(moved)
+        model.symlink_to(moved)
+    elif attack == "record":
+        next(model.parent.glob(".trust-yunet-*.json")).unlink()
+    else:
+        (private_root / "models").chmod(0o775)
+    response = client.get("/api/people")
+    assert response.status_code == 400
+    assert "importieren" in response.text and str(tmp_path) not in response.text
+    assert ctx.s._face_store is None
+    assert ctx.config.face_enabled and ctx.config.face_yunet_path == str(model)
+
+
+def test_registered_backend_hash_covers_model_configuration(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(kind.encode())
+        select(monkeypatch, source)
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
+    paths = (Path(ctx.config.face_yunet_path), Path(ctx.config.face_sface_path))
+    assert YuNetSFace(*paths).model_hash != YuNetSFace(*paths, score_threshold=0.95).model_hash
+
+
+def test_registered_models_are_rediscovered_after_restart_and_can_be_enabled(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    client = TestClient(create_app(ctx))
+    expected = {}
+    for kind in ("yunet", "sface"):
+        source = tmp_path / f"{kind}.onnx"
+        source.write_bytes(kind.encode())
+        select(monkeypatch, source)
+        assert client.post("/api/faces/models/import", json=body(kind)).status_code == 200
+        expected[kind] = getattr(ctx.config, f"face_{kind}_path")
+    ctx.config.face_yunet_path = ctx.config.face_sface_path = None
+    ctx.store.save()
+    ctx.close()
+    restarted = AppContext(ConfigStore(tmp_path / "cfg"))
+    try:
+        new_client = TestClient(create_app(restarted))
+        settings = new_client.get("/api/faces/settings").json()
+        assert settings["yunet_path"] == expected["yunet"]
+        assert settings["sface_path"] == expected["sface"]
+        assert restarted.config.face_yunet_path is None
+        result = new_client.put("/api/faces/settings", json={
+            "enabled": True, "yunet_path": settings["yunet_path"], "sface_path": settings["sface_path"],
+        })
+        assert result.status_code == 200
+        assert restarted.config.face_yunet_path == expected["yunet"]
+        assert restarted.config.face_sface_path == expected["sface"]
+    finally:
+        restarted.close()
+
+
+def test_discovery_rechecks_records_model_type_integrity_and_permissions(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    model = Path(ctx.config.face_yunet_path)
+    record = next(model.parent.glob(".trust-yunet-*.json"))
+    original_record = record.read_bytes()
+    assert record.stat().st_mode & 0o777 == 0o600
+    assert discover_face_models(private_root)["yunet"] == str(model)
+    model.write_bytes(b"sface")
+    assert discover_face_models(private_root)["yunet"] is None
+    model.write_bytes(b"yunet")
+    model.chmod(0o644)
+    assert discover_face_models(private_root)["yunet"] is None
+    model.chmod(0o600)
+    record.chmod(0o644)
+    assert discover_face_models(private_root)["yunet"] is None
+    record.chmod(0o600)
+    record.write_text(json.dumps({"kind": "yunet", "file": "../escape.onnx", "sha256": sha(b"yunet")}))
+    assert discover_face_models(private_root)["yunet"] is None
+    record.write_bytes(original_record)
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    assert discover_face_models(private_root)["yunet"] is None
+
+
+@pytest.mark.parametrize("attacked", ["record-symlink", "record-hardlink", "model-symlink", "model-hardlink"])
+def test_discovery_rejects_linked_records_and_models(
+        attacked, ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    model = Path(ctx.config.face_yunet_path)
+    record = next(model.parent.glob(".trust-yunet-*.json"))
+    target = record if attacked.startswith("record") else model
+    alias = tmp_path / "alias"
+    if attacked.endswith("symlink"):
+        target.rename(alias)
+        target.symlink_to(alias)
+    else:
+        os.link(target, alias)
+    assert discover_face_models(private_root)["yunet"] is None
+
+
+def test_registry_update_failure_preserves_working_configuration(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    previous = ctx.config.face_yunet_path
+    records = set((private_root / "models" / "faces").glob(".trust-*.json"))
+    original_link = os.link
+
+    def failing_link(src, dst, *args, **kwargs):
+        if str(dst).startswith(".trust-"):
+            raise OSError("private error")
+        return original_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("visual_atlas.faces.os.link", failing_link)
+    response = client.post("/api/faces/models/import", json=body())
+    assert response.status_code == 400
+    assert "private error" not in response.text
+    assert ctx.config.face_yunet_path == previous
+    assert ConfigStore(tmp_path / "cfg").config.face_yunet_path == previous
+    assert set((private_root / "models" / "faces").glob(".trust-*.json")) == records
+    assert discover_face_models(private_root)["yunet"] == previous
+
+
+def test_config_save_failure_removes_new_registry_entry(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    previous = ctx.config.face_yunet_path
+    records = set((private_root / "models" / "faces").glob(".trust-*.json"))
+    monkeypatch.setattr(ctx.store, "save", lambda: (_ for _ in ()).throw(OSError("secret")))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 400
+    assert ctx.config.face_yunet_path == previous
+    assert ConfigStore(tmp_path / "cfg").config.face_yunet_path == previous
+    assert set((private_root / "models" / "faces").glob(".trust-*.json")) == records
+
+
+def test_failed_registry_cleanup_still_preserves_existing_configuration(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    previous = ctx.config.face_yunet_path
+    monkeypatch.setattr(ctx.store, "save", lambda: (_ for _ in ()).throw(OSError("secret")))
+    monkeypatch.setattr("visual_atlas.faces.discard_face_registration",
+                        lambda *_: (_ for _ in ()).throw(OSError("secret")))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 400
+    assert ctx.config.face_yunet_path == previous
+    assert client.get("/api/faces/settings").json()["yunet_path"] == previous
+
+
+def test_registry_fsync_failure_keeps_previous_model(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    import stat
+
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    previous = ctx.config.face_yunet_path
+    records = set((private_root / "models" / "faces").glob(".trust-*.json"))
+    original_fsync = os.fsync
+
+    def failing_directory_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("secret")
+        original_fsync(fd)
+
+    monkeypatch.setattr("visual_atlas.faces.os.fsync", failing_directory_fsync)
+    assert client.post("/api/faces/models/import", json=body()).status_code == 400
+    assert ctx.config.face_yunet_path == previous
+    assert set((private_root / "models" / "faces").glob(".trust-*.json")) == records
+
+
+def test_discovery_rejects_model_changed_during_type_check(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    model = Path(ctx.config.face_yunet_path)
+    monkeypatch.setattr("visual_atlas.faces._check_model_type",
+                        lambda *_: model.write_bytes(b"sface"))
+    assert discover_face_models(private_root)["yunet"] is None
+
+
+def test_discovery_never_promotes_unregistered_models(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    unregistered = import_face_model(source, private_root, "yunet", sha(b"yunet"))
+    assert discover_face_models(private_root)["yunet"] is None
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    assert discover_face_models(private_root)["yunet"] == ctx.config.face_yunet_path
+    assert discover_face_models(private_root)["yunet"] != str(unregistered)
+
+
+def test_discovery_rejects_oversized_and_duplicate_key_records(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    record = next((private_root / "models" / "faces").glob(".trust-yunet-*.json"))
+    record.write_text("x" * 2048)
+    assert discover_face_models(private_root)["yunet"] is None
+    record.write_text('{"kind":"yunet","kind":"sface","file":"x","sha256":"x"}')
+    assert discover_face_models(private_root)["yunet"] is None
+
+
+def test_registration_limit_fails_without_losing_previous_settings(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    previous = ctx.config.face_yunet_path
+    monkeypatch.setattr("visual_atlas.faces._MAX_TRUST_RECORDS", 1)
+    assert client.post("/api/faces/models/import", json=body()).status_code == 400
+    assert ctx.config.face_yunet_path == previous
+    assert discover_face_models(private_root)["yunet"] == previous
+
+
+def test_discovery_checks_type_not_just_registered_hash(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    assert TestClient(create_app(ctx)).post("/api/faces/models/import", json=body()).status_code == 200
+    directory = private_root / "models" / "faces"
+    record = next(directory.glob(".trust-yunet-*.json"))
+    wrong_name = f"yunet-{sha(b'sface')}-{'a' * 32}.onnx"
+    wrong = directory / wrong_name
+    wrong.write_bytes(b"sface")
+    wrong.chmod(0o600)
+    record.write_text(json.dumps({"kind": "yunet", "file": wrong_name, "sha256": sha(b"sface")}))
+    assert discover_face_models(private_root)["yunet"] is None
+
+
+def test_existing_configured_path_has_priority_over_discovery(
+        ctx, private_root, tmp_path, monkeypatch, cv2_mock):
+    source = tmp_path / "source.onnx"
+    source.write_bytes(b"yunet")
+    select(monkeypatch, source)
+    client = TestClient(create_app(ctx))
+    assert client.post("/api/faces/models/import", json=body()).status_code == 200
+    legacy = str(tmp_path / "legacy.onnx")
+    ctx.config.face_yunet_path = legacy
+    assert client.get("/api/faces/settings").json()["yunet_path"] == legacy
+    assert ctx.config.face_yunet_path == legacy

@@ -4,11 +4,11 @@
 #endif
 
 [Setup]
-AppName=Visual Atlas
+AppName=Fotoatlas
 AppVersion={#AppVersion}
 AppPublisher=peppey
-DefaultDirName={autopf}\Visual Atlas
-DefaultGroupName=Visual Atlas
+DefaultDirName={autopf}\Fotoatlas
+DefaultGroupName=Fotoatlas
 OutputDir=..\..\dist
 OutputBaseFilename=VisualAtlas-{#AppVersion}-windows-setup
 Compression=lzma2
@@ -21,8 +21,8 @@ UninstallDisplayIcon={app}\VisualAtlas.exe
 Source: "..\..\dist\VisualAtlas\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
-Name: "{group}\Visual Atlas"; Filename: "{app}\VisualAtlas.exe"
-Name: "{autodesktop}\Visual Atlas"; Filename: "{app}\VisualAtlas.exe"; Tasks: desktopicon
+Name: "{group}\Fotoatlas"; Filename: "{app}\VisualAtlas.exe"
+Name: "{autodesktop}\Fotoatlas"; Filename: "{app}\VisualAtlas.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Desktop-Verknüpfung erstellen"; Flags: unchecked

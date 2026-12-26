@@ -20,7 +20,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from . import __version__, storage
 from .app import AppContext
@@ -39,6 +39,8 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
 class PathBody(BaseModel):
     path: str
+    source_type: Literal["local", "shared", "nas"] = "local"
+    source_id: str | None = None
 
 
 class StorageBody(BaseModel):
@@ -55,6 +57,8 @@ class SettingsBody(BaseModel):
     model: str | None = None
     batch_size: int | None = None
     workers: int | None = None
+    shared_cache_path: str | None = None
+    shared_cache_writer: bool | None = None
 
 
 class RebuildBody(BaseModel):
@@ -73,6 +77,14 @@ class FaceSettingsBody(BaseModel):
     enabled: bool
     yunet_path: str | None = None
     sface_path: str | None = None
+
+
+class FaceModelImportBody(BaseModel):
+    kind: Literal["yunet", "sface"]
+    trusted: StrictBool
+
+    class Config:
+        extra = "forbid"
 
 
 class PersonBody(BaseModel):
@@ -115,7 +127,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             if (not parsed.hostname or parsed.netloc != configured_host or parsed.path
                     or parsed.username or parsed.password or not valid_port):
                 raise ValueError(f"Ungültiger erlaubter LAN-Host: {configured_host}")
-    app = FastAPI(title="Visual Atlas", version=__version__)
+    app = FastAPI(title="Fotoatlas", version=__version__)
     app.state.ctx = ctx
     app.state.lan_enabled = lan_enabled
     sessions: dict[str, float] = {}
@@ -158,7 +170,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             face_metadata_path(path)
             or (path.rstrip("/") == "/api/search"
                 and ("person_id" in request.query_params or "person_name" in request.query_params))
-            or path in {"/api/dialog/folder", "/api/storage", "/api/storage/check", "/api/storage/set",
+            or path in {"/api/dialog/folder", "/api/dialog/file", "/api/faces/models/import",
+                     "/api/storage", "/api/storage/check", "/api/storage/set",
                      "/api/settings", "/api/embeddings/rebuild", "/api/lan", "/api/lan/password",
                      "/api/sources", "/api/sync", "/api/sync/status", "/api/sync/cancel",
                      "/api/clusters/recalculate"}
@@ -379,7 +392,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     @app.post("/api/sources")
     def add_source(body: PathBody):
-        return {"id": ctx.add_source(body.path)}
+        return {"id": ctx.add_source(body.path, body.source_type, body.source_id)}
 
     @app.delete("/api/sources/{source_id}")
     def remove_source(source_id: int):
@@ -403,27 +416,129 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     # ---------- Gesichter (nur lokal) ----------
     def face_settings_data():
-        return {"enabled": ctx.config.face_enabled, "yunet_path": ctx.config.face_yunet_path,
-                "sface_path": ctx.config.face_sface_path}
+        from .faces import discover_face_models
+        discovered = (discover_face_models(ctx.s.root)
+                      if ctx.configured and (not ctx.config.face_yunet_path or not ctx.config.face_sface_path)
+                      else {"yunet": None, "sface": None})
+        yunet = ctx.config.face_yunet_path or discovered["yunet"]
+        sface = ctx.config.face_sface_path or discovered["sface"]
+        return {"enabled": ctx.config.face_enabled, "yunet_path": yunet,
+                "sface_path": sface, "yunet_available": bool(yunet),
+                "sface_available": bool(sface),
+                "license": {"yunet": "OpenCV Zoo: MIT", "sface": "OpenCV Zoo: Apache-2.0",
+                            "notice": "Rechte/Trainerdaten selbst prüfen; keine Gewichte gebündelt."}}
 
     @app.get("/api/faces/settings")
     def face_settings():
         with face_access(enabled=False, load=False):
             return face_settings_data()
 
+    @app.post("/api/faces/models/import")
+    def import_face_model(body: FaceModelImportBody):
+        if not body.trusted:
+            raise AtlasError("Die vertrauenswürdige Modellherkunft muss bestätigt werden.")
+        with face_access(enabled=False, load=False):
+            pass
+        title = "Vertrauenswürdiges YuNet-ONNX wählen" if body.kind == "yunet" else "Vertrauenswürdiges SFace-ONNX wählen"
+        cmd = ([sys.executable, "--pick-file", title] if getattr(sys, "frozen", False)
+               else [sys.executable, "-m", "visual_atlas.dialog", "--file", title])
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise AtlasError("Dateiauswahl nicht verfügbar.") from None
+        if result.returncode != 0:
+            raise AtlasError("Dateiauswahl nicht verfügbar.") from None
+        selected = result.stdout.rstrip("\r\n")
+        if not selected:
+            return {"cancelled": True}
+        from .faces import (discard_face_registration, import_face_model,
+                            pinned_face_model_sha256, register_face_model,
+                            selected_checksum_sha256, verify_face_model)
+        model_path = Path(selected)
+        expected_sha256 = pinned_face_model_sha256(body.kind, model_path.name)
+        if expected_sha256 is None:
+            checksum_title = "Vertrauenswürdige SHA-256-Datei wählen"
+            checksum_cmd = (
+                [sys.executable, "--pick-checksum", checksum_title]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "visual_atlas.dialog", "--checksum", checksum_title]
+            )
+            try:
+                checksum_result = subprocess.run(
+                    checksum_cmd, capture_output=True, text=True, timeout=600)
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                raise AtlasError("Dateiauswahl der Prüfsumme nicht verfügbar.") from None
+            if checksum_result.returncode != 0:
+                raise AtlasError("Dateiauswahl der Prüfsumme nicht verfügbar.") from None
+            checksum_path = checksum_result.stdout.rstrip("\r\n")
+            if not checksum_path:
+                return {"cancelled": True}
+            try:
+                expected_sha256 = selected_checksum_sha256(Path(checksum_path), model_path)
+            except (OSError, ValueError):
+                raise AtlasError("Prüfsummendatei muss unabhängig gewählt sein und exakt zum Modell passen.") from None
+        with face_access(enabled=False, load=False) as service:
+            try:
+                target = import_face_model(model_path, service.root, body.kind, expected_sha256)
+                registration = register_face_model(service.root, target, body.kind, expected_sha256)
+                attribute = "face_yunet_path" if body.kind == "yunet" else "face_sface_path"
+                old_path, old_store = getattr(ctx.config, attribute), service._face_store
+                setattr(ctx.config, attribute, str(target))
+                service._face_store = None
+                try:
+                    if ctx.config.face_enabled:
+                        verify_face_model(service.root, body.kind, target)
+                        other_kind = "sface" if body.kind == "yunet" else "yunet"
+                        other_path = getattr(ctx.config, f"face_{other_kind}_path")
+                        try:
+                            if not other_path:
+                                raise ValueError("Modell fehlt")
+                            verify_face_model(service.root, other_kind, Path(other_path))
+                        except Exception:
+                            # Eine aktivierte Altkonfiguration kann schrittweise neu
+                            # importiert werden, bleibt aber bis dahin nicht ladbar.
+                            pass
+                        else:
+                            service.face_store()
+                            service.repo.clear_cluster_layouts()
+                    ctx.store.save()
+                except Exception:
+                    setattr(ctx.config, attribute, old_path)
+                    service._face_store = old_store
+                    try:
+                        discard_face_registration(service.root, registration)
+                    except (OSError, ValueError):
+                        pass
+                    raise
+            except Exception:
+                raise AtlasError("Modellimport fehlgeschlagen. Vertrauenswürdige Prüfsumme, "
+                                 "Modelltyp, OpenCV und private Dateirechte prüfen.") from None
+            return {"cancelled": False, **face_settings_data()}
+
     @app.put("/api/faces/settings")
     def put_face_settings(body: FaceSettingsBody):
         with face_access(enabled=False, load=False) as service:
-            if body.enabled and (not body.yunet_path or not body.sface_path
-                                 or not Path(body.yunet_path).is_absolute()
-                                 or not Path(body.sface_path).is_absolute()):
-                raise AtlasError("Zwei absolute lokale Modellpfade sind erforderlich.")
+            from .faces import discover_face_models
+            discovered = (discover_face_models(service.root)
+                          if not ctx.config.face_yunet_path or not ctx.config.face_sface_path
+                          else {"yunet": None, "sface": None})
+            selected_yunet = ctx.config.face_yunet_path or discovered["yunet"]
+            selected_sface = ctx.config.face_sface_path or discovered["sface"]
+            if ((body.yunet_path is not None and body.yunet_path != selected_yunet)
+                    or (body.sface_path is not None and body.sface_path != selected_sface)):
+                raise AtlasError("Modellpfade können nur über den lokalen Import geändert werden.")
+            yunet_path = selected_yunet if body.enabled else ctx.config.face_yunet_path
+            sface_path = selected_sface if body.enabled else ctx.config.face_sface_path
+            if body.enabled and (not yunet_path or not sface_path
+                                  or not Path(yunet_path or "").is_absolute()
+                                  or not Path(sface_path or "").is_absolute()):
+                raise AtlasError("Bitte YuNet- und SFace-ONNX-Dateien auswählen.")
             old = (ctx.config.face_enabled, ctx.config.face_yunet_path,
                    ctx.config.face_sface_path, service._face_store,
                    ctx.config.cluster_person_weight)
             ctx.config.face_enabled = body.enabled
-            ctx.config.face_yunet_path = body.yunet_path
-            ctx.config.face_sface_path = body.sface_path
+            ctx.config.face_yunet_path = yunet_path
+            ctx.config.face_sface_path = sface_path
             service._face_store = None
             try:
                 if body.enabled:
@@ -899,11 +1014,14 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         c = ctx.config
         return {"storage_path": c.storage_path, "device": c.device, "model": c.model,
                 "batch_size": c.batch_size, "workers": c.workers, "model_status": ctx.model_status(),
+                "shared_cache_path": c.shared_cache_path,
+                "shared_cache_writer": c.shared_cache_writer,
                 "usage": storage.usage(Path(c.storage_path))}
 
     @app.put("/api/settings")
     def put_settings(body: SettingsBody):
-        ctx.update_settings(body.device, body.model, body.batch_size, body.workers)
+        ctx.update_settings(body.device, body.model, body.batch_size, body.workers,
+                            body.shared_cache_path, body.shared_cache_writer)
         return settings()
 
     @app.post("/api/embeddings/rebuild")
