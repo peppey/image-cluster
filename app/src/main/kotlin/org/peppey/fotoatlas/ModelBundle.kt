@@ -15,6 +15,7 @@ import java.security.MessageDigest
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.net.URI
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipInputStream
 import java.util.Locale
@@ -22,6 +23,11 @@ import java.util.Locale
 internal data class ModelManifest(
     val name: String,
     val version: String,
+    val modelId: String,
+    val checkpointSha256: String,
+    val sourceUrl: String,
+    val licenseExpression: String,
+    val exporter: String,
     val embeddingDimensions: Int,
     val imageInput: String,
     val imageOutput: String,
@@ -59,12 +65,28 @@ internal data class ModelManifest(
             require(json.getString("image_preprocessing") == PREPROCESSING) {
                 "Unbekannte Bildvorverarbeitung"
             }
+            require(json.getString("image_loader_profile") ==
+                "android-bitmapfactory-sampled-exif-transpose-v1") {
+                "Unbekannter Bildladepfad"
+            }
             require(json.getString("tokenizer_profile") == TOKENIZER) {
                 "Unbekanntes Tokenizer-Profil"
             }
             require(json.getString("text_normalization") == "unicode-lowercase-whitespace-delimited-v1") {
                 "Unbekannte Textnormalisierung"
             }
+            val sourceUrl = json.getString("source_url")
+            val parsedSource = URI.create(sourceUrl)
+            require(parsedSource.scheme == "https" && !parsedSource.host.isNullOrBlank() &&
+                parsedSource.rawUserInfo == null && sourceUrl.length <= 2048)
+            val checkpointHash = json.getString("checkpoint_sha256")
+            require(checkpointHash.matches(Regex("[0-9a-f]{64}")))
+            val licenseExpression = json.getString("license_expression").take(128)
+            require(licenseExpression.isNotBlank())
+            require(json.getString("exporter") == "fotoatlas-android-export/1.0.0")
+            require(json.getString("open_clip_version") == "2.24.0")
+            require(json.getString("onnx_version") == "1.21.0")
+            require(json.getInt("opset") == 17)
             val digestsObject = json.getJSONObject("sha256")
             val digests = allowedArtifacts.associateWith { file ->
                 digestsObject.getString(file).also {
@@ -98,6 +120,13 @@ internal data class ModelManifest(
             return ModelManifest(
                 name = json.getString("name").take(80).also { require(it.isNotBlank()) },
                 version = json.getString("version").take(80).also { require(it.isNotBlank()) },
+                modelId = json.getString("model_id").take(160).also {
+                    require(it == "open_clip:ViT-B-32:laion2b_s34b_b79k")
+                },
+                checkpointSha256 = checkpointHash,
+                sourceUrl = sourceUrl,
+                licenseExpression = licenseExpression,
+                exporter = json.getString("exporter"),
                 embeddingDimensions = dimensions,
                 imageInput = json.getString("image_input").also { require(it.isNotBlank() && it.length <= 128) },
                 imageOutput = json.getString("image_output").also { require(it.isNotBlank() && it.length <= 128) },
@@ -593,9 +622,9 @@ internal class ModelBundleImporter(
     }
 
     companion object {
-        private const val MAX_ARCHIVE_BYTES = 512L * 1024 * 1024
-        private const val MAX_ARTIFACT_BYTES = 256L * 1024 * 1024
-        private const val MAX_UNPACKED_BYTES = 520L * 1024 * 1024
+        private const val MAX_ARCHIVE_BYTES = 1024L * 1024 * 1024
+        private const val MAX_ARTIFACT_BYTES = 512L * 1024 * 1024
+        private const val MAX_UNPACKED_BYTES = 1025L * 1024 * 1024
         private val ARTIFACT_NAMES = setOf("manifest.json", "image.onnx", "text.onnx", "vocab.json", "merges.txt")
 
         private fun copyBounded(

@@ -39,6 +39,11 @@ class ClipBpeTokenizerTest {
     private fun manifest(contextLength: Int = 8) = ModelManifest(
         name = "synthetic",
         version = "test",
+        modelId = "open_clip:ViT-B-32:laion2b_s34b_b79k",
+        checkpointSha256 = "a".repeat(64),
+        sourceUrl = "https://example.invalid/checkpoint",
+        licenseExpression = "LicenseRef-Test",
+        exporter = "fotoatlas-android-export/1.0.0",
         embeddingDimensions = 2,
         imageInput = "pixels",
         imageOutput = "image_embedding",

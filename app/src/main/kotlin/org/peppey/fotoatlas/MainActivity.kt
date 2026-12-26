@@ -92,7 +92,12 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK || data == null) return
         when (requestCode) {
-            PICK_FOLDER -> data.data?.let { addSelectedSource(it, data, folder = true) }
+            PICK_FOLDER -> data.data?.let {
+                addSelectedSource(it, data, folder = true, providerMayBeRemote = false)
+            }
+            PICK_PROVIDER_TREE -> data.data?.let {
+                addSelectedSource(it, data, folder = true, providerMayBeRemote = true)
+            }
             PICK_PHOTOS -> {
                 val uris = buildList {
                     data.data?.let(::add)
@@ -136,13 +141,13 @@ class MainActivity : Activity() {
             contentDescription = "Fotoatlas, lokale Fotos"
         })
         page.addView(TextView(this).apply {
-            text = "Index lokal · nur lesen · Originale bleiben unverändert"
+            text = "Index der ausgewählten Quelle · nur lesen · Originale bleiben unverändert"
             textSize = 14f
             setPadding(0, dp(4), 0, dp(12))
         })
         page.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(button("Ordner auswählen") {
+            addView(button("Geräteordner") {
                 startActivityForResult(
                     Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -150,6 +155,22 @@ class MainActivity : Activity() {
                     ),
                     PICK_FOLDER,
                 )
+            }, weighted())
+            addView(button("Netzwerk/NAS-Anbieter") {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Android-Dokumentanbieter")
+                    .setMessage("Wählen Sie einen zuvor eingerichteten Netzwerk-/NAS-Anbieter. Android oder der Anbieter verwaltet Verbindung und Anmeldung; Fotoatlas erhält nur den ausgewählten Lesezugriff. Offline-Verfügbarkeit wird nicht garantiert.")
+                    .setPositiveButton("Anbieter auswählen") { _, _ ->
+                        startActivityForResult(
+                            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                            ),
+                            PICK_PROVIDER_TREE,
+                        )
+                    }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
             }, weighted())
             addView(button("Fotos auswählen") {
                 startActivityForResult(
@@ -290,7 +311,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addSelectedSource(uri: Uri, result: Intent, folder: Boolean) {
+    private fun addSelectedSource(
+        uri: Uri,
+        result: Intent,
+        folder: Boolean,
+        providerMayBeRemote: Boolean,
+    ) {
         val readGrant = result.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
         if (readGrant == 0 ||
             (result.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0
@@ -308,7 +334,12 @@ class MainActivity : Activity() {
             return
         }
         val name = if (folder) "Ausgewählter Ordner" else "Ausgewähltes Foto"
-        if (runCatching { catalog.addSource(uri, name) }.isFailure) {
+        val sourceType = if (providerMayBeRemote) {
+            LocalCatalog.SOURCE_DOCUMENT_PROVIDER
+        } else {
+            LocalCatalog.SOURCE_DEVICE
+        }
+        if (runCatching { catalog.addSource(uri, name, sourceType) }.isFailure) {
             if (!grantWasPersisted) {
                 runCatching {
                     contentResolver.releasePersistableUriPermission(
@@ -322,7 +353,11 @@ class MainActivity : Activity() {
             return
         }
         refreshSources()
-        status.text = "Quelle hinzugefügt. Indexierung startet erst nach Ihrer Auswahl."
+        status.text = if (providerMayBeRemote) {
+            "Android-Dokumentanbieter hinzugefügt. Er kann Netzwerkzugriff benötigen; Fotoatlas garantiert keinen Offlinezugriff."
+        } else {
+            "Gerätequelle hinzugefügt. Indexierung startet erst nach Ihrer Auswahl."
+        }
         status.contentDescription = status.text
     }
 
@@ -334,9 +369,13 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             row.addView(TextView(this).apply {
-                text = "${source.name} · ${source.photoCount} Bilder"
+                text = when (source.type) {
+                    LocalCatalog.SOURCE_DOCUMENT_PROVIDER ->
+                        "${source.name} · Android-Anbieter (kann remote sein) · ${source.photoCount} Bilder"
+                    else -> "${source.name} · Gerät · ${source.photoCount} Bilder"
+                }
                 textSize = 14f
-                contentDescription = "Quelle ${source.name}, ${source.photoCount} Bilder"
+                contentDescription = text
             }, LinearLayout.LayoutParams(0, -2, 1f))
             row.addView(button("Entfernen") { removeSource(source) })
             sourceList.addView(row)
@@ -1128,6 +1167,7 @@ class MainActivity : Activity() {
         private const val PICK_FOLDER = 1
         private const val PICK_PHOTOS = 2
         private const val PICK_MODEL = 3
+        private const val PICK_PROVIDER_TREE = 4
         private const val MAX_IMAGE_BYTES = 256L * 1024 * 1024
         private const val MAX_THUMBNAIL_BYTES = 32L * 1024 * 1024
         private const val MAX_IMAGE_PIXELS = 80_000_000L

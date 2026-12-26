@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Export a user-provided OpenCLIP ViT-B-32 checkpoint to an Android-only bundle."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import tempfile
+import zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+PROFILE = "fotoatlas.android-onnx.v1"
+MODEL_ID = "open_clip:ViT-B-32:laion2b_s34b_b79k"
+EXPORTER_VERSION = "fotoatlas-android-export/1.0.0"
+OPEN_CLIP_VERSION = "2.24.0"
+TORCH_VERSION = "2.10.0"
+ONNX_VERSION = "1.21.0"
+MAX_CHECKPOINT_BYTES = 2 * 1024**3
+MAX_ARTIFACT_BYTES = 512 * 1024**2
+MAX_BUNDLE_BYTES = 1024**3
+ARTIFACTS = ("image.onnx", "text.onnx", "vocab.json", "merges.txt")
+ANDROID_IMAGE_PROFILE = "rgb-white-short-edge-bilinear-center-crop-mean-std-v1"
+ANDROID_TOKENIZER_PROFILE = "fotoatlas.byte-bpe-lowercase-whitespace-v1"
+ANDROID_TEXT_NORMALIZATION = "unicode-lowercase-whitespace-delimited-v1"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def build_manifest(
+    artifacts: dict[str, bytes],
+    *,
+    source_sha256: str,
+    source_url: str,
+    license_expression: str,
+    dimensions: int,
+    context_length: int,
+    input_size: int,
+    mean: list[float],
+    std: list[float],
+    start_token: int,
+    end_token: int,
+    pad_token: int,
+    torch_version: str,
+) -> bytes:
+    if set(artifacts) != set(ARTIFACTS):
+        raise ValueError("Exporter artifact set does not match the Android profile")
+    parsed_url = urlparse(source_url)
+    if parsed_url.scheme != "https" or not parsed_url.netloc or parsed_url.username:
+        raise ValueError("Source reference must be an HTTPS URL without credentials")
+    if not license_expression.strip() or len(license_expression) > 128:
+        raise ValueError("A reviewed model license expression is required")
+    if len(source_sha256) != 64 or any(c not in "0123456789abcdef" for c in source_sha256):
+        raise ValueError("Invalid checkpoint SHA-256")
+    manifest = {
+        "profile": PROFILE,
+        "model_id": MODEL_ID,
+        "name": "OpenCLIP ViT-B-32 laion2b_s34b_b79k",
+        "version": f"open_clip_torch {OPEN_CLIP_VERSION}; torch {torch_version}; opset 17",
+        "checkpoint_sha256": source_sha256,
+        "source_url": source_url,
+        "license_expression": license_expression.strip(),
+        "exporter": EXPORTER_VERSION,
+        "open_clip_version": OPEN_CLIP_VERSION,
+        "torch_version": torch_version,
+        "onnx_version": ONNX_VERSION,
+        "opset": 17,
+        "image_preprocessing": ANDROID_IMAGE_PROFILE,
+        "image_loader_profile": "android-bitmapfactory-sampled-exif-transpose-v1",
+        "tokenizer_profile": ANDROID_TOKENIZER_PROFILE,
+        "text_normalization": ANDROID_TEXT_NORMALIZATION,
+        "embedding_dimensions": dimensions,
+        "image_input": "pixels",
+        "image_output": "image_embedding",
+        "image_shape": [1, 3, input_size, input_size],
+        "text_input": "tokens",
+        "text_output": "text_embedding",
+        "text_shape": [1, context_length],
+        "context_length": context_length,
+        "start_token": start_token,
+        "end_token": end_token,
+        "pad_token": pad_token,
+        "input_size": input_size,
+        "mean": mean,
+        "std": std,
+        "sha256": {name: hashlib.sha256(artifacts[name]).hexdigest() for name in ARTIFACTS},
+    }
+    return (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def write_bundle(output: Path, artifacts: dict[str, bytes], manifest: bytes) -> str:
+    files = {"manifest.json": manifest, **artifacts}
+    if any(len(content) > MAX_ARTIFACT_BYTES for content in files.values()):
+        raise ValueError("An artifact exceeds the Android import size limit; no quantized fallback is used")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as bundle:
+        for name in sorted(files):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100600 << 16
+            info.compress_type = zipfile.ZIP_STORED
+            bundle.writestr(info, files[name])
+    if output.stat().st_size > MAX_BUNDLE_BYTES:
+        output.unlink(missing_ok=True)
+        raise ValueError("Bundle exceeds the Android import size limit")
+    return sha256_file(output)
+
+
+class ImageEncoder:
+    def __init__(self, model):
+        self.model = model
+
+    def __call__(self, image):
+        return self.model.encode_image(image)
+
+
+class TextEncoder:
+    def __init__(self, model):
+        self.model = model
+
+    def __call__(self, tokens):
+        return self.model.encode_text(tokens)
+
+
+def export(args: argparse.Namespace) -> str:
+    checkpoint = Path(args.checkpoint)
+    if checkpoint.suffix.lower() != ".safetensors" or not checkpoint.is_file():
+        raise ValueError("Supply a local .safetensors checkpoint; downloads and pickle checkpoints are not supported")
+    if checkpoint.stat().st_size > MAX_CHECKPOINT_BYTES:
+        raise ValueError("Checkpoint exceeds the exporter size limit")
+    actual_checkpoint_hash = sha256_file(checkpoint)
+    if actual_checkpoint_hash != args.expected_checkpoint_sha256.lower():
+        raise ValueError("Checkpoint does not match the independently verified SHA-256")
+
+    import onnx
+    import open_clip
+    import torch
+    from safetensors.torch import load_file
+    from open_clip.tokenizer import SimpleTokenizer
+
+    if open_clip.__version__ != OPEN_CLIP_VERSION:
+        raise RuntimeError(f"Expected open_clip_torch {OPEN_CLIP_VERSION}")
+    if torch.__version__.split("+")[0] != TORCH_VERSION:
+        raise RuntimeError(f"Expected torch {TORCH_VERSION}")
+    if onnx.__version__ != ONNX_VERSION:
+        raise RuntimeError(f"Expected ONNX {ONNX_VERSION}")
+
+    model, _, _ = open_clip.create_model_and_transforms(
+        "ViT-B-32",
+        pretrained=None,
+        precision="fp32",
+        device="cpu",
+        image_interpolation="bilinear",
+        image_resize_mode="shortest",
+    )
+    state = load_file(str(checkpoint), device="cpu")
+    model.load_state_dict(state, strict=True)
+    model.eval()
+    tokenizer = open_clip.get_tokenizer("ViT-B-32", clean="lower")
+    if not isinstance(tokenizer, SimpleTokenizer):
+        raise RuntimeError("The pinned profile requires OpenCLIP SimpleTokenizer")
+    context_length = int(tokenizer.context_length)
+    input_size = int(model.visual.image_size[0] if isinstance(model.visual.image_size, tuple)
+                     else model.visual.image_size)
+    dimensions = int(model.text_projection.shape[-1])
+    preprocess = model.visual.preprocess_cfg
+    mean = [float(value) for value in preprocess["mean"]]
+    std = [float(value) for value in preprocess["std"]]
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
+        temp = Path(temporary)
+        image_path = temp / "image.onnx"
+        text_path = temp / "text.onnx"
+        with torch.inference_mode():
+            torch.onnx.export(
+                ImageEncoder(model),
+                torch.zeros(1, 3, input_size, input_size, dtype=torch.float32),
+                image_path,
+                input_names=["pixels"],
+                output_names=["image_embedding"],
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+            torch.onnx.export(
+                TextEncoder(model),
+                torch.zeros(1, context_length, dtype=torch.int64),
+                text_path,
+                input_names=["tokens"],
+                output_names=["text_embedding"],
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        tokenizer_vocab = json.dumps(
+            tokenizer.encoder, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        merges = ["#version: 0.2"]
+        merges.extend(" ".join(pair) for pair, _ in sorted(tokenizer.bpe_ranks.items(), key=lambda item: item[1]))
+        artifact_data = {
+            "image.onnx": image_path.read_bytes(),
+            "text.onnx": text_path.read_bytes(),
+            "vocab.json": tokenizer_vocab,
+            "merges.txt": ("\n".join(merges) + "\n").encode(),
+        }
+        manifest = build_manifest(
+            artifact_data,
+            source_sha256=actual_checkpoint_hash,
+            source_url=args.source_url,
+            license_expression=args.license,
+            dimensions=dimensions,
+            context_length=context_length,
+            input_size=input_size,
+            mean=mean,
+            std=std,
+            start_token=int(tokenizer.sot_token_id),
+            end_token=int(tokenizer.eot_token_id),
+            pad_token=0,
+            torch_version=torch.__version__,
+        )
+        return write_bundle(output, artifact_data, manifest)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True, help="Local, reviewed .safetensors checkpoint")
+    parser.add_argument("--expected-checkpoint-sha256", required=True)
+    parser.add_argument("--source-url", required=True, help="HTTPS provenance URL; never fetched by this tool")
+    parser.add_argument("--license", required=True, dest="license",
+                        help="License expression independently reviewed by the operator")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+    digest = export(args)
+    print(f"Bundle SHA-256: {digest}")
+    print(f"Bundle bytes: {Path(args.output).stat().st_size}")
+
+
+if __name__ == "__main__":
+    main()

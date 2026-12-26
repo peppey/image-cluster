@@ -23,13 +23,14 @@ internal data class SourceRecord(
     val uri: String,
     val id: String,
     val name: String,
+    val type: String,
     val photoCount: Int,
 )
 
 internal data class StoredPhotoVector(val photo: PhotoRecord, val vector: FloatArray)
 
 internal class LocalCatalog(context: Context) :
-    SQLiteOpenHelper(context, "fotoatlas-local.db", null, 2) {
+    SQLiteOpenHelper(context, "fotoatlas-local.db", null, 3) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -40,7 +41,8 @@ internal class LocalCatalog(context: Context) :
             """CREATE TABLE sources (
                 uri TEXT PRIMARY KEY NOT NULL,
                 source_id TEXT NOT NULL UNIQUE,
-                name TEXT NOT NULL
+                name TEXT NOT NULL,
+                source_type TEXT NOT NULL DEFAULT 'device'
             )""",
         )
         db.execSQL(
@@ -59,6 +61,9 @@ internal class LocalCatalog(context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createEmbeddingsTable(db)
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE sources ADD COLUMN source_type TEXT NOT NULL DEFAULT 'device'")
+        }
     }
 
     private fun createEmbeddingsTable(db: SQLiteDatabase) {
@@ -76,7 +81,8 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
-    fun addSource(uri: Uri, name: String): String {
+    fun addSource(uri: Uri, name: String, type: String = SOURCE_DEVICE): String {
+        require(type in setOf(SOURCE_DEVICE, SOURCE_DOCUMENT_PROVIDER))
         val encoded = uri.toString()
         val id = SourceIdentity.stableId(encoded)
         writableDatabase.insertWithOnConflict(
@@ -86,12 +92,16 @@ internal class LocalCatalog(context: Context) :
                 put("uri", encoded)
                 put("source_id", id)
                 put("name", name.take(256))
+                put("source_type", type)
             },
             SQLiteDatabase.CONFLICT_IGNORE,
         )
         writableDatabase.update(
             "sources",
-            ContentValues().apply { put("name", name.take(256)) },
+            ContentValues().apply {
+                put("name", name.take(256))
+                put("source_type", type)
+            },
             "uri=?",
             arrayOf(encoded),
         )
@@ -276,7 +286,7 @@ internal class LocalCatalog(context: Context) :
     fun sources(): List<SourceRecord> {
         val records = mutableListOf<SourceRecord>()
         readableDatabase.rawQuery(
-            """SELECT s.uri, s.source_id, s.name, COUNT(p.uri)
+            """SELECT s.uri, s.source_id, s.name, s.source_type, COUNT(p.uri)
                FROM sources s LEFT JOIN photos p ON p.source_uri=s.uri
                GROUP BY s.uri ORDER BY s.name COLLATE NOCASE""",
             null,
@@ -286,7 +296,8 @@ internal class LocalCatalog(context: Context) :
                     cursor.getString(0),
                     cursor.getString(1),
                     cursor.getString(2),
-                    cursor.getInt(3),
+                    cursor.getString(3),
+                    cursor.getInt(4),
                 )
             }
         }
@@ -332,5 +343,10 @@ internal class LocalCatalog(context: Context) :
     @Synchronized
     fun removeSource(uri: Uri) {
         writableDatabase.delete("sources", "uri=?", arrayOf(uri.toString()))
+    }
+
+    companion object {
+        const val SOURCE_DEVICE = "device"
+        const val SOURCE_DOCUMENT_PROVIDER = "document-provider"
     }
 }
