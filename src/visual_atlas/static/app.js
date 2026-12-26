@@ -9,7 +9,8 @@ async function api(path, opts = {}) {
   const o = { method: opts.method || "GET", headers: {} };
   const personImages = /^\/images\/?\?/.test(path) &&
     new URLSearchParams(path.slice(path.indexOf("?") + 1).split("#", 1)[0]).has("person_id");
-  if (/^\/(?:faces|people)(?:\/|\?|$)/.test(path) || /^\/images\/[^/?]+\/faces(?:\?|$)/.test(path) || personImages) {
+  if (/^\/(?:faces|people|search)(?:\/|\?|$)/.test(path) ||
+      /^\/images\/[^/?]+\/faces(?:\?|$)/.test(path) || personImages) {
     o.cache = "no-store";
   }
   if (opts.body !== undefined) { o.body = JSON.stringify(opts.body); o.headers["Content-Type"] = "application/json"; }
@@ -315,15 +316,25 @@ views.images = async (el) => {
   if (!faces.enabled) imagePersonFilter.personIds = [];
   const sortOptions = ["date_desc", "date_asc", "added_desc", "added_asc"];
   const savedSort = localStorage.getItem("image-sort");
-  const F = { year: "", q: "", ...imagePersonFilter, sort: sortOptions.includes(savedSort) ? savedSort : "date_desc" };
-  let offset = 0, total = 0, loading = false, items = [], request = 0;
+  const gallerySort = sortOptions.includes(savedSort) ? savedSort : "date_desc";
+  const F = { year: "", q: "", mode: "semantic", sort: gallerySort, gallerySort,
+    names: [], people: Object.create(null), ...imagePersonFilter };
+  let active = true, generation = 0, timer, io;
+  views.images.cleanup = () => { active = false; generation++; clearTimeout(timer); io?.disconnect(); };
+  let offset = 0, total = 0, nextOffset = null, loading = null, items = [];
   const PAGE = 120;
-  el.innerHTML = `<h1>Bilder</h1><div class="filters">
-    <input type="text" id="q" placeholder="Dateiname suchen …" style="max-width:240px">
+  el.innerHTML = `<h1>Bilder</h1><div class="filters search-filters">
+    <label class="search-query" for="q">Bilder durchsuchen
+      <input type="text" id="q" placeholder="Suchbegriff eingeben …" autocomplete="off"></label>
+    ${faces.enabled && canManageFaces() ? `<label class="search-query" for="person-names">Bestätigte Personen (optional)
+      <input type="text" id="person-names" placeholder="Namen, durch Komma getrennt" autocomplete="off"></label>` : ""}
+    <label>Suchmodus <select id="search-mode"><option value="semantic">Semantisch</option><option value="filename">Dateiname</option></select></label>
     <label>Aufnahmejahr <select id="year"><option value="">Alle</option>
-      ${yrs.years.map(y => `<option value="${y.year}">${y.year} (${y.count})</option>`).join("")}
-      <option value="unknown">Unbekannt (${yrs.unknown})</option></select></label>
+      ${yrs.years.map(y => `<option value="${esc(y.year)}">${esc(y.year)} (${esc(y.count)})</option>`).join("")}
+      <option value="unknown">Unbekannt (${esc(yrs.unknown)})</option></select></label>
     <label>Sortierung <select id="sort">
+      <option value="relevance" ${F.sort === "relevance" ? "selected" : ""}>Relevanz</option>
+      <option value="filename" ${F.sort === "filename" ? "selected" : ""}>Dateiname</option>
       <option value="date_asc" ${F.sort === "date_asc" ? "selected" : ""}>Erstellungsdatum (aufsteigend)</option>
       <option value="date_desc" ${F.sort === "date_desc" ? "selected" : ""}>Erstellungsdatum (absteigend)</option>
       <option value="added_desc" ${F.sort === "added_desc" ? "selected" : ""}>Zuletzt hinzugefügt</option>
@@ -331,49 +342,122 @@ views.images = async (el) => {
     <span class="small muted">${sessionInfo.local
       ? "Erstellungsdatum: EXIF-Aufnahmedatum, sonst Dateiänderungsdatum."
       : "Erstellungsdatum: EXIF-Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
-    <span class="muted" id="count" aria-live="polite"></span>
     ${personFilterHtml(faces.people, F, "image")}</div>
     ${faces.error ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
+    <div id="search-people"></div>
+    <p class="muted search-status" id="count" role="status" aria-live="polite"></p>
     <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div>`;
-  const grid = $("#grid");
-  const load = async (reset) => {
-    if (loading && !reset) return; loading = true;
-    const currentRequest = ++request;
-    try {
-      if (reset) { offset = 0; items = []; grid.innerHTML = ""; }
-      const p = new URLSearchParams({ offset, limit: PAGE });
+  const grid = $("#grid", el), count = $("#count", el), sentinel = $("#sentinel", el);
+  const people = $("#search-people", el), sort = $("#sort", el);
+  const load = () => {
+    if (loading || !active) return loading;
+    const request = generation, requestOffset = offset;
+    const naturalPerson = F.q.match(/(?:^|\s)mit\s+person\s+(.+?)\s*$/i);
+    const query = naturalPerson ? F.q.slice(0, naturalPerson.index).trim() : F.q;
+    const names = [...new Set([...F.names, ...(naturalPerson ? [naturalPerson[1].trim()] : [])])];
+    const search = !!query || names.length > 0;
+    const useSearch = search || F.personIds.length > 0;
+    count.textContent = search ? "Suche läuft …" : "Bilder werden geladen …";
+    const run = async () => {
+      const p = new URLSearchParams({ offset: requestOffset, limit: PAGE });
       if (F.year === "unknown") p.set("unknown_year", "true"); else if (F.year) p.set("year", F.year);
-      if (F.q) p.set("q", F.q);
-      appendPersonFilter(p, F);
-      p.set("sort", F.sort);
-      const r = await api("/images?" + p);
-      if (currentRequest !== request) return;
-      total = r.total;
-      const base = items.length; items.push(...r.items); offset += r.items.length;
-      grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
-        <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${i.id}/thumbnail"></div>
-        <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.creation_at || i.taken_at))}</div></div></div>`).join(""));
-      $("#count").textContent = `${total} Bilder`;
-      if (!total) grid.innerHTML = `<div class="empty" style="grid-column:1/-1">Keine Bilder gefunden.</div>`;
-    } catch (e) { if (currentRequest === request) toast(e.message, true); } finally { if (currentRequest === request) loading = false; }
+      if (useSearch) {
+        p.set("q", query); p.set("mode", F.mode); p.set("sort", F.sort);
+        names.forEach(name => {
+          if (Object.hasOwn(F.people, name)) p.append("person_id", F.people[name]);
+          else p.append("person_name", name);
+        });
+        appendPersonFilter(p, F);
+      } else {
+        p.set("sort", F.sort === "relevance" || F.sort === "filename" ? F.gallerySort : F.sort);
+      }
+      try {
+        const r = await api((useSearch ? "/search?" : "/images?") + p);
+        if (!active || request !== generation) return;
+        total = r.total;
+        const base = items.length; items.push(...r.items);
+        nextOffset = useSearch ? r.next_offset :
+          (requestOffset + r.items.length < total ? requestOffset + r.items.length : null);
+        if (nextOffset != null && (nextOffset <= requestOffset || !r.items.length)) nextOffset = null;
+        offset = nextOffset;
+        grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
+          <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${encodeURIComponent(i.id)}/thumbnail"></div>
+          <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.creation_at || i.taken_at))}</div></div></div>`).join(""));
+        count.textContent = r.status === "ok" || !useSearch
+          ? `${total ? `${total} ${total === 1 ? "Bild" : "Bilder"} gefunden.` : "Keine Bilder gefunden (0)."}${r.message ? " " + r.message : ""}`
+          : (r.message || "Suche nicht verfügbar.");
+        if (r.status === "ambiguous" && Array.isArray(r.people)) {
+          F.names = [...new Set([...F.names, ...r.people.map(group => group.name)])];
+          $("#person-names", el).value = F.names.join(", ");
+          people.className = "search-people";
+          people.innerHTML = `<p>Bitte für jeden Namen eine Person auswählen:</p>${r.people.map((group, index) =>
+            `<label>${esc(group.name)} <select data-person-group="${index}"><option value="">Bitte auswählen</option>${
+              (group.candidates || []).map(candidate => `<option value="${esc(candidate.id)}">${esc(candidate.name)} (${esc(candidate.id)})</option>`).join("")
+            }</select></label>`).join("")}<button type="button" class="secondary" id="apply-people">Auswahl übernehmen</button>`;
+          $("#apply-people", people).onclick = () => {
+            const selects = [...people.querySelectorAll("select")];
+            if (selects.some(select => !select.value)) { count.textContent = "Bitte alle Personen auswählen."; return; }
+            selects.forEach(select => { F.people[r.people[+select.dataset.personGroup].name] = select.value; });
+            reset();
+          };
+        }
+      } catch (e) {
+        if (active && request === generation) {
+          nextOffset = null;
+          count.textContent = `Suche nicht verfügbar: ${e.message}`;
+        }
+      } finally {
+        if (active && request === generation) {
+          loading = null;
+          if (nextOffset != null && sentinel.getBoundingClientRect().top < window.innerHeight + 800) load();
+        }
+      }
+    };
+    loading = run();
+    return loading;
   };
-  const io = new IntersectionObserver(es => { if (es[0].isIntersecting && offset < total) load(); }, { rootMargin: "800px" });
-  io.observe($("#sentinel"));
-  let t; $("#q").oninput = e => { clearTimeout(t); t = setTimeout(() => { F.q = e.target.value.trim(); load(true); }, 250); };
-  $("#year").onchange = e => { F.year = e.target.value; load(true); };
+  const reset = (delay = 0) => {
+    generation++; clearTimeout(timer); loading = null; offset = 0; total = 0; nextOffset = null;
+    items = []; grid.innerHTML = ""; people.innerHTML = "";
+    $("#lightbox").hidden = true;
+    count.textContent = F.q || F.names.length || F.personIds.length
+      ? "Suche läuft …" : "Bilder werden geladen …";
+    if (delay) timer = setTimeout(load, delay); else load();
+  };
+  io = new IntersectionObserver(es => { if (es[0].isIntersecting && nextOffset != null) load(); }, { rootMargin: "800px" });
+  io.observe(sentinel);
+  $("#q", el).oninput = e => {
+    const hadQuery = !!F.q;
+    F.q = e.target.value.trim();
+    if (!hadQuery && F.q) F.sort = "relevance";
+    else if (hadQuery && !F.q) F.sort = F.gallerySort;
+    sort.value = F.sort;
+    reset(250);
+  };
+  const personNameInput = $("#person-names", el);
+  if (personNameInput) personNameInput.oninput = e => {
+    F.names = [...new Set(e.target.value.split(",").map(name => name.trim()).filter(Boolean))];
+    F.people = Object.create(null); reset(250);
+  };
+  $("#year", el).onchange = e => { F.year = e.target.value; reset(); };
+  $("#search-mode", el).onchange = e => { F.mode = e.target.value; reset(); };
   bindPersonFilter(el, F, "image", () => {
     imagePersonFilter.personIds = [...F.personIds]; imagePersonFilter.personMode = F.personMode;
-    load(true);
+    reset();
   });
   $("#sort").onchange = e => {
-    F.sort = e.target.value; localStorage.setItem("image-sort", F.sort); load(true);
+    F.sort = e.target.value;
+    if (sortOptions.includes(F.sort)) {
+      F.gallerySort = F.sort;
+      localStorage.setItem("image-sort", F.sort);
+    }
+    reset();
   };
   grid.onclick = grid.onkeydown = e => {
     if (e.type === "keydown" && e.key !== "Enter") return;
-    const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => offset < total ? load() : null);
+    const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => nextOffset != null ? load() : null);
   };
-  views.images.cleanup = () => { io.disconnect(); clearTimeout(t); request++; };
-  await load(true);
+  await load();
 };
 
 views.clusters = async (el) => {
@@ -785,9 +869,9 @@ async function inspectFaces(image) {
 function showLb() {
   hideFaceInspector();
   const it = lb.items[lb.i]; if (!it) return;
-  $("#lb-img").src = `/api/images/${it.id}/preview`;
+  $("#lb-img").src = `/api/images/${encodeURIComponent(it.id)}/preview`;
   $("#lb-img").alt = it.filename || "";
-  $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.taken_at))} · ${esc(it.width)}×${esc(it.height)} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>
+  $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.creation_at || it.taken_at))} · ${esc(it.width)}×${esc(it.height)} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>
     ${canManageFaces() ? `<br><button class="secondary" id="lb-face-open">Gesichter prüfen / korrigieren</button>` : ""}`;
   const faceOpen = $("#lb-face-open");
   if (faceOpen) faceOpen.onclick = () => inspectFaces(it);

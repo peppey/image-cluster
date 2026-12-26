@@ -13,6 +13,7 @@ from visual_atlas.api import create_app
 from visual_atlas.app import AppContext
 from visual_atlas.auth import hash_password
 from visual_atlas.config import ConfigStore
+from visual_atlas.embeddings.base import ImageEmbedder, ModelInfo
 from visual_atlas.faces import Detection
 
 
@@ -90,6 +91,74 @@ def test_scan_review_filter_delete_and_restart(face_client, ctx, photos, tmp_pat
         assert (photos / "one.jpg").exists() and (photos / "two.jpg").exists()
     finally:
         restarted.close()
+
+
+def test_semantic_search_uses_only_confirmed_people_and_is_not_cached(
+        face_client, ctx, photos):
+    class TextModel(ImageEmbedder):
+        @property
+        def info(self):
+            return ModelInfo("open_clip:fixture:test", "Fixture", "1", "open_clip", 2, True)
+
+        def embed_images(self, images):
+            raise AssertionError("Search must reuse stored image vectors")
+
+        def embed_texts(self, texts):
+            assert texts == ["Strand"]
+            return np.array([[1.0, 0.0]], dtype=np.float32)
+
+    make_image(photos / "strand.jpg")
+    make_image(photos / "kuchen.jpg", color=(10, 90, 90))
+    source = ctx.add_source(str(photos))
+    assert face_client.post("/api/sync", json={"source_ids": [source]}).status_code == 200
+    ctx.s.sync.wait(30)
+    images = {item["filename"]: item["id"] for item in face_client.get("/api/images").json()["items"]}
+    strand_face = face_client.get(f"/api/images/{images['strand.jpg']}/faces").json()["faces"][0]
+    cake_face = face_client.get(f"/api/images/{images['kuchen.jpg']}/faces").json()["faces"][0]
+    anna = face_client.post("/api/people", json={"name": "Anna"}).json()
+    alex = face_client.post("/api/people", json={"name": "Alex"}).json()
+    assert face_client.put(f"/api/faces/{strand_face['id']}/assignment",
+                           json={"person_id": anna["id"]}).status_code == 200
+    assert face_client.put(f"/api/faces/{cake_face['id']}/assignment",
+                           json={"person_id": alex["id"]}).status_code == 200
+
+    model_id = "open_clip:fixture:test"
+    ctx.config.model = model_id
+    ctx.s.repo.upsert_model(model_id, "Fixture", "1", "open_clip", 2)
+    ctx.s.repo.store_embeddings(model_id, [images["strand.jpg"], images["kuchen.jpg"]],
+                                 np.array([[1, 0], [0, 1]], dtype=np.float32))
+    client = TestClient(create_app(ctx, text_embedder_loader=lambda *_: TextModel()))
+
+    natural = client.get("/api/search", params={"q": "Strand mit Person Anna"})
+    assert natural.status_code == 200
+    assert natural.headers["cache-control"] == "no-store"
+    assert [item["id"] for item in natural.json()["items"]] == [images["strand.jpg"]]
+    assert natural.json()["items"][0]["score"] == pytest.approx(1.0)
+
+    both = client.get("/api/search", params=[
+        ("q", "Strand"), ("person_id", anna["id"]), ("person_id", alex["id"])])
+    assert both.json()["total"] == 0
+    either = client.get("/api/search", params=[
+        ("q", "Strand"), ("person_id", anna["id"]), ("person_id", alex["id"]),
+        ("person_mode", "or")])
+    assert {item["id"] for item in either.json()["items"]} == set(images.values())
+
+    face_client.post("/api/people", json={"name": "Anna"})
+    ambiguous = client.get("/api/search", params={"q": "Strand mit Person Anna"}).json()
+    assert ambiguous["status"] == "ambiguous" and ambiguous["items"] == []
+    assert len(ambiguous["people"][0]["candidates"]) == 2
+    assert client.get("/api/search", params={"q": "Strand mit Person Unknown"}).json()[
+        "status"] == "unavailable"
+
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                        base_url="https://atlas.test")
+    headers = {"origin": "https://atlas.test"}
+    assert remote.post("/api/login", json={"password": "correct horse battery"},
+                       headers=headers).status_code == 200
+    assert remote.get("/api/search?q=Strand&person_id=" + anna["id"]).status_code == 403
+    blocked = remote.get("/api/search/?person_name=Anna")
+    assert blocked.status_code == 403 and blocked.headers["cache-control"] == "no-store"
 
 
 def test_disabled_does_not_load_models(ctx, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Query, Request
@@ -27,7 +28,9 @@ from .auth import hash_password, verify_password
 from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
                          embedding_fingerprint, layout_embeddings)
 from .embeddings import openclip
+from .embeddings.base import ImageEmbedder
 from .errors import AtlasError, ConflictError, NotFoundError
+from .search import ConfirmedPersonAdapter, PersonAdapter, search_images
 from .semantic_labels import cached_labels_are_current, label_clusters
 
 STATIC = Path(__file__).parent / "static"
@@ -93,7 +96,9 @@ class LoginBody(BaseModel):
 
 
 def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
-               allowed_hosts: list[str] | None = None) -> FastAPI:
+               allowed_hosts: list[str] | None = None,
+               person_adapter: PersonAdapter | None = None,
+               text_embedder_loader: Callable[[str, str, Path], ImageEmbedder] | None = None) -> FastAPI:
     ctx = ctx or AppContext()
     configured_hosts = {host.strip().lower() for host in (allowed_hosts or []) if host.strip()}
     if lan_enabled:
@@ -117,6 +122,18 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     login_attempts: dict[str, list[float]] = {}
     auth_lock = threading.RLock()
     session_lifetime = 12 * 60 * 60
+    search_lock = threading.Lock()
+    search_model: tuple[tuple[str, str, Path], ImageEmbedder] | None = None
+
+    def offline_text_model(model_id: str, device: str, root: Path) -> ImageEmbedder:
+        if text_embedder_loader:
+            return text_embedder_loader(model_id, device, root)
+        if not model_id.startswith("open_clip:"):
+            raise ValueError("Kein Textmodell.")
+        _, arch, pretrained = model_id.split(":", 2)
+        model = openclip.OpenClipEmbedder(arch, pretrained, device, root / "models")
+        model.load_offline()
+        return model
 
     def local_client(request: Request) -> bool:
         client_host = request.client.host if request.client else ""
@@ -131,6 +148,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     def sensitive_metadata_request(request: Request) -> bool:
         return (face_metadata_path(request.url.path)
+                or request.url.path.rstrip("/") == "/api/search"
                 or (request.url.path.rstrip("/") == "/api/images"
                     and "person_id" in request.query_params))
 
@@ -138,6 +156,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         path, method = request.url.path, request.method
         return (
             face_metadata_path(path)
+            or (path.rstrip("/") == "/api/search"
+                and ("person_id" in request.query_params or "person_name" in request.query_params))
             or path in {"/api/dialog/folder", "/api/storage", "/api/storage/check", "/api/storage/set",
                      "/api/settings", "/api/embeddings/rebuild", "/api/lan", "/api/lan/password",
                      "/api/sources", "/api/sync", "/api/sync/status", "/api/sync/cancel",
@@ -580,6 +600,60 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 if item["taken_at"] is None:
                     item.pop("creation_at", None)
         return {"total": total, "items": items}
+
+    @app.get("/api/search")
+    def search(request: Request, q: str = Query("", max_length=2048),
+               mode: Literal["semantic", "filename"] = "semantic",
+               year: int | None = None, unknown_year: bool | None = None,
+               offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500),
+               sort: Literal["relevance", "filename", "date_asc", "date_desc",
+                             "added_asc", "added_desc"] = "relevance",
+               person_id: list[str] = Query(default=[]),
+               person_name: list[str] = Query(default=[]),
+               person_mode: Literal["and", "or"] = "and"):
+        from .embeddings import resolve_model_key
+
+        nonlocal search_model
+        natural_person = re.search(r"(?:^|\s)mit\s+person\s+(.+?)\s*$", q, flags=re.IGNORECASE)
+        if natural_person:
+            person_name = [*person_name, natural_person.group(1).strip()]
+            q = q[:natural_person.start()].strip()
+        if (len(person_id) + len(person_name) > 50
+                or any(not value.strip() or len(value) > 256 for value in person_id + person_name)):
+            raise AtlasError("Ungültige Personenfilter.")
+        if (person_id or person_name) and not request.state.is_local:
+            return JSONResponse({"error": {"code": "forbidden",
+                                           "message": "Personensuche ist nur lokal verfügbar."}}, 403)
+        model_id = resolve_model_key(ctx.config.model)
+        with search_lock:
+            embedder = None
+            if mode == "semantic" and q.strip() and not ctx.s.sync.running:
+                active = ctx.s.sync.active_embedder
+                if active and active.info.id == model_id:
+                    embedder = active
+                else:
+                    key = (model_id, ctx.config.device, ctx.s.root)
+                    if not search_model or search_model[0] != key:
+                        try:
+                            search_model = (key, offline_text_model(*key))
+                        except Exception:
+                            search_model = None
+                    if search_model:
+                        embedder = search_model[1]
+            def run(adapter: PersonAdapter | None) -> dict:
+                return search_images(
+                    ctx.s.repo, q=q, mode=mode, year=year, unknown_year=unknown_year,
+                    offset=offset, limit=limit, sort=sort, person_ids=person_id,
+                    person_names=person_name, person_adapter=adapter,
+                    model_id=model_id, embedder=embedder, local=request.state.is_local,
+                    person_mode=person_mode, use_mtime_fallback=request.state.is_local)
+
+            if person_id or person_name:
+                if person_adapter is not None:
+                    return run(person_adapter)
+                with face_access() as store:
+                    return run(ConfirmedPersonAdapter(store))
+            return run(None)
 
     @app.get("/api/years")
     def years():
