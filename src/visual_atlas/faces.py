@@ -271,6 +271,22 @@ def _download_response_socket(response):
         raise OSError("Downloadverbindung unterstützt keine begrenzten Reads") from None
 
 
+def _download_response_finished(response, response_socket) -> bool:
+    if getattr(response, "isclosed", lambda: False)():
+        return True
+    if getattr(response, "length", None) == 0:
+        return True
+    if getattr(response, "fp", None) is None:
+        return True
+    try:
+        fileno = getattr(response_socket, "fileno", None)
+        if fileno is not None and fileno() < 0:
+            return True
+    except OSError:
+        return True
+    return False
+
+
 def _watch_download(download_connection: _DownloadConnection,
                     cancelled: threading.Event,
                     stopped: threading.Event, expired: threading.Event,
@@ -354,6 +370,8 @@ def download_face_model(root: Path, kind: str, *,
                 response_socket = _download_response_socket(response)
                 while True:
                     _check_download_interrupt(cancelled, deadline, expired)
+                    if _download_response_finished(response, response_socket):
+                        break
                     response_socket.settimeout(min(10, max(0.001, deadline - time.monotonic())))
                     chunk = response.read1(_FACE_DOWNLOAD_CHUNK)
                     _check_download_interrupt(cancelled, deadline, expired)

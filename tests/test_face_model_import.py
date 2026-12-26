@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -981,6 +983,69 @@ def test_download_streams_into_private_registry_and_checks_pinned_digest(
     assert events["timeout"] == 10
     assert not list(target.parent.glob(".face-download-*"))
     assert discover_face_models(private_root)["yunet"] is None
+
+
+@pytest.mark.parametrize("body,digest_ok,should_fail", [
+    (b"yunet", True, False),
+    (b"yune", True, True),
+    (b"yunet", False, True),
+], ids=["complete-fixed-length", "truncated-fixed-length", "wrong-digest"])
+def test_download_stdlib_http_response_fixed_length_socketpair(
+        private_root, monkeypatch, cv2_mock, body, digest_ok, should_fail):
+    import visual_atlas.faces as faces
+
+    expected_url = faces._PINNED_FACE_DOWNLOADS["yunet"]["url"]
+    monkeypatch.setitem(faces._PINNED_FACE_DOWNLOADS, "yunet", {
+        **faces._PINNED_FACE_DOWNLOADS["yunet"], "size": 5,
+    })
+    monkeypatch.setitem(faces._PINNED_MODEL_SHA256["yunet"],
+                        faces._PINNED_FACE_DOWNLOADS["yunet"]["filename"],
+                        sha(b"yunet") if digest_ok else sha(b"wrong"))
+    server_socket, client_socket = socket.socketpair()
+    body_to_send = b"yunet" if body == b"yunet" else body
+
+    def serve():
+        try:
+            server_socket.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 5\r\n"
+                b"Connection: close\r\n"
+                b"\r\n" + body_to_send)
+        finally:
+            server_socket.close()
+
+    server_thread = threading.Thread(target=serve, daemon=True)
+    server_thread.start()
+    response = http.client.HTTPResponse(client_socket, method="GET")
+    response.begin()
+    response.geturl = lambda: expected_url
+    client_socket.close()
+
+    class Opener:
+        def open(self, _request, timeout):
+            assert timeout > 0
+            return response
+
+    monkeypatch.setattr(faces, "build_opener", lambda *_args: Opener())
+    try:
+        if should_fail:
+            with pytest.raises(ValueError):
+                download_face_model(private_root, "yunet",
+                                    cancelled=threading.Event(),
+                                    progress=lambda *_: None)
+        else:
+            target = download_face_model(private_root, "yunet",
+                                         cancelled=threading.Event(),
+                                         progress=lambda *_: None)
+            assert target.read_bytes() == b"yunet"
+            assert target.stat().st_mode & 0o777 == 0o600
+    finally:
+        response.close()
+        server_thread.join(2)
+    directory = private_root / "models" / "faces"
+    assert not list(directory.glob(".face-download-*.onnx"))
+    if should_fail:
+        assert not list(directory.glob("yunet-*.onnx"))
 
 
 def test_download_digest_size_and_model_type_failures_clean_temporary_files(
