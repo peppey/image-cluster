@@ -2,8 +2,10 @@ import numpy as np
 import pytest
 
 from visual_atlas.clustering import (_build_person_candidate_graph, _build_person_postings,
+                                     _density_groups_from_neighbors,
                                      _manual_assignment_score, _reference_similarities,
-                                     embedding_fingerprint, layout_embeddings)
+                                     _select_neighbor_indices, embedding_fingerprint,
+                                     layout_embeddings)
 
 
 def test_confirmed_people_can_join_semantically_separate_groups():
@@ -124,6 +126,29 @@ def test_frequent_person_candidates_are_symmetric_and_degree_bounded():
     assert all(len(candidates) <= 64 for candidates in graph)
     assert all(index in graph[candidate]
                for index, candidates in enumerate(graph) for candidate in candidates)
+
+
+def test_person_edges_survive_final_top64_and_dbscan_stays_undirected():
+    image_count = 73
+    person_graph = [[1], [0, 2], [1]] + [[] for _ in range(image_count - 3)]
+    neighbors = []
+    distractors = list(range(3, image_count))
+    for index in range(3):
+        similarities = np.zeros(image_count)
+        similarities[index] = 1.0
+        similarities[distractors] = 0.9
+        for candidate in person_graph[index]:
+            similarities[candidate] = 0.73
+        candidates = sorted(set([index, *distractors, *person_graph[index]]))
+        neighbors.append(_select_neighbor_indices(
+            similarities, candidates, person_graph[index]))
+    neighbors.extend([[index] for index in range(3, image_count)])
+
+    assert all(index in neighbors[candidate]
+               for index, candidates in enumerate(neighbors[:3])
+               for candidate in candidates if candidate < 3)
+    groups = _density_groups_from_neighbors(neighbors, min_samples=3)
+    assert groups == [list(range(65))]
 
 
 def test_more_than_64_semantically_separated_images_of_one_person_stay_connected():

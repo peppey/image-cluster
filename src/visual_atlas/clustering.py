@@ -223,6 +223,28 @@ def _build_person_candidate_graph(person_ids: list[frozenset[str]],
             for index, row in enumerate(candidates)]
 
 
+def _select_neighbor_indices(similarities: np.ndarray, candidate_indices: list[int],
+                             person_candidates: list[int],
+                             limit: int = 64) -> np.ndarray:
+    """Keep eligible person edges before filling remaining slots semantically.
+
+    Person candidates were symmetrized and degree-capped upstream. Reserving
+    their eligible edges here prevents the final top-k truncation from making
+    those edges directional again.
+    """
+    candidates = np.asarray(candidate_indices, dtype=np.int64)
+    eligible = candidates[similarities[candidates] >= 0.72].tolist()
+    person_edges = set(person_candidates)
+    selected = [candidate for candidate in eligible if candidate in person_edges]
+    semantic = [candidate for candidate in eligible if candidate not in person_edges]
+    slots = max(0, limit - len(selected))
+    if len(semantic) > slots:
+        semantic_array = np.asarray(semantic, dtype=np.int64)
+        order = np.argsort(-similarities[semantic_array], kind="stable")[:slots]
+        semantic = semantic_array[order].tolist()
+    return np.asarray(sorted(selected + semantic), dtype=np.int64)
+
+
 def _reference_similarities(references: list[int], normalized: np.ndarray,
                             person_ids: list[frozenset[str]],
                             person_weight: float) -> np.ndarray:
@@ -339,8 +361,8 @@ def layout_embeddings(image_ids: np.ndarray, matrix: np.ndarray,
                                    len(target_people | candidate_people))
                         row[candidate] = ((1.0 - person_weight) * row[candidate] +
                                           person_weight * jaccard)
-                candidate_array = np.asarray(candidate_indices, dtype=np.int64)
-                nearby = candidate_array[row[candidate_array] >= 0.72]
+                nearby = _select_neighbor_indices(
+                    row, candidate_indices, person_candidates[image_index])
             else:
                 # With no confirmed identity, preserve the original semantic
                 # neighbor search exactly, including its usual top-64 limit.
