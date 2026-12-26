@@ -78,6 +78,7 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    assert all(cluster["name"].startswith("Cluster ") for cluster in data["clusters"])
     assert data["core_count"] == 18 and data["assigned_count"] == 0
     assert data["initial_outlier_count"] == data["outlier_count"] == 2
     assert data["clusters"][0]["map_points"]
