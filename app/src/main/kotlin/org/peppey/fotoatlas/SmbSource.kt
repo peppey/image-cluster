@@ -47,12 +47,19 @@ internal data class SmbSource(
             val root = parts.drop(1).joinToString("/") {
                 canonicalSegment(it, "Root path")
             }
-            val query = uri.query?.split('&')?.associate {
-                val pair = it.split('=', limit = 2)
-                pair[0] to (pair.getOrElse(1) { "" })
+            val query = uri.rawQuery?.split('&')?.fold(mutableMapOf<String, String>()) { values, component ->
+                val pair = component.split('=', limit = 2)
+                require(pair.size == 2) { "Malformed SMB source query" }
+                val key = URLDecoder.decode(pair[0], Charsets.UTF_8.name())
+                require(key in setOf("domain", "user")) { "Unknown SMB source query field" }
+                require(key !in values) { "Duplicate SMB source query field" }
+                values[key] = URLDecoder.decode(pair[1], Charsets.UTF_8.name())
+                values
             }.orEmpty()
-            val domain = URLDecoder.decode(query["domain"].orEmpty(), Charsets.UTF_8.name()).take(128)
-            val username = URLDecoder.decode(query["user"].orEmpty(), Charsets.UTF_8.name()).take(128)
+            val domain = query["domain"].orEmpty()
+                .also { require(it.length <= 128 && it.none(Char::isISOControl)) }
+            val username = query["user"].orEmpty()
+                .also { require(it.isNotBlank() && it.length <= 128 && it.none(Char::isISOControl)) }
             require(username.isNotBlank())
             return SmbSource(
                 host = host,
@@ -70,9 +77,11 @@ internal data class SmbSource(
             require(cleanHost.split('.').all { it.length <= 63 })
             val cleanShare = canonicalSegment(share, "Share")
             val cleanRoot = canonicalRoot(rootPath)
-            val cleanDomain = domain.trim().take(128).replace("&", "").replace("=", "")
-            val cleanUser = username.trim().take(128).replace("&", "").replace("=", "")
+            val cleanDomain = domain.trim().take(128)
+            val cleanUser = username.trim().take(128)
             require(cleanUser.isNotBlank())
+            require(cleanDomain.none(Char::isISOControl))
+            require(cleanUser.none(Char::isISOControl))
             val query = buildList {
                 if (cleanDomain.isNotBlank()) {
                     add("domain=${URLEncoder.encode(cleanDomain, Charsets.UTF_8.name())}")

@@ -69,16 +69,33 @@ class SmbSourceTest {
             "nas.local",
             "Photos",
             "Family",
-            "Example Domain",
-            "alice&bob",
+            "Example & Domain=One%",
+            "alice&bob=two+three% plus",
         )
 
-        assertTrue(!uri.contains("Example Domain"))
+        assertTrue(!uri.contains("Example & Domain"))
         assertTrue(!uri.contains("alice&bob"))
         assertTrue(!uri.contains("password"))
         val source = SmbSource.parse(uri)
-        assertEquals("Example Domain", source.domain)
-        assertEquals("alice&bob", source.username)
+        assertEquals("Example & Domain=One%", source.domain)
+        assertEquals("alice&bob=two+three% plus", source.username)
+    }
+
+    @Test
+    fun smbQueryRejectsDuplicateMalformedAndControlValues() {
+        for (uri in listOf(
+            "smb://nas.local:445/Photos?user=alice&user=bob",
+            "smb://nas.local:445/Photos?user",
+            "smb://nas.local:445/Photos?unknown=alice&user=bob",
+            "smb://nas.local:445/Photos?user=alice&domain=%0A",
+        )) {
+            assertTrue(runCatching { SmbSource.parse(uri) }.isFailure)
+        }
+        for (username in listOf("alice\nbob", "\u0001alice")) {
+            assertTrue(runCatching {
+                SmbSource.buildUri("nas.local", "Photos", "", "", username)
+            }.isFailure)
+        }
     }
 
     @Test
