@@ -58,7 +58,10 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
 * **Dashboard:** Bildanzahl, Quellen, Embedding-Status, letzte Synchronisation, Sync-Button mit Fortschritt
   (gefunden / neu / aktualisiert / übersprungen / fehlerhaft), Abbrechen jederzeit; erneutes Starten setzt fort.
 * **Bildquellen:** Ordner hinzufügen/entfernen (nur Index wird gelöscht), einzeln synchronisieren.
-* **Bilder:** Thumbnail-Grid (Nachladen beim Scrollen), Filter nach Jahr/„Unbekannt“ und Dateiname, Lightbox.
+* **Bilder:** Thumbnail-Grid (Nachladen beim Scrollen), Jahresfilter und Lightbox. „Bilder durchsuchen“
+  durchsucht Bildinhalte mit dem aktiven lokalen Textmodell und vorhandenen Bild-Embeddings; alternativ lässt
+  sich die Dateinamensuche auswählen. Die Reihenfolge nach Ähnlichkeit ist keine Treffer-Garantie. Ohne
+  semantisches Modell steht weiterhin die Dateinamensuche zur Verfügung.
 * **Cluster:** semantische Inselkarte aus lokalen CLIP/SigLIP-Embeddings, Jahresfilter, Zoom/Schwenken und
   Auswahl einer Insel mit paginierten Fotos. Der adaptive Modus (Standard) schätzt pro Insel einen robusten
   Mindestwert aus dem 10%-Quantil der Ähnlichkeiten echter DBSCAN-Kernbilder und vergleicht Ausreißer mit
@@ -138,10 +141,29 @@ Tests decken Import, Idempotenz, Änderungs-/Lösch-/Verschiebe-/Duplikaterkennu
 nicht erreichbare Quellen, Metadaten (EXIF), Speicherort-Migration, die HTTP-API, LAN-Authentifizierung und
 synthetische semantische Cluster ab. Sie benötigen weder torch noch Netzwerk.
 
+### Semantische Suche lokal validieren
+
+Für eine Qualitätsprüfung ein lokal verfügbares CLIP-Modell installieren und seine Gewichte einmalig laden,
+eine kleine, repräsentative Sammlung synchronisieren und eine getrennte Liste deutsch- und englischsprachiger
+Suchanfragen mit unabhängig markierten relevanten Bildern vorbereiten. Darunter sollten auch Begriffe ohne
+passendes Bild und Bilder mit nicht beschreibenden Dateinamen sein. Für jede Anfrage die ersten k Ergebnisse
+mit den Markierungen vergleichen und Precision@k und Recall@k sowie die Zahl leerer/irrelevanter Ergebnisse
+getrennt nach Sprache und Motiv berichten. Modellkennung, Version, k, Datenstand und Anfragen festhalten;
+Ergebnisse nicht anhand derselben Sammlung nachträglich optimieren. Keine privaten Bilder hochladen.
+CLIP-Modelle unterscheiden sich in ihrer Sprachunterstützung; insbesondere deutsche Anfragen können schlechter
+funktionieren als englische. Ähnlichkeit ist weder eine kalibrierte Wahrscheinlichkeit noch ein Beweis, dass
+ein Motiv vorhanden ist. Bei einer geänderten Modellversion oder Vektordimension müssen vorhandene
+Bild-Embeddings über die Einstellungen explizit neu erstellt werden. Die bestehende Modellkennung und
+Paketversion unterscheiden keine nachträglich ausgetauschten Gewichtsdateien: Auch nach einem solchen
+Austausch müssen die Bild-Embeddings neu erstellt werden.
+
 ## Bekannte Grenzen der ersten Version
 
 * Ohne `[clip]` wird das nicht-semantische Fallback-Modell `builtin-color` genutzt (UI warnt; keine semantischen
-  Cluster). Das CLIP-Backend ist implementiert, wurde in dieser Umgebung aber nicht mit echten Gewichten ausgeführt.
+  Cluster oder Bildinhaltssuche). Das CLIP-Backend einschließlich Suche wurde in dieser Umgebung nicht mit echten
+  Gewichten ausgeführt; synthetische Tests belegen keine Qualität für reale Bilder oder deutsche Texte.
+* Die Personensuche benötigt eine Integration der separat entwickelten lokalen Gesichtserkennung. Der Adapter
+  allein erkennt und benennt keine Personen; bis zur Integration gibt es keine Ende-zu-Ende-Personensuche.
 * Cluster verwenden deterministisches DBSCAN auf Kosinusdistanz (Schwelle 0,72; mindestens 3 Bilder
   einschließlich des jeweiligen Bildes, für sehr kleine Stichproben 2). Danach werden ursprüngliche
   Ausreißer im adaptiven Modus gegen wenige eingefrorene DBSCAN-Kernbilder bewertet. Der robuste Grenzwert

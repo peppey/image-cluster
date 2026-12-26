@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image
@@ -73,6 +74,55 @@ class OpenClipEmbedder(ImageEmbedder):
             self._dim = int(model.encode_image(
                 preprocess(Image.new("RGB", (64, 64))).unsqueeze(0).to(self._device)).shape[-1])
 
+    def load_offline(self) -> None:
+        """Lädt nur bereits lokal vorhandene Gewichte und einen lokalen Tokenizer."""
+        if self._model is not None:
+            return
+        import open_clip
+
+        config = open_clip.get_model_config(self.arch)
+        if not config:
+            raise RuntimeError("Modellkonfiguration nicht lokal verfügbar.")
+        text_config = config.get("text_cfg")
+        if (not text_config or text_config.get("hf_model_name")
+                or text_config.get("hf_tokenizer_name")
+                or text_config.get("tokenizer_type")
+                or "siglip" in self.arch.lower()):
+            raise RuntimeError("Dieser Tokenizer ist offline nicht unterstützt.")
+        pretrained = open_clip.get_pretrained_cfg(self.arch, self.pretrained)
+        if not pretrained:
+            raise RuntimeError("Gewichtskonfiguration nicht lokal verfügbar.")
+        weights = None
+        hf_hub = pretrained.get("hf_hub")
+        if hf_hub:
+            from huggingface_hub import try_to_load_from_cache
+
+            parts = hf_hub.rstrip("/").split("/")
+            if len(parts) >= 2:
+                repo_id = "/".join(parts[:2])
+                filenames = ["/".join(parts[2:])] if len(parts) > 2 else [
+                    "open_clip_model.safetensors", "open_clip_pytorch_model.bin"]
+                for filename in filenames:
+                    candidate = try_to_load_from_cache(repo_id, filename, cache_dir=self.cache_dir)
+                    if isinstance(candidate, str) and Path(candidate).is_file():
+                        weights = candidate
+                        break
+        url = pretrained.get("url")
+        if not weights and url and self.cache_dir:
+            candidate = Path(self.cache_dir) / Path(urlparse(url).path).name
+            if candidate.is_file():
+                weights = str(candidate)
+        if not weights:
+            raise RuntimeError("Modellgewichte sind nicht lokal vorhanden.")
+        self._device = resolve_device(self.requested_device)
+        model, _, preprocess = open_clip.create_model_and_transforms(
+            self.arch, pretrained=weights, device=self._device, cache_dir=self.cache_dir,
+            pretrained_hf=False)
+        model.eval()
+        tokenizer = open_clip.get_tokenizer(self.arch)
+        self._model, self._preprocess, self._tokenizer = model, preprocess, tokenizer
+        self._version = f"open_clip {getattr(open_clip, '__version__', '?')}"
+
     def embed_images(self, images: Sequence[Image.Image]) -> np.ndarray:
         import torch
         self.load()
@@ -87,4 +137,5 @@ class OpenClipEmbedder(ImageEmbedder):
         tokens = self._tokenizer(list(texts)).to(self._device)
         with torch.no_grad():
             feats = self._model.encode_text(tokens)
+        self._dim = int(feats.shape[-1])
         return l2_normalize(feats.float().cpu().numpy())

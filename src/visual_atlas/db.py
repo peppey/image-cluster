@@ -330,10 +330,17 @@ class Repository:
     # ---------- Modelle & Embeddings ----------
     def upsert_model(self, model_id: str, name: str, version: str, backend: str, dim: int) -> None:
         with self.db.tx() as c:
+            existing = c.execute("SELECT version, backend, dim FROM models WHERE id=?",
+                                 (model_id,)).fetchone()
+            if (existing and (existing["version"], existing["backend"], existing["dim"]) !=
+                    (version, backend, dim) and c.execute(
+                        "SELECT 1 FROM embeddings WHERE model_id=? LIMIT 1", (model_id,)).fetchone()):
+                raise ValueError("Die Modellversion oder Dimension hat sich geändert. "
+                                 "Bitte die Embeddings dieses Modells in den Einstellungen neu erstellen.")
             c.execute("""INSERT INTO models(id, name, version, backend, dim, created_at)
                          VALUES (?,?,?,?,?,?)
                          ON CONFLICT(id) DO UPDATE SET name=excluded.name, version=excluded.version,
-                                                       dim=excluded.dim""",
+                                                       backend=excluded.backend, dim=excluded.dim""",
                       (model_id, name, version, backend, dim, now_iso()))
 
     def list_models(self) -> list[sqlite3.Row]:

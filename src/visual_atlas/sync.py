@@ -76,6 +76,7 @@ class SyncService:
         self.job = SyncJob()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self.active_embedder: ImageEmbedder | None = None
 
     # ----- Steuerung -----
     @property
@@ -249,6 +250,7 @@ class SyncService:
 
     def _embed(self, job: SyncJob) -> None:
         pipeline = EmbeddingPipeline(self.repo, self.embedder_factory(), self.batch_size, self.workers)
+        self.active_embedder = None
         job.phase, job.done, job.total, job.message = "embedding", 0, 0, "Lade Embedding-Modell …"
 
         def progress(done: int, total: int, failed: int) -> None:
@@ -256,6 +258,7 @@ class SyncService:
             job.message = "Erzeuge Embeddings"
 
         done, failed = pipeline.run(job.cancel.is_set, progress)
+        self.active_embedder = pipeline.embedder
         job.stats.embedded += done
         job.stats.failed += failed
 

@@ -156,43 +156,108 @@ views.sources = async (el) => {
 };
 
 views.images = async (el) => {
-  const yrs = await api("/years");
-  const F = { year: "", q: "" }; let offset = 0, total = 0, loading = false, items = [];
+  let active = true, generation = 0, timer, io;
+  views.images.cleanup = () => { active = false; generation++; clearTimeout(timer); io?.disconnect(); };
+  let yrs;
+  try { yrs = await api("/years"); } catch (e) { if (active) throw e; return; }
+  if (!active) return;
+  const F = { year: "", q: "", mode: "semantic", sort: "relevance", names: [], people: Object.create(null) };
+  let offset = 0, total = 0, nextOffset = null, loading = null, items = [];
   const PAGE = 120;
-  el.innerHTML = `<h1>Bilder</h1><div class="filters">
-    <input type="text" id="q" placeholder="Dateiname suchen …" style="max-width:240px">
+  el.innerHTML = `<h1>Bilder</h1><div class="filters search-filters">
+    <label class="search-query" for="q">Bilder durchsuchen
+      <input type="text" id="q" placeholder="Suchbegriff eingeben …" autocomplete="off"></label>
+    <label class="search-query" for="person-names">Personen (optional)
+      <input type="text" id="person-names" placeholder="Namen, durch Komma getrennt" autocomplete="off"></label>
+    <label>Suchmodus <select id="search-mode"><option value="semantic">Semantisch</option><option value="filename">Dateiname</option></select></label>
     <label>Aufnahmejahr <select id="year"><option value="">Alle</option>
-      ${yrs.years.map(y => `<option value="${y.year}">${y.year} (${y.count})</option>`).join("")}
-      <option value="unknown">Unbekannt (${yrs.unknown})</option></select></label>
-    <span class="muted" id="count"></span></div>
+      ${yrs.years.map(y => `<option value="${esc(y.year)}">${esc(y.year)} (${esc(y.count)})</option>`).join("")}
+      <option value="unknown">Unbekannt (${esc(yrs.unknown)})</option></select></label>
+    <label>Sortierung <select id="search-sort" disabled><option value="relevance">Relevanz</option><option value="newest">Neueste zuerst</option><option value="oldest">Älteste zuerst</option><option value="filename">Dateiname</option></select></label>
+    </div><div id="search-people"></div>
+    <p class="muted search-status" id="count" role="status" aria-live="polite"></p>
     <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div>`;
-  const grid = $("#grid");
-  const load = async (reset) => {
-    if (loading) return; loading = true;
-    try {
-      if (reset) { offset = 0; items = []; grid.innerHTML = ""; }
-      const p = new URLSearchParams({ offset, limit: PAGE });
+  const grid = $("#grid", el), count = $("#count", el), sentinel = $("#sentinel", el);
+  const people = $("#search-people", el), sort = $("#search-sort", el);
+  const load = () => {
+    if (loading) return loading;
+    const request = generation, requestOffset = offset, search = !!F.q || F.names.length > 0;
+    count.textContent = search ? "Suche läuft …" : "Bilder werden geladen …";
+    const run = async () => {
+      const p = new URLSearchParams({ offset: requestOffset, limit: PAGE });
       if (F.year === "unknown") p.set("unknown_year", "true"); else if (F.year) p.set("year", F.year);
-      if (F.q) p.set("q", F.q);
-      const r = await api("/images?" + p); total = r.total;
-      const base = items.length; items.push(...r.items); offset += r.items.length;
-      grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
-        <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${i.id}/thumbnail"></div>
-        <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.taken_at))}</div></div></div>`).join(""));
-      $("#count").textContent = `${total} Bilder`;
-      if (!total) grid.innerHTML = `<div class="empty" style="grid-column:1/-1">Keine Bilder gefunden.</div>`;
-    } catch (e) { toast(e.message, true); } finally { loading = false; }
+      if (search) {
+        p.set("q", F.q); p.set("mode", F.mode); p.set("sort", F.sort);
+        F.names.forEach(name => {
+          if (Object.hasOwn(F.people, name)) p.append("person_id", F.people[name]);
+          else p.append("person_name", name);
+        });
+      }
+      try {
+        const r = await api((search ? "/search?" : "/images?") + p);
+        if (!active || request !== generation) return;
+        total = r.total;
+        const base = items.length; items.push(...r.items);
+        nextOffset = search ? r.next_offset : (requestOffset + r.items.length < total ? requestOffset + r.items.length : null);
+        if (nextOffset != null && (nextOffset <= requestOffset || !r.items.length)) nextOffset = null;
+        offset = nextOffset;
+        grid.insertAdjacentHTML("beforeend", r.items.map((i, n) => `<div class="tile" tabindex="0" data-i="${base + n}">
+          <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${encodeURIComponent(i.id)}/thumbnail"></div>
+          <div class="meta"><div class="name" title="${esc(i.path)}">${esc(i.filename)}</div><div class="date">${esc(fmtDate(i.taken_at))}</div></div></div>`).join(""));
+        count.textContent = r.status === "ok" || !search
+          ? `${total ? `${total} ${total === 1 ? "Bild" : "Bilder"} gefunden.` : "Keine Bilder gefunden (0)."}${r.message ? " " + r.message : ""}`
+          : (r.message || "Suche nicht verfügbar.");
+        if (r.status === "ambiguous" && Array.isArray(r.people)) {
+          people.className = "search-people";
+          people.innerHTML = `<p>Bitte für jeden Namen eine Person auswählen:</p>${r.people.map((group, index) =>
+            `<label>${esc(group.name)} <select data-person-group="${index}"><option value="">Bitte auswählen</option>${
+              (group.candidates || []).map(candidate => `<option value="${esc(candidate.id)}">${esc(candidate.name)} (${esc(candidate.id)})</option>`).join("")
+            }</select></label>`).join("")}<button type="button" class="secondary" id="apply-people">Auswahl übernehmen</button>`;
+          $("#apply-people", people).onclick = () => {
+            const selects = [...people.querySelectorAll("select")];
+            if (selects.some(select => !select.value)) { count.textContent = "Bitte alle Personen auswählen."; return; }
+            selects.forEach(select => { F.people[r.people[+select.dataset.personGroup].name] = select.value; });
+            reset();
+          };
+        }
+      } catch (e) {
+        if (active && request === generation) {
+          nextOffset = null;
+          count.textContent = `Suche nicht verfügbar: ${e.message}`;
+        }
+      } finally {
+        if (active && request === generation) {
+          loading = null;
+          if (nextOffset != null && sentinel.getBoundingClientRect().top < window.innerHeight + 800) load();
+        }
+      }
+    };
+    loading = run();
+    return loading;
   };
-  const io = new IntersectionObserver(es => { if (es[0].isIntersecting && offset < total) load(); }, { rootMargin: "800px" });
-  io.observe($("#sentinel"));
-  let t; $("#q").oninput = e => { clearTimeout(t); t = setTimeout(() => { F.q = e.target.value.trim(); load(true); }, 250); };
-  $("#year").onchange = e => { F.year = e.target.value; load(true); };
+  const reset = (delay = 0) => {
+    generation++; clearTimeout(timer); loading = null; offset = 0; total = 0; nextOffset = null;
+    items = []; grid.innerHTML = ""; people.innerHTML = "";
+    $("#lightbox").hidden = true;
+    sort.disabled = !F.q && !F.names.length;
+    count.textContent = F.q || F.names.length ? "Suche läuft …" : "Bilder werden geladen …";
+    if (delay) timer = setTimeout(load, delay); else load();
+  };
+  io = new IntersectionObserver(es => { if (es[0].isIntersecting && nextOffset != null) load(); }, { rootMargin: "800px" });
+  io.observe(sentinel);
+  $("#q", el).oninput = e => { F.q = e.target.value.trim(); reset(250); };
+  $("#person-names", el).oninput = e => {
+    F.names = [...new Set(e.target.value.split(",").map(name => name.trim()).filter(Boolean))];
+    F.people = Object.create(null); reset(250);
+  };
+  $("#year", el).onchange = e => { F.year = e.target.value; reset(); };
+  $("#search-mode", el).onchange = e => { F.mode = e.target.value; reset(); };
+  sort.onchange = e => { F.sort = e.target.value; reset(); };
   grid.onclick = grid.onkeydown = e => {
     if (e.type === "keydown" && e.key !== "Enter") return;
-    const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => offset < total ? load() : null);
+    const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => nextOffset != null ? load() : null);
   };
-  views.images.cleanup = () => io.disconnect();
-  await load(true);
+  await load();
 };
 
 views.clusters = async (el) => {
@@ -505,9 +570,9 @@ views.clusters = async (el) => {
 let lb = { items: [], i: 0 };
 function showLb() {
   const it = lb.items[lb.i]; if (!it) return;
-  $("#lb-img").src = `/api/images/${it.id}/preview`;
+  $("#lb-img").src = `/api/images/${encodeURIComponent(it.id)}/preview`;
   $("#lb-img").alt = it.filename || "";
-  $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.taken_at))} · ${it.width}×${it.height} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>`;
+  $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.taken_at))} · ${esc(it.width)}×${esc(it.height)} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>`;
 }
 function openLightbox(items, i, more) { lb = { items, i, more }; $("#lightbox").hidden = false; showLb(); }
 const lbMove = async d => {
