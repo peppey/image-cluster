@@ -45,6 +45,7 @@ class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val stopped = AtomicBoolean(false)
     private val scanning = AtomicBoolean(false)
+    private val scanStateLock = Any()
     private val thumbnailWorker = Executors.newFixedThreadPool(2)
     @Volatile private var scanCancellation: CancellationSignal? = null
 
@@ -223,8 +224,10 @@ class MainActivity : Activity() {
     }
 
     private fun requestStop() {
-        stopped.set(true)
-        scanCancellation?.cancel()
+        synchronized(scanStateLock) {
+            stopped.set(true)
+            scanCancellation?.cancel()
+        }
     }
 
     private fun addSelectedSource(uri: Uri, result: Intent, folder: Boolean) {
@@ -299,9 +302,11 @@ class MainActivity : Activity() {
             requestStop()
             return
         }
-        stopped.set(false)
         val cancellation = CancellationSignal()
-        scanCancellation = cancellation
+        synchronized(scanStateLock) {
+            stopped.set(false)
+            scanCancellation = cancellation
+        }
         indexButton.text = "Index stoppen"
         status.text = "Indexierung läuft …"
         status.contentDescription = status.text
@@ -394,7 +399,24 @@ class MainActivity : Activity() {
                             sourceComplete = false
                         }
                         if (SyncPolicy.shouldPruneMissingPhotos(sourceComplete, cancelled)) {
-                            removed += catalog.removeMissingPhotos(uri, seenPhotos)
+                            removed += catalog.removeMissingPhotos(
+                                uri,
+                                seenPhotos,
+                                { stopped.get() },
+                            ) { markTransactionSuccessful ->
+                                synchronized(scanStateLock) {
+                                    if (SyncPolicy.shouldPruneMissingPhotos(
+                                            sourceComplete,
+                                            cancelled || stopped.get(),
+                                        )
+                                    ) {
+                                        markTransactionSuccessful()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
                         }
                     } catch (_: Exception) {
                         failed++
@@ -406,8 +428,10 @@ class MainActivity : Activity() {
                 failed++
             } finally {
                 val wasCancelled = cancelled || stopped.get()
-                scanCancellation = null
-                scanning.set(false)
+                synchronized(scanStateLock) {
+                    scanCancellation = null
+                    scanning.set(false)
+                }
                 if (!isFinishing && !isDestroyed) runOnUiThread {
                     status.text = when {
                         wasCancelled -> "Angehalten. Bereits gespeicherte Einträge bleiben erhalten."
@@ -457,6 +481,7 @@ class MainActivity : Activity() {
                         ?: throw IllegalStateException("Folder provider returned an invalid row")
                     if (!visited.add(id)) continue
                     val mime = cursor.getString(mimeColumn)
+                        ?: throw IllegalStateException("Folder provider returned an invalid row")
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         if (depth + 1 > MAX_DEPTH) throw IllegalStateException("Folder depth limit reached")
                         pending.add(id to depth + 1)
@@ -617,7 +642,11 @@ class MainActivity : Activity() {
         val snapshots = cacheDir.listFiles { file ->
             file.name.startsWith("fotoatlas-view-") && file.name.endsWith(".image")
         } ?: return false
-        return snapshots.all { !it.exists() || it.delete() || !it.exists() }
+        var allDeleted = true
+        snapshots.forEach { snapshot ->
+            if (snapshot.exists() && !snapshot.delete() && snapshot.exists()) allDeleted = false
+        }
+        return allDeleted
     }
 
     private fun reportPreviewCleanupFailure() {

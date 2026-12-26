@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.concurrent.CancellationException
 
 internal data class PhotoRecord(
     val uri: String,
@@ -118,7 +119,12 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
-    fun removeMissingPhotos(sourceUri: Uri, seenUris: Set<String>): Int {
+    fun removeMissingPhotos(
+        sourceUri: Uri,
+        seenUris: Set<String>,
+        isCancelled: () -> Boolean,
+        commitIfActive: (() -> Unit) -> Boolean,
+    ): Int {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -128,12 +134,18 @@ internal class LocalCatalog(context: Context) :
                 arrayOf(sourceUri.toString()),
             ).use { cursor ->
                 while (cursor.moveToNext()) {
+                    if (isCancelled()) throw CancellationException("Indexing cancelled")
                     val photoUri = cursor.getString(0)
                     if (photoUri !in seenUris) missing += photoUri
                 }
             }
-            missing.forEach { db.delete("photos", "uri=?", arrayOf(it)) }
-            db.setTransactionSuccessful()
+            missing.forEach {
+                if (isCancelled()) throw CancellationException("Indexing cancelled")
+                db.delete("photos", "uri=?", arrayOf(it))
+            }
+            if (!commitIfActive { db.setTransactionSuccessful() }) {
+                throw CancellationException("Indexing cancelled")
+            }
             return missing.size
         } finally {
             db.endTransaction()
