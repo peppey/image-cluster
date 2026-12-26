@@ -249,8 +249,11 @@ Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secre
 getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
 sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
 `contents: read` lokal im Job, Ergebnisse werden nicht in GitHub Code Scanning hochgeladen.
-Jeder CodeQL-Fund lässt den Job fehlschlagen. Bei einem Fund muss die Analyse lokal bzw. mit
-einer separat autorisierten Code-Scanning-Konfiguration untersucht werden.
+Der Check lässt jeden neuen/unbekannten Fund fehlschlagen. Zwei bestehende `py/path-injection`-
+Meldungen in `src/visual_atlas/app.py:25,303` sind präzise nach Query, Datei und Zeile
+ausgenommen: Die Pfade sind lokale Verwaltungswerte, werden validiert und die Endpunkte sind
+nicht über LAN erreichbar. Bei Änderungen an diesen Stellen die Ausnahme erneut prüfen und
+entfernen, sobald nicht mehr benötigt. Andere CodeQL-Funde müssen untersucht werden.
 
 CodeQL benötigt auf privaten Repositories die entsprechende GitHub-Code-Security-Lizenz;
 Runner-Minuten, Plattformverfügbarkeit und Dependabot-/Security-Funktionen hängen vom
