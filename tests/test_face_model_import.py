@@ -1120,8 +1120,9 @@ def test_download_api_cancel_stops_stream_without_changing_models(
             return Response()
 
     monkeypatch.setattr(faces, "build_opener", lambda *_args: Opener())
-    assert client.post("/api/faces/models/download",
-                       json={"kind": "sface", "consent": True}).status_code == 200
+    first = client.post("/api/faces/models/download",
+                        json={"kind": "sface", "consent": True})
+    assert first.status_code == 200
     assert entered.wait(2)
     settings_done = threading.Event()
     settings_response = []

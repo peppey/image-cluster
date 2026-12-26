@@ -22,6 +22,7 @@ let calls = [];
 let confirmResult = true;
 let confirmCalls = 0;
 let downloadAttempts = 0;
+let downloadStateSequence = [];
 let nextJobId = 0;
 let serverJob = {id:null,state:"idle",kind:null,received:0,total:0,phase:null,message:""};
 let statusSequence = [];
@@ -41,6 +42,13 @@ async function runTimer(delay) {
   timer.cancelled = true; timer.fn();
   for (let i=0;i<8;i++) await Promise.resolve();
 }
+async function waitFor(predicate, description) {
+  for (let i=0;i<50;i++) {
+    if (predicate()) return;
+    await Promise.resolve();
+  }
+  throw Error("Timed out waiting for " + description);
+}
 window.fetch = async (path, opts = {}) => {
   const b = opts.body ? JSON.parse(opts.body) : null;
   calls.push({path, b});
@@ -56,14 +64,15 @@ window.fetch = async (path, opts = {}) => {
   }
   if (path === "/api/faces/models/download" && b) {
     downloadAttempts++;
-    serverJob = downloadAttempts === 1
-      ? {id:"job-" + (++nextJobId),state:"running",kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"}
-      : {id:"job-" + (++nextJobId),state:"failed",kind:b.kind,received:0,total:232589,message:"Download nicht möglich. Internetverbindung prüfen."};
+    const state = downloadStateSequence.shift() || (downloadAttempts === 1 ? "running" : "failed");
+    serverJob = state === "running"
+      ? {id:"job-" + (++nextJobId),state,kind:b.kind,received:32768,total:232589,phase:"downloading",message:"Download läuft"}
+      : {id:"job-" + (++nextJobId),state,kind:b.kind,received:0,total:232589,message:"Download nicht möglich. Internetverbindung prüfen."};
     data = serverJob;
   }
   if (path === "/api/faces/models/download/cancel") {
     if (b?.job_id !== serverJob.id) return {ok:false,status:409,json:async()=>({error:{message:"Stale job"}})};
-    serverJob = {id:b.job_id,state:"cancelled",kind:"yunet",received:32768,total:232589,message:"Download abgebrochen"};
+    serverJob = {id:b.job_id,state:"cancelling",kind:"yunet",received:32768,total:232589,message:"Abbruch läuft"};
     data = serverJob;
   }
   if (path === "/api/faces/settings") {
@@ -106,6 +115,7 @@ window.fetch = async (path, opts = {}) => {
   if (!calls.some(c => c.path === "/api/sources" && c.b?.path === "/new" && c.b.source_id === null)) throw Error("generated id contract");
   const sourceOverflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
   await views.settings(el);
+  await waitFor(() => !q("#face-yunet-download").disabled, "initial download status");
   if (!el.textContent.includes("keine Thumbnails") || !el.textContent.includes("Modell")) throw Error("settings text");
   if (!el.textContent.includes("Modelle herunterladen") || !el.textContent.includes("OpenCV Zoo commit") ||
       !el.textContent.includes("Apache-2.0")) throw Error("download provenance missing");
@@ -119,8 +129,24 @@ window.fetch = async (path, opts = {}) => {
   if (!download || JSON.stringify(download.b) !== JSON.stringify({kind:"yunet",consent:true}) ||
       !q('[role="progressbar"]') || !q("#face-download-cancel")) throw Error("download progress contract");
   await q("#face-download-cancel").onclick();
+  statusSequence = [
+    {...serverJob,state:"cleaning",phase:"cleanup",message:"Cleanup"},
+    {...serverJob,state:"cancelled",phase:null,message:"Download abgebrochen"},
+  ];
+  await runTimer(250);
+  if (!el.textContent.includes("lokal abgeschlossen") || q("#face-download-cancel") ||
+      q("#face-download-retry") || !q("#face-yunet-import").disabled)
+    throw Error("cancel cleanup state did not keep controls locked");
+  await runTimer(500);
   if (!calls.some(c => c.path === "/api/faces/models/download/cancel") ||
-      !el.textContent.includes("Erneut versuchen")) throw Error("download cancel/retry");
+      !el.textContent.includes("Erneut versuchen") || q("#face-yunet-import").disabled)
+    throw Error("download cancel/retry");
+  const confirmsBeforeRetry = confirmCalls;
+  confirmResult = false;
+  await q("#face-download-retry").onclick();
+  if (confirmCalls !== confirmsBeforeRetry + 1 || downloadAttempts !== 1)
+    throw Error(`cancelled retry consent: confirms ${confirmCalls}/${confirmsBeforeRetry + 1}, downloads ${downloadAttempts}`);
+  confirmResult = true;
   await q("#face-download-retry").onclick();
   if (calls.filter(c => c.path === "/api/faces/models/download" && c.b).length !== 2)
     throw Error("download retry missing");
@@ -129,8 +155,10 @@ window.fetch = async (path, opts = {}) => {
   const attemptsBeforeCleanup = downloadAttempts;
   const settingsBeforeCompletion = settingsReads;
   readyModels.yunet = true;
-  q("#face-yunet-download").click(); q("#face-yunet-download").click();
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  downloadStateSequence.push("running");
+  const firstTap = q("#face-yunet-download").onclick();
+  const secondTap = q("#face-yunet-download").onclick();
+  await Promise.all([firstTap,secondTap]);
   if (downloadAttempts !== attemptsBeforeCleanup + 1) throw Error("double tap started multiple jobs");
   if (!q("#face-yunet-download").disabled || !q("#face-sface-download").disabled ||
       !q("#face-yunet-import").disabled || !q("#face-sface-import").disabled)
@@ -149,24 +177,25 @@ window.fetch = async (path, opts = {}) => {
   if (settingsReads <= settingsBeforeCompletion || !q("#face-yunet-download").disabled ||
       q("#face-sface-download").disabled || !el.textContent.includes("Lokales Modell vorhanden"))
     throw Error("completed status did not refresh model selection");
-  const attemptsBeforeCancel = downloadAttempts;
-  q("#face-sface-download").click();
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  const attemptsBeforeFailure = downloadAttempts;
+  downloadStateSequence.push("running");
+  await q("#face-sface-download").onclick();
   statusSequence = [
     {...serverJob,state:"cleaning",phase:"cleanup",message:"Cleanup"},
-    {...serverJob,state:"cancelled",phase:null,message:"Download abgebrochen"},
+    {...serverJob,state:"failed",phase:null,message:"Download fehlgeschlagen"},
   ];
   await runTimer(250);
   if (!el.textContent.includes("lokal abgeschlossen") || q("#face-download-cancel") ||
-      !q("#face-sface-import").disabled) throw Error("cancel cleanup state not locked");
+      q("#face-download-retry") || !q("#face-sface-import").disabled)
+    throw Error("failed cleanup state did not keep controls locked");
   await runTimer(500);
   if (q("#face-sface-import").disabled || !q("#face-download-retry"))
-    throw Error("cancelled terminal state did not unlock and offer retry");
-  const confirmsBeforeRetry = confirmCalls;
+    throw Error("failed terminal state did not unlock and offer retry");
+  const confirmsBeforeFailedRetry = confirmCalls;
   confirmResult = false;
   await q("#face-download-retry").onclick();
-  if (confirmCalls !== confirmsBeforeRetry + 1 || downloadAttempts !== attemptsBeforeCancel + 1)
-    throw Error("retry did not require fresh consent");
+  if (confirmCalls !== confirmsBeforeFailedRetry + 1 || downloadAttempts !== attemptsBeforeFailure + 1)
+    throw Error(`failed retry consent: confirms ${confirmCalls}/${confirmsBeforeFailedRetry + 1}, downloads ${downloadAttempts}/${attemptsBeforeFailure}`);
   confirmResult = true;
   const retryCount = calls.filter(c => c.path === "/api/faces/models/download" && c.b).length;
   await Promise.all([q("#face-download-retry").onclick(), q("#face-download-retry").onclick()]);
@@ -184,6 +213,7 @@ window.fetch = async (path, opts = {}) => {
       !("path" in c.b) && !("expected_sha256" in c.b))) throw Error("import contract");
   window.faceBroken = true;
   await views.settings(el);
+  await waitFor(() => !q("#face-yunet-import").disabled, "legacy recovery status");
   if (!el.textContent.includes("Bitte Modelle erneut importieren.") || q("#face-yunet-import").disabled ||
       q("#face-settings-form button:not([type])").disabled) throw Error("legacy recovery unavailable");
   const settingsOverflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
@@ -252,5 +282,6 @@ def test_synthetic_settings_at_desktop_and_mobile_widths(tmp_path):
     match = re.search(r'<pre id="result">(.*?)</pre>', result.stdout)
     assert match, result.stdout
     rows = json.loads(html.unescape(match.group(1)))
+    assert all("error" not in row for row in rows), rows
     assert sorted(row["width"] for row in rows) == [320, 390, 1280], rows
     assert all(not row["sourceOverflow"] and not row["settingsOverflow"] for row in rows), rows
