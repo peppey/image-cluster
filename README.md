@@ -10,8 +10,16 @@ Service Worker, keine externen Skripte/CDNs und kein Internet- oder Cloud-Backen
 
 ## Installation
 
-Voraussetzung: Python ≥ 3.10 (für den nativen Ordnerdialog `tkinter`, z. B. `apt install python3-tk`;
-ohne Dialog kann der Pfad manuell eingegeben werden).
+Für Quell-/pip-Installationen: Python ≥ 3.11. Python 3.10 hat laut
+[offiziellem CPython-Status](https://peps.python.org/pep-0619/#lifespan) am 1. Oktober 2026 das
+Support-Ende erreicht. Für den nativen Ordnerdialog wird `tkinter` benötigt, z. B.
+`apt install python3-tk`; ohne Dialog kann der Pfad manuell eingegeben werden. Vorgefertigte
+Installer bringen Python mit und benötigen keine separate Python-Installation.
+
+Für ein Upgrade aus einer Python-3.10-Umgebung Python 3.11+ installieren und eine neue virtuelle
+Umgebung anlegen; eine bestehende 3.10-Umgebung kann Fotoatlas nicht aktualisieren. Die lokalen
+App-Daten bleiben beim Wechsel der Umgebung erhalten. NAS-Speicherorte ändern die Python- oder
+Betriebssystemanforderungen des ausführenden Geräts nicht.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -20,6 +28,7 @@ pip install -e '.[clip]'         # + CLIP/SigLIP (torch + open_clip) für semant
 pip install -e '.[faces]'        # optional: lokale Gesichtserkennung mit OpenCV
 ```
 
+Die Basisinstallation fordert Pillow ≥13.0.0; das optionale `clip`-Extra fordert PyTorch ≥2.10.0.
 Nur CPU, spart Platz: vorab `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
 Für GPU (CUDA/Apple MPS) die passende torch-Variante installieren und in den Einstellungen „Gerät“ wählen
 (`auto` erkennt CUDA/MPS, sonst CPU).
@@ -232,7 +241,7 @@ verwenden keine echten CLIP-Gewichte oder privaten Bilder.
 ### CI und Dependabot
 
 `CI` läuft bei Pull Requests und Pushes auf `main`: Die vollständige Suite läuft unter Linux
-mit Python 3.10–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
+mit Python 3.11–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
 API-/UI-Smoke-Test aus; die Face-Integration setzt POSIX-Dateirechte voraus. Linux/macOS
 installieren das Face-Extra und prüfen die OpenCV-Buffer-Overloads mit synthetischen,
 absichtlich ungültigen ONNX-Bytes; echte Modelle werden nicht benötigt. Node prüft die
@@ -242,9 +251,10 @@ Ein Release-Build findet hier nicht statt.
 
 Die Installation folgt `pip install -e '.[dev]'`; mangels Lockfile sind Versionen und
 Transitiv-Abhängigkeiten nicht reproduzierbar festgeschrieben. Der fail-closed `pip-audit`
-prüft die tatsächlich unter Linux/Python 3.10 und 3.12 aufgelösten Basis-, Dev- und Face-
-Abhängigkeiten inklusive transitiver Pakete, nicht CLIP-, Desktop- oder Build-Extras und
-andere Plattformauflösungen.
+prüft die tatsächlich unter Linux/Python 3.11 und 3.12 aufgelösten Basis-, Dev-, Face-, CLIP-
+und Build-Abhängigkeiten inklusive transitiver Pakete. Das Desktop-Extra ist auf Linux per
+Plattformmarker ausgeschlossen; macOS/Windows installieren es im Testjob. Andere
+Plattformauflösungen bleiben von diesem Audit unberührt.
 Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secret-Scan prüft
 getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
 sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
@@ -274,27 +284,29 @@ Release-Sicherheitsrisiken und optionale Abhängigkeiten ist eine separate Prüf
 
 #### Bekannter Dependency-Audit-Befund: Pillow
 
-Stand 26.12.2026 löst Python 3.10 Pillow **12.3.0** auf; Python 3.11–3.14 lösen
-**13.0.0** auf. Beide Versionen liegen im betroffenen Bereich `<=13.0.0` der offenen
-CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9. PyPI und GitHub führen 13.0.0 als neueste stabile
-Veröffentlichung; sie verlangt Python `>=3.11`. Das Advisory listet keine gepatchte
-Release-Version. Der Fehlerfix ist zwar im Pillow-Upstream in Commit `f1d7ae1` (PR #10641)
-enthalten, aber noch nicht als stabile Version veröffentlicht.
+Fotoatlas unterstützt Python ab 3.11, da Python 3.10 laut offiziellem CPython-Status am
+1. Oktober 2026 das Support-Ende erreicht hat. Pillow 13.0.0 verlangt ebenfalls Python ≥3.11.
+Die direkte Abhängigkeit verlangt nun `pillow>=13.0.0`; dadurch fallen die 42 zuvor
+Python-3.10-spezifischen Pillow-Fundstellen weg. Die weiterhin offene CVE-2026-137940 /
+GHSA-rr9w-vmjp-9cg9 betrifft laut Advisory dennoch **alle Pillow-Versionen bis einschließlich
+13.0.0**. Am 26.12.2026 listen PyPI und GitHub 13.0.0 als neueste stabile Version; das
+Advisory hat keine gepatchte Release-Version. Der Fehlerfix ist zwar im Pillow-Upstream in
+Commit `f1d7ae1` (PR #10641) enthalten, aber noch nicht als stabile Version veröffentlicht.
 Es wird weder eine Advisory-Ausnahme hinzugefügt noch ein ungeprüfter Git-Snapshot verwendet;
 der Security-Gate bleibt deshalb für diesen bekannten Befund rot.
 
-Der Audit des Python-3.10-Auflösungsstands meldet zusätzlich 42 weitere Pillow-Fundstellen
-(insgesamt 43 Einträge für 12.3.0); für diese nennt der Audit 13.0.0 als Fix, das wegen
-seiner Python-Mindestversion unter 3.10 nicht installierbar ist. Diese Befunde bleiben
-ebenfalls sichtbar und werden nicht unterdrückt.
+Das `clip`-Extra verlangt PyTorch ≥2.10.0, die veröffentlichte Korrektur für die
+PyTorch-Schwachstelle bei nicht vertrauenswürdigen Checkpoints. CPU-Wheels werden auf Linux und
+Windows vom offiziellen PyTorch-CPU-Index installiert; macOS verwendet die reguläre PyPI-Ausgabe.
 
 Die konkrete CVE benötigt eine `ImageMath`-Division oder -Modulooperation auf einem
 `I`-Bild mit dem Sonderfall `INT32_MIN / -1` beziehungsweise `% -1`. Fotoatlas verwendet
 Pillow zum Öffnen, Konvertieren und Verkleinern von Bildern, importiert oder verwendet aber
 `PIL.ImageMath` nirgends. Damit ist dieser konkrete Absturzpfad im aktuellen Anwendungscode
-nicht erreichbar; das beseitigt weder den Dependency-Befund noch die übrigen Pillow-
-Advisories für Python 3.10. Der Audit bleibt fehlerschließend und muss nach einer stabilen
-Pillow-Korrektur sowie einer erneuten Prüfung der Python-3.10-Unterstützung bewertet werden.
+nicht erreichbar; andere Pillow-Funktionen dekodieren weiterhin nicht vertrauenswürdige lokale
+Bilddateien und können unabhängig davon eigene Risiken haben. Der Audit bleibt fehlerschließend.
+Nach einem stabilen Pillow-Fix muss die Mindestversion aktualisiert und der Audit wiederholt
+werden; Pillow 13.0.0 darf nicht als CVE-gepatcht interpretiert werden.
 
 ### Semantische Suche lokal validieren
 

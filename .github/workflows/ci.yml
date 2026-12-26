@@ -16,7 +16,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.11"}
           - {os: ubuntu-latest, python: "3.12"}
           - {os: ubuntu-latest, python: "3.13"}
@@ -32,7 +31,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-      - run: python -m pip install -e '.[dev,faces]'
+      - name: Install PyTorch CPU (Linux/Windows)
+        if: runner.os != 'macOS'
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install PyTorch
+        if: runner.os == 'macOS'
+        run: python -m pip install torch
+      - run: python -m pip install -e '.[dev,faces,clip,build,desktop]'
       - run: node --check src/visual_atlas/static/app.js
       - run: python -m pytest -q
 
@@ -49,7 +54,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-      - run: python -m pip install -e '.[dev]'
+      - run: python -m pip install -e '.[dev,faces,clip,build,desktop]'
       - run: node --check src/visual_atlas/static/app.js
       - run: python -m pytest -q tests/test_api.py::test_api_flow tests/test_face_ui.py
 
@@ -59,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.12"]
+        python: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -70,7 +75,8 @@ jobs:
       - name: Install and resolve project dependencies
         run: |
           python -m venv "$RUNNER_TEMP/project"
-          "$RUNNER_TEMP/project/bin/python" -m pip install -e '.[dev,faces]'
+          "$RUNNER_TEMP/project/bin/python" -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/project/bin/python" -m pip install -e '.[dev,faces,clip,build,desktop]'
           "$RUNNER_TEMP/project/bin/python" -m pip freeze --exclude-editable > "$RUNNER_TEMP/requirements.txt"
       - name: Audit resolved dependencies
         run: |
