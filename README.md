@@ -221,7 +221,10 @@ Es gibt keinen Auto-Merge. `release.yml` bleibt unabhängig und unverändert.
 Für `main` Pull Requests und die beiden Statuschecks **`Quality Gate - Tests`** und
 **`Quality Gate - Security`** als erforderlich konfigurieren; optional aktuelle Branches und
 Review-Freigaben verlangen. Zuerst erfolgreiche Läufe und die Verfügbarkeit der Security-Dienste
-prüfen, da sonst auch Plan-/Berechtigungsprobleme das Mergen blockieren. Für bestehende
+prüfen, da sonst auch Plan-/Berechtigungsprobleme das Mergen blockieren. Check-Namen allein
+schützen ihre Workflow-Definition nicht: Änderungen an `.github/workflows/**` und der
+Security-Konfiguration durch vertrauenswürdige Code-Owner-Reviews und passende Rulesets
+absichern; Umgehungsrechte entsprechend einschränken. Für bestehende
 Release-Sicherheitsrisiken und optionale Abhängigkeiten ist eine separate Prüfung nötig.
 
 ### Semantische Suche lokal validieren
