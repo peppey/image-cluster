@@ -222,6 +222,19 @@ internal class LocalCatalog(context: Context) :
     }
 
     @Synchronized
+    fun embeddingProgress(profileHash: String): Pair<Int, Int> {
+        readableDatabase.rawQuery(
+            """SELECT COUNT(p.uri), COUNT(e.photo_uri)
+               FROM photos p LEFT JOIN embeddings e
+                 ON e.photo_uri=p.uri AND e.profile_hash=? AND e.photo_sha256=p.sha256""",
+            arrayOf(profileHash),
+        ).use { cursor ->
+            check(cursor.moveToFirst())
+            return cursor.getInt(1) to cursor.getInt(0)
+        }
+    }
+
+    @Synchronized
     fun removeMissingPhotos(
         sourceUri: Uri,
         seenUris: Set<String>,

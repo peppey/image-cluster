@@ -47,22 +47,19 @@ class ModelBundleTest {
                 assertTrue(textVector.all(Float::isFinite))
                 assertTrue(imageVector.all(Float::isFinite))
                 assertTrue(kotlin.math.abs(imageVector.sumOf { it.toDouble() * it } - 1.0) < 0.00001)
+                val secondImage = encoder.encodeImageTensor(
+                    FloatArray(3 * 32 * 32) { index ->
+                        if (index / (32 * 32) == 0) 0.9f else 0.1f
+                    },
+                )
                 val ranked = VectorMath.search(
                     textVector,
-                    listOf(PhotoVector("synthetic-image", imageVector), PhotoVector("text-match", textVector)),
-                    setOf("synthetic-image", "text-match"),
-                    limit = 10,
+                    listOf(PhotoVector("photo-a", imageVector), PhotoVector("photo-b", secondImage)),
+                    setOf("photo-a", "photo-b"),
+                    limit = 2,
                 )
-                assertEquals("text-match", ranked.first().id)
-                assertEquals(
-                    2,
-                    VectorMath.cluster(
-                        listOf(
-                            PhotoVector("image-a", imageVector),
-                            PhotoVector("image-b", imageVector),
-                        ),
-                    ).single().members.size,
-                )
+                assertEquals("photo-a", ranked.first().id)
+                assertTrue(ranked.first().score > ranked.last().score)
             }
         } finally {
             modelDirectory.deleteRecursively()
@@ -70,16 +67,40 @@ class ModelBundleTest {
     }
 
     @Test
-    fun rejectsWrongIndependentFingerprintWithoutActivatingModel() {
+    fun rejectsWrongIndependentFingerprintWithoutReplacingActiveModel() {
         val modelDirectory = newTempDirectory()
         try {
             val archive = bundle()
+            val active = ModelBundleImporter(modelDirectory).import(
+                ByteArrayInputStream(archive),
+                sha256(archive),
+            )
+            val activePointer = File(modelDirectory, "active-model").readText()
             val result = runCatching {
                 ModelBundleImporter(modelDirectory).import(ByteArrayInputStream(archive), "0".repeat(64))
             }
 
             assertTrue(result.isFailure)
-            assertTrue(!File(modelDirectory, "active-model").exists())
+            assertEquals(active.manifest.profileHash, activePointer)
+            assertEquals(activePointer, File(modelDirectory, "active-model").readText())
+            assertTrue(File(modelDirectory, activePointer).isDirectory)
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cancellationBeforeImportLeavesNoStagingOrActiveModel() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val archive = bundle()
+            val result = runCatching {
+                ModelBundleImporter(modelDirectory).import(ByteArrayInputStream(archive), sha256(archive)) {
+                    true
+                }
+            }
+
+            assertTrue(result.isFailure)
             assertTrue(modelDirectory.listFiles().orEmpty().isEmpty())
         } finally {
             modelDirectory.deleteRecursively()

@@ -24,6 +24,7 @@ import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
@@ -42,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var sourceList: LinearLayout
     private lateinit var photoGrid: GridLayout
     private lateinit var status: TextView
+    private lateinit var modelStatus: TextView
     private lateinit var indexButton: Button
     private lateinit var searchInput: EditText
     private lateinit var semanticInput: EditText
@@ -52,6 +54,8 @@ class MainActivity : Activity() {
     private val scanStateLock = Any()
     private val thumbnailWorker = Executors.newFixedThreadPool(2)
     @Volatile private var scanCancellation: CancellationSignal? = null
+    @Volatile private var modelImportCancellation: AtomicBoolean? = null
+    @Volatile private var modelImportDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,10 +74,13 @@ class MainActivity : Activity() {
         reconcilePersistedGrants()
         refreshSources()
         refreshPhotos()
+        refreshModelStatus()
     }
 
     override fun onDestroy() {
         requestStop()
+        modelImportCancellation?.set(true)
+        modelImportDialog?.dismiss()
         worker.shutdownNow()
         thumbnailWorker.shutdownNow()
         catalog.close()
@@ -100,6 +107,7 @@ class MainActivity : Activity() {
     }
 
     private fun createScreen(): View {
+        val rootScroll = ScrollView(this).apply { isFillViewport = true }
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(16))
@@ -172,6 +180,12 @@ class MainActivity : Activity() {
                 PICK_MODEL,
             )
         })
+        modelStatus = TextView(this).apply {
+            text = "Kein Modell aktiviert"
+            textSize = 14f
+            contentDescription = text
+        }
+        page.addView(modelStatus)
         page.addView(TextView(this).apply {
             text = "Nur ein lokal ausgewähltes Modellpaket mit unabhängig verifiziertem SHA-256 wird geprüft. Es gibt keine Downloads."
             textSize = 12f
@@ -181,6 +195,7 @@ class MainActivity : Activity() {
             textSize = 14f
             setPadding(0, dp(8), 0, dp(8))
             contentDescription = text
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         page.addView(status)
         page.addView(TextView(this).apply {
@@ -198,16 +213,27 @@ class MainActivity : Activity() {
             setTextColor(0xff172c36.toInt())
             setPadding(0, dp(12), 0, dp(4))
         })
+        page.addView(TextView(this).apply { text = "Dateinamefilter" })
         searchInput = EditText(this).apply {
             hint = "Dateiname suchen"
             setSingleLine(true)
             contentDescription = "Nach Dateiname filtern"
         }
         page.addView(searchInput)
+        page.addView(TextView(this).apply { text = "Semantische Suche" })
         semanticInput = EditText(this).apply {
             hint = "Semantische Suche (benötigt Modell + Index)"
             setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             contentDescription = "Semantische Suche mit lokalem Modell"
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                    semanticSearch()
+                    true
+                } else {
+                    false
+                }
+            }
         }
         page.addView(semanticInput)
         page.addView(LinearLayout(this).apply {
@@ -219,8 +245,9 @@ class MainActivity : Activity() {
             semanticInput.setText("")
             refreshPhotos()
         })
+        page.addView(TextView(this).apply { text = "Änderungsjahr" })
         yearInput = EditText(this).apply {
-            hint = "Änderungsjahr, z. B. 2024"
+            hint = "Jahr, z. B. 2024"
             setSingleLine(true)
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             contentDescription = "Nach Änderungsjahr filtern; kein Aufnahmedatum"
@@ -232,15 +259,14 @@ class MainActivity : Activity() {
             textSize = 12f
             setPadding(0, dp(2), 0, dp(8))
         })
-        val scroll = ScrollView(this)
         photoGrid = GridLayout(this).apply {
             columnCount = 3
             useDefaultMargins = true
             contentDescription = "Bilderraster"
         }
-        scroll.addView(photoGrid)
-        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        return page
+        page.addView(photoGrid, LinearLayout.LayoutParams(-1, -2))
+        rootScroll.addView(page)
+        return rootScroll
     }
 
     private fun reconcilePersistedGrants() {
@@ -318,6 +344,15 @@ class MainActivity : Activity() {
     }
 
     private fun removeSource(source: SourceRecord) {
+        AlertDialog.Builder(this)
+            .setTitle("Quelle entfernen?")
+            .setMessage("Die lokal indizierten Einträge werden entfernt. Originale in der ausgewählten Quelle bleiben unverändert.")
+            .setNegativeButton("Abbrechen", null)
+            .setPositiveButton("Quelle entfernen") { _, _ -> removeSourceNow(source) }
+            .show()
+    }
+
+    private fun removeSourceNow(source: SourceRecord) {
         val uri = Uri.parse(source.uri)
         catalog.removeSource(uri)
         val releaseFailed = runCatching {
@@ -325,6 +360,7 @@ class MainActivity : Activity() {
         }.isFailure
         refreshSources()
         refreshPhotos()
+        refreshModelStatus()
         if (releaseFailed) {
             status.text = "Quelle entfernt; Android konnte den Zugriff noch nicht freigeben. Die App versucht es beim nächsten Start erneut."
             status.contentDescription = status.text
@@ -344,6 +380,33 @@ class MainActivity : Activity() {
             .setNegativeButton("Abbrechen", null)
             .setPositiveButton("Prüfen und importieren") { _, _ ->
                 val expectedHash = fingerprint.text.toString().trim().lowercase()
+                val cancelled = AtomicBoolean(false)
+                modelImportCancellation = cancelled
+                val progressContent = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(24), dp(16), dp(24), dp(8))
+                    addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Modellpaket wird lokal geprüft und ausgeführt …"
+                        setPadding(0, dp(12), 0, 0)
+                    })
+                }
+                val progress = AlertDialog.Builder(this)
+                    .setTitle("Modellimport")
+                    .setView(progressContent)
+                    .setNegativeButton("Abbrechen", null)
+                    .create()
+                progress.setCancelable(false)
+                progress.setOnShowListener {
+                    progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                        cancelled.set(true)
+                        progress.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                        status.text = "Modellimport wird abgebrochen …"
+                        status.contentDescription = status.text
+                    }
+                }
+                modelImportDialog = progress
+                progress.show()
                 status.text = "Modellpaket wird lokal geprüft …"
                 worker.execute {
                     val imported = runCatching {
@@ -351,14 +414,19 @@ class MainActivity : Activity() {
                         check(directory.exists() || directory.mkdirs())
                         val modelStream = contentResolver.openInputStream(uri)
                             ?: error("Ausgewähltes Modellpaket kann nicht gelesen werden")
-                        ModelBundleImporter(directory).import(modelStream, expectedHash)
+                        ModelBundleImporter(directory).import(modelStream, expectedHash) { cancelled.get() }
                     }
                     runOnUiThread {
+                        progress.dismiss()
+                        modelImportDialog = null
+                        modelImportCancellation = null
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         status.text = imported.fold(
-                            { "Modell ${it.manifest.name} (${it.manifest.version}) geprüft und aktiviert. Noch keine Bilder eingebettet." },
+                            { "Modell ${it.manifest.name} (${it.manifest.version}) geprüft und aktiviert." },
                             { "Modellimport fehlgeschlagen: ${it.message ?: "Paket ungültig"}" },
                         )
                         status.contentDescription = status.text
+                        if (imported.isSuccess) refreshModelStatus()
                     }
                 }
             }
@@ -368,7 +436,8 @@ class MainActivity : Activity() {
     private fun semanticSearch() {
         val query = semanticInput.text.toString().trim()
         val filenameFilter = searchInput.text.toString()
-        val yearFilter = yearInput.text.toString().takeIf { it.length == 4 }?.toIntOrNull()
+        val (yearIsValid, yearFilter) = readYearFilter()
+        if (!yearIsValid) return
         if (query.isEmpty()) {
             status.text = "Geben Sie einen Suchtext ein."
             return
@@ -418,6 +487,9 @@ class MainActivity : Activity() {
     }
 
     private fun showClusters() {
+        val filenameFilter = searchInput.text.toString()
+        val (yearIsValid, yearFilter) = readYearFilter()
+        if (!yearIsValid) return
         if (scanning.get()) {
             status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
             return
@@ -428,7 +500,11 @@ class MainActivity : Activity() {
                 val directory = File(filesDir, "models")
                 val model = ModelBundleImporter(directory).loadActiveModel()
                     ?: error("Kein Modell importiert")
-                val vectors = catalog.vectors(model.manifest.profileHash, MAX_CLUSTER_PHOTOS)
+                val visibleUris = catalog.photos(filenameFilter, yearFilter, MAX_CLUSTER_PHOTOS)
+                    .map { it.uri }
+                    .toSet()
+                val vectors = catalog.vectors(model.manifest.profileHash, MAX_SEARCH_CANDIDATES)
+                    .filter { it.photo.uri in visibleUris }
                 val clusters = VectorMath.cluster(vectors.map { PhotoVector(it.photo.uri, it.vector) })
                 clusters to vectors.associate { it.photo.uri to it.photo }
             }
@@ -492,8 +568,15 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(list) }
         AlertDialog.Builder(this)
             .setTitle("Ähnliche Bilder · heuristische Gruppen")
-            .setMessage("Gruppen basieren auf lokal gespeicherten Bildvektoren, nicht auf erkannten Personen oder Themen. Berechnung auf höchstens $MAX_CLUSTER_PHOTOS Bildern.")
-            .setView(scroll)
+            .setMessage("Gruppen basieren auf lokal gespeicherten Bildvektoren und den aktiven Dateiname-/Jahresfiltern, nicht auf erkannten Personen oder Themen. Höchstens $MAX_CLUSTER_PHOTOS passende Bilder.")
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(LinearLayout(this@MainActivity).apply {
+                    addView(button("Verkleinern") { list.zoomBy(0.8f) }, weighted())
+                    addView(button("Vergrößern") { list.zoomBy(1.25f) }, weighted())
+                })
+                addView(scroll, LinearLayout.LayoutParams(-1, dp(360)))
+            })
             .setPositiveButton("Schließen", null)
             .show()
         status.text = "${clusters.size} heuristische Bildgruppen."
@@ -557,6 +640,14 @@ class MainActivity : Activity() {
         init {
             orientation = VERTICAL
             contentDescription = "Zoomfähige Liste heuristischer Bildgruppen"
+        }
+
+        fun zoomBy(factor: Float) {
+            zoom = (zoom * factor).coerceIn(1f, 1.75f)
+            pivotX = width / 2f
+            pivotY = height / 2f
+            scaleX = zoom
+            scaleY = zoom
         }
 
         override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
@@ -742,6 +833,7 @@ class MainActivity : Activity() {
                     indexButton.text = "Indexieren"
                     refreshSources()
                     refreshPhotos()
+                    refreshModelStatus()
                 }
             }
         }
@@ -848,13 +940,48 @@ class MainActivity : Activity() {
 
     private fun refreshPhotos() {
         if (!::photoGrid.isInitialized) return
-        val year = yearInput.text.toString().takeIf { it.length == 4 }?.toIntOrNull()
+        val (yearIsValid, year) = readYearFilter()
+        if (!yearIsValid) return
         val photos = catalog.photos(searchInput.text.toString(), year, MAX_GRID_PHOTOS)
         renderPhotos(photos)
     }
 
+    private fun readYearFilter(): Pair<Boolean, Int?> {
+        val value = yearInput.text.toString().trim()
+        if (value.isEmpty()) return true to null
+        val year = value.toIntOrNull()
+        if (value.length != 4 || year == null || year !in 1..9998) {
+            status.text = "Geben Sie ein gültiges vierstelliges Jahr zwischen 0001 und 9998 ein."
+            status.contentDescription = status.text
+            return false to null
+        }
+        return true to year
+    }
+
+    private fun refreshModelStatus() {
+        if (!::modelStatus.isInitialized) return
+        val pointer = File(filesDir, "models/active-model")
+        val state = runCatching {
+            val profileHash = pointer.readText(Charsets.US_ASCII)
+            val root = File(pointer.parentFile, profileHash)
+            val manifest = ModelManifest.parse(File(root, "manifest.json").readBytes())
+            require(manifest.profileHash == profileHash)
+            val (embedded, total) = catalog.embeddingProgress(profileHash)
+            "Aktiv markiert: ${manifest.name} ${manifest.version} · Bildvektoren $embedded/$total"
+        }.getOrElse {
+            if (pointer.exists()) "Aktives Modell ist beschädigt oder nicht verfügbar."
+            else "Kein ONNX-Modell aktiviert"
+        }
+        modelStatus.text = state
+        modelStatus.contentDescription = state
+    }
+
     private fun renderPhotos(photos: List<PhotoRecord>) {
         if (!::photoGrid.isInitialized) return
+        val availableWidth = (resources.displayMetrics.widthPixels - dp(40)).coerceAtLeast(dp(48))
+        val columns = (availableWidth / dp(112)).coerceIn(1, 3)
+        val cellSize = minOf(dp(140), (availableWidth / columns - dp(12)).coerceAtLeast(dp(48)))
+        photoGrid.columnCount = columns
         photoGrid.removeAllViews()
         photos.forEach { photo ->
             val cell = LinearLayout(this).apply {
@@ -863,18 +990,20 @@ class MainActivity : Activity() {
                 contentDescription = photo.name
                 isClickable = true
                 isFocusable = true
+                minimumWidth = dp(48)
+                minimumHeight = dp(48)
             }
             val image = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 contentDescription = "Vorschaubild: ${photo.name}"
                 setBackgroundColor(0xffdce4e4.toInt())
             }
-            cell.addView(image, LinearLayout.LayoutParams(dp(100), dp(100)))
+            cell.addView(image, LinearLayout.LayoutParams(cellSize, cellSize))
             cell.addView(TextView(this).apply {
                 text = photo.name
                 textSize = 12f
                 maxLines = 2
-            }, LinearLayout.LayoutParams(dp(100), -2))
+            }, LinearLayout.LayoutParams(cellSize, -2))
             cell.setOnClickListener { showPhoto(photo) }
             photoGrid.addView(cell, GridLayout.LayoutParams().apply {
                 width = 0

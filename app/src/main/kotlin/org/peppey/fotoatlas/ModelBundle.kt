@@ -15,6 +15,7 @@ import java.security.MessageDigest
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.CancellationException
 import java.util.zip.ZipInputStream
 import java.util.Locale
 
@@ -168,16 +169,15 @@ internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseabl
         for (y in 0 until manifest.inputSize) {
             for (x in 0 until manifest.inputSize) {
                 val pixel = scaled.getPixel(x, y)
-                val alpha = (pixel ushr 24) and 0xff
                 val offset = y * manifest.inputSize + x
-                val red = composite((pixel ushr 16) and 0xff, alpha)
-                val green = composite((pixel ushr 8) and 0xff, alpha)
-                val blue = composite(pixel and 0xff, alpha)
-                input[offset] = (red / 255f - manifest.mean[0]) / manifest.std[0]
-                input[manifest.inputSize * manifest.inputSize + offset] =
-                    (green / 255f - manifest.mean[1]) / manifest.std[1]
-                input[2 * manifest.inputSize * manifest.inputSize + offset] =
-                    (blue / 255f - manifest.mean[2]) / manifest.std[2]
+                ModelImagePreprocessor.writeNormalizedArgb(
+                    pixel,
+                    manifest.mean,
+                    manifest.std,
+                    input,
+                    offset,
+                    manifest.inputSize * manifest.inputSize,
+                )
             }
         }
         if (scaled !== bitmap) scaled.recycle()
@@ -249,9 +249,6 @@ internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseabl
         require(vector.size == model.manifest.embeddingDimensions)
         return VectorMath.normalize(vector)
     }
-
-    private fun composite(channel: Int, alpha: Int): Int =
-        (channel * alpha + 255 * (255 - alpha) + 127) / 255
 
     override fun close() {
         imageSession.close()
@@ -348,10 +345,36 @@ internal class ClipBpeTokenizer(
     }
 }
 
+internal object ModelImagePreprocessor {
+    fun writeNormalizedArgb(
+        pixel: Int,
+        mean: FloatArray,
+        std: FloatArray,
+        destination: FloatArray,
+        offset: Int,
+        planeSize: Int,
+    ) {
+        require(mean.size == 3 && std.size == 3 && offset in 0 until planeSize)
+        require(destination.size >= planeSize * 3)
+        val alpha = (pixel ushr 24) and 0xff
+        val channels = intArrayOf(
+            (pixel ushr 16) and 0xff,
+            (pixel ushr 8) and 0xff,
+            pixel and 0xff,
+        )
+        for (channel in 0..2) {
+            val composite = (channels[channel] * alpha + 255 * (255 - alpha) + 127) / 255
+            destination[channel * planeSize + offset] =
+                (composite / 255f - mean[channel]) / std[channel]
+        }
+    }
+}
+
 internal class ModelBundleImporter(
     private val modelsDirectory: File,
 ) {
-    fun loadActiveModel(): InstalledModel? {
+    fun loadActiveModel(isCancelled: () -> Boolean = { false }): InstalledModel? {
+        checkNotCancelled(isCancelled)
         val pointer = File(modelsDirectory, "active-model")
         if (!pointer.isFile) return null
         val profileHash = pointer.readText(Charsets.US_ASCII)
@@ -363,14 +386,22 @@ internal class ModelBundleImporter(
         manifest.digests.forEach { (name, expected) ->
             require(sha256(File(root, name)) == expected) { "Installed model artifact is damaged" }
         }
-        validateSessions(manifest, root)
+        validateSessions(manifest, root, isCancelled)
         return InstalledModel(root, manifest)
     }
 
-    fun import(input: InputStream, expectedArchiveSha256: String): InstalledModel =
-        input.use { importVerified(it, expectedArchiveSha256) }
+    fun import(
+        input: InputStream,
+        expectedArchiveSha256: String,
+        isCancelled: () -> Boolean = { false },
+    ): InstalledModel = input.use { importVerified(it, expectedArchiveSha256, isCancelled) }
 
-    private fun importVerified(input: InputStream, expectedArchiveSha256: String): InstalledModel {
+    private fun importVerified(
+        input: InputStream,
+        expectedArchiveSha256: String,
+        isCancelled: () -> Boolean,
+    ): InstalledModel {
+        checkNotCancelled(isCancelled)
         require(expectedArchiveSha256.matches(Regex("[0-9a-fA-F]{64}"))) {
             "Enter the independently verified SHA-256 fingerprint"
         }
@@ -378,34 +409,37 @@ internal class ModelBundleImporter(
         require(staging.mkdir())
         try {
             val archive = File(staging, "bundle.zip")
-            copyBounded(input, archive, MAX_ARCHIVE_BYTES)
-            require(sha256(archive) == expectedArchiveSha256.lowercase()) {
+            copyBounded(input, archive, MAX_ARCHIVE_BYTES, isCancelled)
+            checkNotCancelled(isCancelled)
+            require(sha256(archive, isCancelled) == expectedArchiveSha256.lowercase()) {
                 "Archive SHA-256 does not match the independently verified fingerprint"
             }
-            val entries = extract(archive, staging)
+            val entries = extract(archive, staging, isCancelled)
             val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
             val manifest = ModelManifest.parse(manifestFile.readBytes())
             manifest.digests.forEach { (name, expected) ->
                 val artifact = entries[name] ?: error("Bundle is missing $name")
-                require(sha256(artifact) == expected) { "Artifact hash mismatch: $name" }
+                require(sha256(artifact, isCancelled) == expected) { "Artifact hash mismatch: $name" }
             }
-            validateSessions(manifest, staging)
+            validateSessions(manifest, staging, isCancelled)
+            checkNotCancelled(isCancelled)
             archive.delete()
             val modelId = manifest.profileHash
             val destination = File(modelsDirectory, modelId)
             val alreadyInstalled = destination.exists()
             if (alreadyInstalled) {
                 manifest.digests.forEach { (name, expected) ->
-                    require(sha256(File(destination, name)) == expected) {
+                    require(sha256(File(destination, name), isCancelled) == expected) {
                         "Existing model profile is damaged"
                     }
                 }
-                validateSessions(manifest, destination)
+                validateSessions(manifest, destination, isCancelled)
                 staging.deleteRecursively()
             } else {
                 check(staging.renameTo(destination)) { "Cannot activate imported model" }
             }
             try {
+                checkNotCancelled(isCancelled)
                 writeActivePointer(modelId)
             } catch (failure: Exception) {
                 if (!alreadyInstalled) destination.deleteRecursively()
@@ -442,11 +476,16 @@ internal class ModelBundleImporter(
         }
     }
 
-    private fun extract(archive: File, destination: File): Map<String, File> {
+    private fun extract(
+        archive: File,
+        destination: File,
+        isCancelled: () -> Boolean,
+    ): Map<String, File> {
         val files = mutableMapOf<String, File>()
         var total = 0L
         ZipInputStream(FileInputStream(archive)).use { zip ->
             while (true) {
+                checkNotCancelled(isCancelled)
                 val entry = zip.nextEntry ?: break
                 val name = entry.name
                 require(!entry.isDirectory && name in ARTIFACT_NAMES && name !in files) {
@@ -457,6 +496,7 @@ internal class ModelBundleImporter(
                 FileOutputStream(target).buffered().use { output ->
                     val buffer = ByteArray(32 * 1024)
                     while (true) {
+                        checkNotCancelled(isCancelled)
                         val read = zip.read(buffer)
                         if (read < 0) break
                         count += read
@@ -480,11 +520,21 @@ internal class ModelBundleImporter(
         return files
     }
 
-    private fun validateSessions(manifest: ModelManifest, root: File) {
+    private fun validateSessions(
+        manifest: ModelManifest,
+        root: File,
+        isCancelled: () -> Boolean = { false },
+    ) {
+        checkNotCancelled(isCancelled)
         val environment = OrtEnvironment.getEnvironment()
-        val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(1) }
+        val options = OrtSession.SessionOptions().apply {
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            setInterOpNumThreads(1)
+            setIntraOpNumThreads(1)
+        }
         try {
             environment.createSession(File(root, "image.onnx").path, options).use { session ->
+                checkNotCancelled(isCancelled)
                 require(session.inputInfo.keys == setOf(manifest.imageInput))
                 require(manifest.imageOutput in session.outputInfo)
                 validateTensor(session.getInputInfo(), manifest.imageInput, OnnxJavaType.FLOAT, manifest.imageShape)
@@ -492,6 +542,7 @@ internal class ModelBundleImporter(
                     longArrayOf(1, manifest.embeddingDimensions.toLong()))
             }
             environment.createSession(File(root, "text.onnx").path, options).use { session ->
+                checkNotCancelled(isCancelled)
                 require(session.inputInfo.keys == setOf(manifest.textInput))
                 require(manifest.textOutput in session.outputInfo)
                 validateTensor(session.getInputInfo(), manifest.textInput, OnnxJavaType.INT64, manifest.textShape)
@@ -507,6 +558,7 @@ internal class ModelBundleImporter(
             manifest,
         )
         OnnxClipEncoder(InstalledModel(root, manifest)).use { encoder ->
+            checkNotCancelled(isCancelled)
             val elements = manifest.imageShape.fold(1L) { product, size ->
                 Math.multiplyExact(product, size)
             }.toInt()
@@ -517,7 +569,14 @@ internal class ModelBundleImporter(
                 for (index in 0 until pixels) probe[channel * pixels + index] = value
             }
             encoder.encodeImageTensor(probe)
+            checkNotCancelled(isCancelled)
             encoder.encodeText("a")
+        }
+    }
+
+    private fun checkNotCancelled(isCancelled: () -> Boolean) {
+        if (isCancelled() || Thread.currentThread().isInterrupted) {
+            throw CancellationException("Modelimport abgebrochen")
         }
     }
 
@@ -539,11 +598,19 @@ internal class ModelBundleImporter(
         private const val MAX_UNPACKED_BYTES = 520L * 1024 * 1024
         private val ARTIFACT_NAMES = setOf("manifest.json", "image.onnx", "text.onnx", "vocab.json", "merges.txt")
 
-        private fun copyBounded(input: InputStream, output: File, max: Long) {
+        private fun copyBounded(
+            input: InputStream,
+            output: File,
+            max: Long,
+            isCancelled: () -> Boolean,
+        ) {
             output.outputStream().buffered().use { sink ->
                 val buffer = ByteArray(64 * 1024)
                 var total = 0L
                 while (true) {
+                    if (isCancelled() || Thread.currentThread().isInterrupted) {
+                        throw CancellationException("Modelimport abgebrochen")
+                    }
                     val read = input.read(buffer)
                     if (read < 0) break
                     total += read
@@ -553,12 +620,18 @@ internal class ModelBundleImporter(
             }
         }
 
-        private fun sha256(file: File): String {
+        private fun sha256(
+            file: File,
+            isCancelled: () -> Boolean = { false },
+        ): String {
             require(file.isFile)
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().buffered().use { input ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    if (isCancelled() || Thread.currentThread().isInterrupted) {
+                        throw CancellationException("Modelimport abgebrochen")
+                    }
                     val read = input.read(buffer)
                     if (read < 0) break
                     digest.update(buffer, 0, read)

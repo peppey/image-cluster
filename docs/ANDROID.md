@@ -34,6 +34,12 @@ profile hash. Re-indexing fills missing vectors for unchanged catalog entries.
 Text search runs the selected text encoder and ranks all matching stored
 vectors (up to 10,000 candidates) by normalized cosine similarity before
 displaying at most 60 results.
+The full home view scrolls vertically, the gallery column count adapts to
+available width, invalid years are reported, and the current filename/year
+filters also constrain cluster candidates. The active model and embedding
+coverage remain visible. Model import shows a spinner and can be cancelled
+during archive copying and extraction; provider reads and a running ONNX call
+may not stop immediately after cancellation.
 
 An imported package is a ZIP with exactly these entries:
 `manifest.json`, `image.onnx`, `text.onnx`, `vocab.json`, and `merges.txt`.
@@ -54,13 +60,19 @@ must be obtained and exported separately; none is included, supplied, or
 downloaded by this repository. No verified exporter or production model bundle
 is currently provided, so semantic results are unavailable until a compatible
 package is independently produced and verified.
+The fingerprint is an explicit user-supplied trust decision, not a signature
+or a repository-maintained allowlist. Import only from independently trusted
+sources: ONNX graphs are native-runtime inputs and this app does not yet enforce
+comprehensive limits on internal graph memory or compute. Inference uses
+sequential execution with one intra-/inter-op thread, but a malicious trusted
+graph can still exhaust device resources.
 
 Cluster browsing is an explicitly heuristic connected-component grouping of
-cosine-similar image vectors, limited to the first 400 indexed images. The app
-shows representative thumbnails and accessible group/image drilldown; this is
-not desktop clustering parity and does not label people or topics. It does not
-yet provide a zoomable organic cluster landscape, persistent cluster layouts,
-or incremental work scheduling.
+cosine-similar image vectors, limited to the first 400 matching catalog images.
+The app shows representative thumbnails and group/image drilldown, with pinch
+and visible zoom controls; this is not desktop clustering parity and does not
+label people or topics. It does not yet provide an organic cluster landscape,
+persistent cluster layouts, or incremental work scheduling.
 Scanning is bounded to 50,000 documents and 64 folder levels; individual image
 hash reads are limited to 256 MiB. Preview decoding snapshots at most 32 MiB in
 app-private cache and attempts to delete that temporary copy after decoding.
