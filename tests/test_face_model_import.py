@@ -53,6 +53,20 @@ def cv2_mock(monkeypatch):
     return module
 
 
+def test_opencv_model_factories_parse_synthetic_byte_buffers():
+    cv2 = pytest.importorskip("cv2")
+    models = (
+        (cv2.FaceDetectorYN.create, ("onnx", b"synthetic-invalid-onnx", b"", (320, 320))),
+        (cv2.FaceRecognizerSF.create, ("onnx", b"synthetic-invalid-onnx", b"")),
+    )
+    for factory, args in models:
+        with pytest.raises(
+            cv2.error,
+            match="Failed to parse onnx model from in-memory byte array",
+        ):
+            factory(*args)
+
+
 @pytest.fixture
 def private_root(ctx):
     ctx.s.root.chmod(0o700)

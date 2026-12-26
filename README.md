@@ -233,15 +233,18 @@ verwenden keine echten CLIP-Gewichte oder privaten Bilder.
 
 `CI` läuft bei Pull Requests und Pushes auf `main`: Die vollständige Suite läuft unter Linux
 mit Python 3.10–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
-API-/UI-Smoke-Test aus; die Face-Integration setzt POSIX-Dateirechte voraus. Node prüft die
+API-/UI-Smoke-Test aus; die Face-Integration setzt POSIX-Dateirechte voraus. Linux/macOS
+installieren das Face-Extra und prüfen die OpenCV-Buffer-Overloads mit synthetischen,
+absichtlich ungültigen ONNX-Bytes; echte Modelle werden nicht benötigt. Node prüft die
 JavaScript-Syntax und führt die bestehenden UI-Tests aus. Es gibt keinen konfigurierten Linter
 oder Type-Checker. Es werden weder Modelle noch private Bilder, NAS oder Secrets benötigt.
 Ein Release-Build findet hier nicht statt.
 
 Die Installation folgt `pip install -e '.[dev]'`; mangels Lockfile sind Versionen und
 Transitiv-Abhängigkeiten nicht reproduzierbar festgeschrieben. Der fail-closed `pip-audit`
-prüft die tatsächlich auf Linux/Python 3.12 aufgelösten Basis- und Dev-Abhängigkeiten
-inklusive transitiver Pakete, nicht optionale Extras, Build-Tools oder andere Plattformen.
+prüft die tatsächlich unter Linux/Python 3.10 und 3.12 aufgelösten Basis-, Dev- und Face-
+Abhängigkeiten inklusive transitiver Pakete, nicht CLIP-, Desktop- oder Build-Extras und
+andere Plattformauflösungen.
 Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secret-Scan prüft
 getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
 sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
@@ -265,6 +268,30 @@ schützen ihre Workflow-Definition nicht: Änderungen an `.github/workflows/**` 
 Security-Konfiguration durch vertrauenswürdige Code-Owner-Reviews und passende Rulesets
 absichern; Umgehungsrechte entsprechend einschränken. Für bestehende
 Release-Sicherheitsrisiken und optionale Abhängigkeiten ist eine separate Prüfung nötig.
+
+#### Bekannter Dependency-Audit-Befund: Pillow
+
+Stand 26.12.2026 löst Python 3.10 Pillow **12.3.0** auf; Python 3.11–3.14 lösen
+**13.0.0** auf. Beide Versionen liegen im betroffenen Bereich `<=13.0.0` der offenen
+CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9. PyPI und GitHub führen 13.0.0 als neueste stabile
+Veröffentlichung; sie verlangt Python `>=3.11`. Das Advisory listet keine gepatchte
+Release-Version. Der Fehlerfix ist zwar im Pillow-Upstream in Commit `f1d7ae1` (PR #10641)
+enthalten, aber noch nicht als stabile Version veröffentlicht.
+Es wird weder eine Advisory-Ausnahme hinzugefügt noch ein ungeprüfter Git-Snapshot verwendet;
+der Security-Gate bleibt deshalb für diesen bekannten Befund rot.
+
+Der Audit des Python-3.10-Auflösungsstands meldet zusätzlich 42 weitere Pillow-Fundstellen
+(insgesamt 43 Einträge für 12.3.0); für diese nennt der Audit 13.0.0 als Fix, das wegen
+seiner Python-Mindestversion unter 3.10 nicht installierbar ist. Diese Befunde bleiben
+ebenfalls sichtbar und werden nicht unterdrückt.
+
+Die konkrete CVE benötigt eine `ImageMath`-Division oder -Modulooperation auf einem
+`I`-Bild mit dem Sonderfall `INT32_MIN / -1` beziehungsweise `% -1`. Fotoatlas verwendet
+Pillow zum Öffnen, Konvertieren und Verkleinern von Bildern, importiert oder verwendet aber
+`PIL.ImageMath` nirgends. Damit ist dieser konkrete Absturzpfad im aktuellen Anwendungscode
+nicht erreichbar; das beseitigt weder den Dependency-Befund noch die übrigen Pillow-
+Advisories für Python 3.10. Der Audit bleibt fehlerschließend und muss nach einer stabilen
+Pillow-Korrektur sowie einer erneuten Prüfung der Python-3.10-Unterstützung bewertet werden.
 
 ### Semantische Suche lokal validieren
 
