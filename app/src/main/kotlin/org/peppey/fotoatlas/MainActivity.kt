@@ -20,6 +20,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.ImageView
@@ -57,11 +58,13 @@ class MainActivity : Activity() {
     @Volatile private var scanCancellation: CancellationSignal? = null
     @Volatile private var modelImportCancellation: AtomicBoolean? = null
     @Volatile private var modelImportDialog: AlertDialog? = null
+    @Volatile private var pendingModelPreview: ModelBundlePreview? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         catalog = LocalCatalog(this)
         smbCredentials = SmbCredentialStore(this)
+        ModelBundleImporter(File(filesDir, "models")).cleanupAbandonedPreviews()
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val screen = createScreen()
         setContentView(screen)
@@ -83,6 +86,7 @@ class MainActivity : Activity() {
         requestStop()
         modelImportCancellation?.set(true)
         modelImportDialog?.dismiss()
+        pendingModelPreview?.close()
         worker.shutdownNow()
         thumbnailWorker.shutdownNow()
         catalog.close()
@@ -196,7 +200,7 @@ class MainActivity : Activity() {
             if (scanning.get()) requestStop() else indexSources()
         }
         page.addView(indexButton)
-        page.addView(button("ONNX-Modell importieren") {
+        page.addView(button("Offline-Modellpaket auswählen") {
             startActivityForResult(
                 Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -213,7 +217,7 @@ class MainActivity : Activity() {
         }
         page.addView(modelStatus)
         page.addView(TextView(this).apply {
-            text = "Nur ein lokal ausgewähltes Modellpaket mit unabhängig verifiziertem SHA-256 wird geprüft. Es gibt keine Downloads."
+            text = "SAF-Anbieter können Netzwerkzugriff nutzen. Fotoatlas lädt keine Modelle selbst herunter. Paketdetails und ein unabhängig verifizierter ZIP-SHA-256 werden vor dem Import angezeigt."
             textSize = 12f
         })
         status = TextView(this).apply {
@@ -507,69 +511,190 @@ class MainActivity : Activity() {
     }
 
     private fun promptModelImport(uri: Uri) {
-        val fingerprint = EditText(this).apply {
-            hint = "SHA-256, unabhängig verifiziert"
-            setSingleLine(true)
-            contentDescription = "Unabhängig vertrauenswürdiger SHA-256-Modellfingerabdruck"
+        val cancelled = AtomicBoolean(false)
+        modelImportCancellation = cancelled
+        val progressContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+            addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
+            addView(TextView(this@MainActivity).apply {
+                text = "Paketgröße, ZIP-SHA-256 und Manifest werden lokal geprüft. Der Dokumentanbieter kann Netzwerkzugriff nutzen."
+                setPadding(0, dp(12), 0, 0)
+            })
         }
-        AlertDialog.Builder(this)
-            .setTitle("Lokales ONNX-Modellpaket")
-            .setMessage("Wählen Sie nur ein vertrauenswürdiges Paket. Der erwartete SHA-256 muss außerhalb des Pakets verifiziert sein.")
-            .setView(fingerprint)
+        val progress = AlertDialog.Builder(this)
+            .setTitle("Modellpaket prüfen")
+            .setView(progressContent)
             .setNegativeButton("Abbrechen", null)
-            .setPositiveButton("Prüfen und importieren") { _, _ ->
+            .create()
+        progress.setCancelable(false)
+        progress.setOnShowListener {
+            progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                cancelled.set(true)
+                progress.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                status.text = "Modellpaket-Prüfung wird abgebrochen …"
+                status.contentDescription = status.text
+            }
+        }
+        modelImportDialog = progress
+        progress.show()
+        status.text = "Modellpaket wird begrenzt zwischengespeichert und geprüft …"
+        status.contentDescription = status.text
+        worker.execute {
+            val preview = runCatching {
+                val directory = File(filesDir, "models")
+                check(directory.exists() || directory.mkdirs())
+                val modelStream = contentResolver.openInputStream(uri)
+                    ?: error("Ausgewähltes Modellpaket kann nicht gelesen werden")
+                ModelBundleImporter(directory).inspect(modelStream) { cancelled.get() }
+            }
+            runOnUiThread {
+                progress.dismiss()
+                modelImportDialog = null
+                modelImportCancellation = null
+                if (isFinishing || isDestroyed) {
+                    preview.getOrNull()?.close()
+                    return@runOnUiThread
+                }
+                preview.fold(
+                    ::showModelImportConfirmation,
+                    { error ->
+                        status.text = "Modellpaket-Prüfung fehlgeschlagen: ${error.message ?: "Paket ungültig"}"
+                        status.contentDescription = status.text
+                    },
+                )
+            }
+        }
+    }
+
+    private fun showModelImportConfirmation(preview: ModelBundlePreview) {
+        pendingModelPreview = preview
+        val manifest = preview.manifest
+        val details = TextView(this).apply {
+            text = """
+                ZIP-Größe: ${preview.archiveBytes} Bytes
+                Berechneter ZIP-SHA-256: ${preview.archiveSha256}
+
+                Nicht verifizierte Angaben aus dem Paketmanifest:
+                Modell: ${manifest.name}
+                Version: ${manifest.version}
+                Modell-ID: ${manifest.modelId}
+                Checkpoint-SHA-256: ${manifest.checkpointSha256}
+                Provenienz-URL: ${manifest.sourceUrl}
+                Lizenzangabe: ${manifest.licenseExpression}
+                Exporter: ${manifest.exporter}
+                Android-Profil: fotoatlas.android-onnx.v1
+
+                Diese Angaben beweisen weder Herkunft noch Lizenzrechte oder Sicherheit. Die App lädt keine Modelle selbst herunter. Beim Import werden beide ONNX-Graphen ausgeführt; ein passender SHA-256 allein beweist keine Sicherheit.
+            """.trimIndent()
+            textSize = 13f
+            setTextIsSelectable(true)
+            contentDescription = text
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        val fingerprint = EditText(this).apply {
+            hint = "ZIP-SHA-256 aus unabhängigem Vertrauenskanal"
+            setSingleLine(true)
+            contentDescription = "Unabhängig verifizierter SHA-256 des übertragenen ZIP-Modellpakets, nicht des Checkpoints"
+        }
+        val trust = CheckBox(this).apply {
+            text = "Ich habe den ZIP-SHA-256 unabhängig verifiziert und vertraue diesem Modellpaket."
+            contentDescription = text
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(ScrollView(this@MainActivity).apply {
+                addView(details)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(260))
+            })
+            addView(fingerprint)
+            addView(trust)
+        }
+        val confirmation = AlertDialog.Builder(this)
+            .setTitle("Modell vertrauen und ausführen?")
+            .setView(content)
+            .setNegativeButton("Abbrechen", null)
+            .setPositiveButton("Prüfen und importieren", null)
+            .create()
+        confirmation.setOnDismissListener {
+            if (pendingModelPreview === preview) {
+                pendingModelPreview = null
+                preview.close()
+            }
+        }
+        confirmation.setOnShowListener {
+            confirmation.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val expectedHash = fingerprint.text.toString().trim().lowercase()
-                val cancelled = AtomicBoolean(false)
-                modelImportCancellation = cancelled
-                val progressContent = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(24), dp(16), dp(24), dp(8))
-                    addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
-                    addView(TextView(this@MainActivity).apply {
-                        text = "Modellpaket wird lokal geprüft und ausgeführt …"
-                        setPadding(0, dp(12), 0, 0)
-                    })
-                }
-                val progress = AlertDialog.Builder(this)
-                    .setTitle("Modellimport")
-                    .setView(progressContent)
-                    .setNegativeButton("Abbrechen", null)
-                    .create()
-                progress.setCancelable(false)
-                progress.setOnShowListener {
-                    progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-                        cancelled.set(true)
-                        progress.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
-                        status.text = "Modellimport wird abgebrochen …"
-                        status.contentDescription = status.text
+                when {
+                    !trust.isChecked -> {
+                        trust.error = "Unabhängige Verifikation und Vertrauen sind erforderlich"
                     }
-                }
-                modelImportDialog = progress
-                progress.show()
-                status.text = "Modellpaket wird lokal geprüft …"
-                worker.execute {
-                    val imported = runCatching {
-                        val directory = File(filesDir, "models")
-                        check(directory.exists() || directory.mkdirs())
-                        val modelStream = contentResolver.openInputStream(uri)
-                            ?: error("Ausgewähltes Modellpaket kann nicht gelesen werden")
-                        ModelBundleImporter(directory).import(modelStream, expectedHash) { cancelled.get() }
+                    !expectedHash.matches(Regex("[0-9a-f]{64}")) -> {
+                        fingerprint.error = "Geben Sie den 64-stelligen ZIP-SHA-256 ein"
                     }
-                    runOnUiThread {
-                        progress.dismiss()
-                        modelImportDialog = null
-                        modelImportCancellation = null
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        status.text = imported.fold(
-                            { "Modell ${it.manifest.name} (${it.manifest.version}) geprüft und aktiviert." },
-                            { "Modellimport fehlgeschlagen: ${it.message ?: "Paket ungültig"}" },
-                        )
-                        status.contentDescription = status.text
-                        if (imported.isSuccess) refreshModelStatus()
+                    expectedHash != preview.archiveSha256 -> {
+                        fingerprint.error = "Der erwartete Hash stimmt nicht mit dem ausgewählten ZIP überein"
+                    }
+                    else -> {
+                        pendingModelPreview = null
+                        confirmation.dismiss()
+                        importModelPreview(preview, expectedHash)
                     }
                 }
             }
-            .show()
+        }
+        confirmation.show()
+    }
+
+    private fun importModelPreview(preview: ModelBundlePreview, expectedHash: String) {
+        val cancelled = AtomicBoolean(false)
+        modelImportCancellation = cancelled
+        val progressContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+            addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
+            addView(TextView(this@MainActivity).apply {
+                text = "ONNX-Modelle werden validiert und ausgeführt; bei Erfolg wird das Modell aktiviert."
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
+        val progress = AlertDialog.Builder(this)
+            .setTitle("Modellimport")
+            .setView(progressContent)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        progress.setCancelable(false)
+        progress.setOnShowListener {
+            progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                cancelled.set(true)
+                progress.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                status.text = "Modellimport wird abgebrochen … Ein laufender nativer ONNX-Aufruf kann noch kurz fortgesetzt werden."
+                status.contentDescription = status.text
+            }
+        }
+        modelImportDialog = progress
+        progress.show()
+        status.text = "Modellpaket wird lokal importiert und ausgeführt …"
+        status.contentDescription = status.text
+        worker.execute {
+            val imported = runCatching {
+                val directory = File(filesDir, "models")
+                ModelBundleImporter(directory).import(preview, expectedHash) { cancelled.get() }
+            }
+            runOnUiThread {
+                progress.dismiss()
+                modelImportDialog = null
+                modelImportCancellation = null
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                status.text = imported.fold(
+                    { "Modell ${it.manifest.name} geprüft und aktiviert. Indexieren Sie Bilder, um fehlende Bildvektoren zu berechnen." },
+                    { error -> "Modellimport fehlgeschlagen: ${error.message ?: "Paket ungültig"}" },
+                )
+                status.contentDescription = status.text
+                if (imported.isSuccess) refreshModelStatus()
+            }
+        }
     }
 
     private fun semanticSearch() {

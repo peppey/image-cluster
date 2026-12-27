@@ -1,18 +1,21 @@
 # Android
 
 The `app/` module is a standalone native Kotlin app. It does not use the desktop
-HTTP server or a WebView, requests no broad storage permission, and declares no
-Internet permission. Android's document picker grants read access only to the
-files/folders the user selects. The app stores its index in its private SQLite
+HTTP server or a WebView and requests no broad storage permission. Android's
+document picker grants read access only to the files/folders the user selects.
+The app stores its index in its private SQLite
 database and never modifies selected originals. Source identifiers are stable
 hashes of their persisted document URI; URI values and file names are not written
 to application logs. This is a device/provider-local handle, not a portable NAS
 identity. SAF does not reliably identify whether a selected URI is physically
 local or remote.
 
-The app has no Internet/cloud service and does not send photo, name, face, or
-credential data off the device. It declares Android's LAN `INTERNET`
-permission solely for the explicitly configured, native SMB2/3 LAN client.
+The app has no cloud service and does not send photo, name, face, or credential
+data to an Internet service. It declares Android's `INTERNET` permission solely
+for the explicitly configured, native SMB2/3 LAN client; this permission is
+also required for that LAN socket. It does not enable model downloads or any
+other Internet service. A selected Android document provider may itself use a
+network, which Fotoatlas cannot detect or prevent.
 The separate “Netzwerk/NAS-Anbieter” picker is only a user-intent entry point
 to Android's SAF provider picker; Fotoatlas cannot verify that an SAF provider
 is a NAS or that it is remote. SMB connections stay on TCP port 445 and require
@@ -41,11 +44,17 @@ After a complete, error-free source scan, entries no longer present in that
 source are removed from the local catalog. Cancellation, traversal limits,
 permission loss, and provider or file errors preserve existing entries.
 The Android database is independent of the desktop database.
-Users can select a local ONNX model package through the document picker; the
-app never fetches models. Import requires an independently trusted archive
-SHA-256, a strict versioned manifest, hashes for every model/tokenizer artifact,
-supported fixed tensor shapes, and real image- and text-encoder smoke inference
-before activation. Image vectors are normalized float32 values stored in the
+Users can select an ONNX model package through the document picker; its provider
+may be remote, but the app never fetches models itself. Before import, the app
+copies the bounded archive into private staging, calculates and displays its
+actual byte size and ZIP SHA-256, and shows manifest values as unverified
+declarations. The user must enter that package SHA-256 from an independently
+trusted channel and explicitly accept that the ONNX graphs will be executed.
+Import then uses the same private snapshot, validates a strict versioned
+manifest, checks hashes for every model/tokenizer artifact and supported fixed
+tensor shapes, and runs image- and text-encoder smoke inference before
+activation. A fingerprint match establishes byte equality only; it does not
+prove model provenance, license rights, or safety. Image vectors are normalized float32 values stored in the
 app-private SQLite database, keyed by photo SHA-256 and the complete model
 profile hash. Re-indexing fills missing vectors for unchanged catalog entries.
 Text search runs the selected text encoder and ranks all matching stored
@@ -55,8 +64,8 @@ The full home view scrolls vertically, the gallery column count adapts to
 available width, invalid years are reported, and the current filename/year
 filters also constrain cluster candidates. The active model and embedding
 coverage remain visible. Model import shows a spinner and can be cancelled
-during archive copying and extraction; provider reads and a running ONNX call
-may not stop immediately after cancellation.
+during the bounded preview, archive extraction, and validation; provider reads
+and a running ONNX call may not stop immediately after cancellation.
 
 An imported package is a ZIP with exactly these entries:
 `manifest.json`, `image.onnx`, `text.onnx`, `vocab.json`, and `merges.txt`.
@@ -72,7 +81,27 @@ parity with desktop OpenCLIP transforms or a particular published CLIP
 checkpoint. Text uses ROOT-locale lowercase, Unicode-word/punctuation
 separation, UTF-8 byte-to-Unicode mapping, BPE merges with `</w>`, then the
 declared start/end/pad tokens. It does not apply desktop `ftfy` or HTML cleanup.
-A local-only exporter is provided at `tools/export_android_clip.py`. It accepts
+The guided desktop exporter is provided at `tools/export_android_clip.py`. From
+the repository checkout, install the pinned optional export dependencies and
+open native file choosers with:
+
+```bash
+python -m pip install -e '.[android-export]'
+python tools/export_android_clip.py --guided
+```
+
+The guide selects an already available `.safetensors` checkpoint, an
+independently obtained checksum sidecar, and an output ZIP without requiring
+absolute paths to be typed. It asks the operator to confirm the checkpoint
+digest, provenance reference, and reviewed license. The provenance URL and
+license expression are included as declarations, not independently verified
+facts; URLs containing credentials, query strings, or fragments are rejected.
+No model is downloaded or uploaded. The result shows the ZIP size and ZIP
+SHA-256, which differ from the checkpoint SHA-256; transfer the package
+fingerprint separately through a trusted channel for Android import. Existing
+destinations require an explicit replacement confirmation.
+
+The exporter accepts
 only an operator-supplied `.safetensors` OpenCLIP checkpoint, requires a
 separately verified checkpoint SHA-256, HTTPS provenance reference, and a
 license expression entered by the operator, and does not download model data.
@@ -82,6 +111,21 @@ input size, tokenizer context, and normalization profile; it emits image and
 text ONNX graphs, tokenizer files, per-file hashes, and a deterministic,
 bounded archive. Those manifest provenance fields are declarations, not
 independent proof of checkpoint origin, license rights, or package integrity.
+The shared synthetic fixture at
+`app/src/test/resources/android_clip_profile_v1.json` exercises Android text
+tokens, pixel normalization, and synthetic text/image embedding ranking in both
+the Python exporter tests and Android JVM tests. It is not a real-model
+embedding parity fixture: the desktop OpenCLIP transform/tokenizer and the
+Android profile are different. For a future optional real-checkpoint parity run, use only an
+independently licensed and verified local checkpoint, export with the exact
+pinned `android-export` dependencies, and feed the same generated non-private
+pixel tensor and text-token inputs to the pinned desktop PyTorch model and the
+imported Android ONNX model. Record the checkpoint/package digests, runtime
+versions, maximum embedding error, cosine similarity, and top-k ranking
+agreement; do not enable shared-cache reuse unless the complete profile and
+numerical/ranking parity are independently demonstrated. This protocol has
+not been run with real weights, and no production parity is claimed.
+
 The exported Android profile remains distinct from desktop OpenCLIP: Android's
 text cleanup, image decoding/resampling, and preprocessing have not passed
 embedding or ranking parity tests. The exporter has not yet been validated with
@@ -121,8 +165,11 @@ providers, which may expose remote storage if configured by the user, and a
 native SMB2/3 LAN client. A real NAS/SMB server, credential, and provider
 interoperability test has not been performed here. Guaranteed offline NAS
 behavior and the desktop
-`fotoatlas.shared-cache` format are not implemented. Private local vectors and
-thumbnails are never written to a shared cache. EXIF capture-date filtering,
+`fotoatlas.shared-cache` format are not implemented. Shared-cache reuse remains
+disabled unless a future implementation verifies exact checkpoint, preprocessing,
+tokenizer, normalization, dimensions, datatype, and byte-order compatibility.
+Private local photos, vectors, names, face data, and thumbnails are never written
+to NAS/shared cache. EXIF capture-date filtering,
 face features, and background/WorkManager scheduling are also absent. The
 adaptive launcher, round, and monochrome icons reuse the existing Fotoatlas SVG
 geometry. No model files are bundled or downloaded. Unsupported features are

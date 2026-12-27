@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -26,6 +27,7 @@ ARTIFACTS = ("image.onnx", "text.onnx", "vocab.json", "merges.txt")
 ANDROID_IMAGE_PROFILE = "rgb-white-short-edge-bilinear-center-crop-mean-std-v1"
 ANDROID_TOKENIZER_PROFILE = "fotoatlas.byte-bpe-lowercase-whitespace-v1"
 ANDROID_TEXT_NORMALIZATION = "unicode-lowercase-whitespace-delimited-v1"
+MAX_CHECKSUM_FILE_BYTES = 4096
 
 
 def sha256_file(path: Path) -> str:
@@ -33,6 +35,19 @@ def sha256_file(path: Path) -> str:
     with path.open("rb") as stream:
         while block := stream.read(1024 * 1024):
             digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot_checkpoint(source: Path, destination: Path) -> str:
+    digest = hashlib.sha256()
+    total = 0
+    with source.open("rb") as input_stream, destination.open("xb") as output_stream:
+        while block := input_stream.read(1024 * 1024):
+            total += len(block)
+            if total > MAX_CHECKPOINT_BYTES:
+                raise ValueError("Checkpoint exceeds the exporter size limit")
+            digest.update(block)
+            output_stream.write(block)
     return digest.hexdigest()
 
 
@@ -54,12 +69,7 @@ def build_manifest(
 ) -> bytes:
     if set(artifacts) != set(ARTIFACTS):
         raise ValueError("Exporter artifact set does not match the Android profile")
-    parsed_url = urlparse(source_url)
-    if (parsed_url.scheme != "https" or not parsed_url.hostname or
-            parsed_url.username is not None or parsed_url.password is not None):
-        raise ValueError("Source reference must be an HTTPS URL without credentials")
-    if not license_expression.strip() or len(license_expression) > 128:
-        raise ValueError("A reviewed model license expression is required")
+    validate_export_metadata(source_url, license_expression)
     if len(source_sha256) != 64 or any(c not in "0123456789abcdef" for c in source_sha256):
         raise ValueError("Invalid checkpoint SHA-256")
     if (dimensions, context_length, input_size) != (512, 77, 224):
@@ -98,6 +108,160 @@ def build_manifest(
         "sha256": {name: hashlib.sha256(artifacts[name]).hexdigest() for name in ARTIFACTS},
     }
     return (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def validate_export_metadata(source_url: str, license_expression: str) -> None:
+    parsed_url = urlparse(source_url)
+    if (parsed_url.scheme != "https" or not parsed_url.hostname or
+            parsed_url.username is not None or parsed_url.password is not None or
+            parsed_url.query or parsed_url.fragment):
+        raise ValueError("Source reference must be a public HTTPS URL without credentials, query, or fragment")
+    if (not license_expression.strip() or len(license_expression) > 128 or
+            any(ord(character) < 32 or ord(character) == 127 for character in license_expression)):
+        raise ValueError("A reviewed model license expression is required")
+
+
+def parse_sha256_sidecar(contents: bytes, checkpoint_name: str) -> str:
+    if len(contents) > MAX_CHECKSUM_FILE_BYTES:
+        raise ValueError("Checksum file exceeds the size limit")
+    try:
+        lines = contents.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError("Checksum file must contain ASCII SHA-256 text") from error
+
+    entries = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64})(?:[ \t]+\*?(.+))?", line)
+        if not match:
+            raise ValueError("Checksum file must contain SHA-256 entries")
+        digest, name = match.groups()
+        entries.append((digest.lower(), name))
+
+    matching = [
+        digest for digest, name in entries
+        if name is not None and name.replace("\\", "/").rsplit("/", 1)[-1] == checkpoint_name
+    ]
+    if not matching and len(entries) == 1 and entries[0][1] is None:
+        matching = [entries[0][0]]
+    if len(matching) != 1:
+        raise ValueError("Checksum file must identify exactly one matching checkpoint")
+    return matching[0]
+
+
+def guided_export() -> int:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, simpledialog
+    except Exception as error:
+        print(f"The guided exporter requires tkinter: {type(error).__name__}")
+        return 2
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        if not messagebox.askokcancel(
+            "Offline Fotoatlas model export",
+            "This creates an Android-only model package from files already on this computer. "
+            "No checkpoint is downloaded or uploaded. Provenance and license are declarations, "
+            "not independently verified by Fotoatlas.",
+        ):
+            return 0
+        checkpoint = filedialog.askopenfilename(
+            title="Choose the locally available OpenCLIP .safetensors checkpoint",
+            filetypes=[("Safetensors checkpoint", "*.safetensors")],
+        )
+        if not checkpoint:
+            return 0
+        checksum_path = filedialog.askopenfilename(
+            title="Choose an independently obtained SHA-256 checksum file",
+            filetypes=[("SHA-256 checksum", "*.sha256 *.txt"), ("Text files", "*.txt")],
+        )
+        if not checksum_path:
+            return 0
+        checksum_file = Path(checksum_path)
+        if checksum_file.stat().st_size > MAX_CHECKSUM_FILE_BYTES:
+            raise ValueError("Checksum file exceeds the size limit")
+        with checksum_file.open("rb") as checksum_stream:
+            checksum_contents = checksum_stream.read(MAX_CHECKSUM_FILE_BYTES + 1)
+        checkpoint_sha256 = parse_sha256_sidecar(checksum_contents, Path(checkpoint).name)
+        if not messagebox.askyesno(
+            "Verify checkpoint fingerprint",
+            "Checkpoint SHA-256:\n"
+            f"{checkpoint_sha256}\n\n"
+            "Did you independently verify this value against a trusted source? "
+            "Selecting a checksum file alone does not establish trust.",
+        ):
+            return 0
+        source_url = simpledialog.askstring(
+            "Public provenance reference",
+            "Enter a public HTTPS reference for the checkpoint. It is included in the package; "
+            "do not include credentials, query parameters, fragments, or private identifiers.",
+            parent=root,
+        )
+        if source_url is None:
+            return 0
+        license_expression = simpledialog.askstring(
+            "Reviewed license expression",
+            "Enter the license expression you reviewed. This is a user declaration, not a "
+            "license determination by Fotoatlas.",
+            parent=root,
+        )
+        if license_expression is None:
+            return 0
+        validate_export_metadata(source_url.strip(), license_expression)
+        output = filedialog.asksaveasfilename(
+            title="Save Android model package",
+            defaultextension=".zip",
+            filetypes=[("Fotoatlas Android model package", "*.zip")],
+        )
+        if not output:
+            return 0
+        if Path(output).exists() and not messagebox.askyesno(
+            "Replace existing file?",
+            "The selected destination already exists. Replace it only after a successful export?",
+        ):
+            return 0
+        if not messagebox.askyesno(
+            "Confirm export declarations",
+            f"Checkpoint: {Path(checkpoint).name}\n"
+            f"Checkpoint SHA-256: {checkpoint_sha256}\n"
+            f"Provenance URL in package: {source_url.strip()}\n"
+            f"License declaration in package: {license_expression.strip()}\n\n"
+            "Have you independently reviewed the checkpoint origin, digest, and license rights?",
+        ):
+            return 0
+        bundle_sha256 = export(argparse.Namespace(
+            checkpoint=checkpoint,
+            expected_checkpoint_sha256=checkpoint_sha256,
+            source_url=source_url.strip(),
+            license=license_expression.strip(),
+            output=output,
+        ))
+        bundle_size = Path(output).stat().st_size
+        messagebox.showinfo(
+            "Android package ready",
+            f"Package: {Path(output).name}\n"
+            f"Size: {bundle_size} bytes\n"
+            f"Package SHA-256: {bundle_sha256}\n\n"
+            "The package SHA-256 is different from the checkpoint SHA-256. Transfer the ZIP "
+            "and communicate this package fingerprint separately through a trusted channel. "
+            "Android requires that independent package fingerprint before model activation.",
+        )
+        return 0
+    except Exception as error:
+        message = str(error)
+        for selected_path in (locals().get("checkpoint"), locals().get("checksum_path"),
+                              locals().get("output")):
+            if selected_path:
+                message = message.replace(str(selected_path), Path(selected_path).name)
+        messagebox.showerror("Android model export failed", message)
+        return 1
+    finally:
+        root.destroy()
 
 
 def write_bundle(output: Path, artifacts: dict[str, bytes], manifest: bytes) -> str:
@@ -146,14 +310,18 @@ class TextEncoder:
 
 def export(args: argparse.Namespace) -> str:
     checkpoint = Path(args.checkpoint)
+    validate_export_metadata(args.source_url, args.license)
     if checkpoint.suffix.lower() != ".safetensors" or not checkpoint.is_file():
         raise ValueError("Supply a local .safetensors checkpoint; downloads and pickle checkpoints are not supported")
-    if checkpoint.stat().st_size > MAX_CHECKPOINT_BYTES:
-        raise ValueError("Checkpoint exceeds the exporter size limit")
-    actual_checkpoint_hash = sha256_file(checkpoint)
-    if actual_checkpoint_hash != args.expected_checkpoint_sha256.lower():
-        raise ValueError("Checkpoint does not match the independently verified SHA-256")
+    with tempfile.TemporaryDirectory(prefix="fotoatlas-android-checkpoint-") as temporary:
+        snapshot = Path(temporary) / "checkpoint.safetensors"
+        actual_checkpoint_hash = snapshot_checkpoint(checkpoint, snapshot)
+        if actual_checkpoint_hash != args.expected_checkpoint_sha256.lower():
+            raise ValueError("Checkpoint does not match the independently verified SHA-256")
+        return _export_snapshot(args, snapshot, actual_checkpoint_hash)
 
+
+def _export_snapshot(args: argparse.Namespace, checkpoint: Path, actual_checkpoint_hash: str) -> str:
     import onnx
     import open_clip
     import torch
@@ -256,13 +424,19 @@ def export(args: argparse.Namespace) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True, help="Local, reviewed .safetensors checkpoint")
-    parser.add_argument("--expected-checkpoint-sha256", required=True)
-    parser.add_argument("--source-url", required=True, help="HTTPS provenance URL; never fetched by this tool")
-    parser.add_argument("--license", required=True, dest="license",
+    parser.add_argument("--guided", action="store_true", help="Open native file choosers and export prompts")
+    parser.add_argument("--checkpoint", help="Local, reviewed .safetensors checkpoint")
+    parser.add_argument("--expected-checkpoint-sha256")
+    parser.add_argument("--source-url", help="Public HTTPS provenance URL; never fetched by this tool")
+    parser.add_argument("--license", dest="license",
                         help="License expression independently reviewed by the operator")
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output")
     args = parser.parse_args()
+    if args.guided:
+        raise SystemExit(guided_export())
+    if not all((args.checkpoint, args.expected_checkpoint_sha256, args.source_url, args.license, args.output)):
+        parser.error("the non-guided mode requires --checkpoint, --expected-checkpoint-sha256, "
+                     "--source-url, --license, and --output")
     digest = export(args)
     print(f"Bundle SHA-256: {digest}")
     print(f"Bundle bytes: {Path(args.output).stat().st_size}")

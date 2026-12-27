@@ -1,5 +1,7 @@
 import hashlib
+import json
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -56,6 +58,93 @@ def test_manifest_rejects_non_https_or_credentialed_source(source_url):
 def test_manifest_rejects_a_different_model_architecture():
     with pytest.raises(ValueError, match="architecture"):
         _manifest(input_size=256)
+
+
+def test_manifest_records_separate_android_profile_and_declared_provenance():
+    manifest = json.loads(_manifest())
+    fixture_path = (
+        Path(__file__).resolve().parent.parent
+        / "app/src/test/resources/android_clip_profile_v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    assert manifest["profile"] == fixture["android_profile"]
+    assert manifest["profile"] != fixture["desktop_profile"]
+    assert manifest["model_id"] == "open_clip:ViT-B-32:laion2b_s34b_b79k"
+    assert manifest["image_preprocessing"] == exporter.ANDROID_IMAGE_PROFILE
+    assert manifest["tokenizer_profile"] == exporter.ANDROID_TOKENIZER_PROFILE
+    assert manifest["text_normalization"] == exporter.ANDROID_TEXT_NORMALIZATION
+    assert manifest["source_url"] == "https://example.invalid/model.safetensors"
+    assert manifest["license_expression"] == "LicenseRef-Test"
+
+    preprocessing = fixture["preprocessing"]
+    alpha = (preprocessing["argb"] >> 24) & 0xff
+    channels = [
+        (preprocessing["argb"] >> shift) & 0xff
+        for shift in (16, 8, 0)
+    ]
+    actual = [
+        ((channel * alpha + 255 * (255 - alpha) + 127) // 255 / 255 - mean) / std
+        for channel, mean, std in zip(channels, preprocessing["mean"], preprocessing["std"])
+    ]
+    assert actual == pytest.approx(preprocessing["expected_chw"], abs=1e-6)
+
+    ranking = fixture["embedding_ranking"]
+    query = ranking["synthetic_text_embedding"]
+    ranked_ids = sorted(
+        ranking["synthetic_image_embeddings"],
+        key=lambda candidate: -sum(
+            q * value
+            for q, value in zip(query, candidate["vector"])
+        ) / (
+            sum(value * value for value in candidate["vector"]) ** 0.5
+        ),
+    )
+    assert [candidate["id"] for candidate in ranked_ids] == ranking["expected_ids"]
+
+
+@pytest.mark.parametrize(
+    "source_url",
+    [
+        "https://example.invalid/model?token=private",
+        "https://example.invalid/model#private",
+    ],
+)
+def test_manifest_rejects_source_urls_with_query_or_fragment(source_url):
+    with pytest.raises(ValueError, match="query, or fragment"):
+        _manifest(source_url=source_url)
+
+
+def test_checksum_sidecar_requires_one_digest_bound_to_the_checkpoint_name():
+    digest = "a" * 64
+
+    assert exporter.parse_sha256_sidecar(
+        f"{digest} *weights.safetensors\n".encode(),
+        "weights.safetensors",
+    ) == digest
+    assert exporter.parse_sha256_sidecar(f"{digest}\n".encode(), "weights.safetensors") == digest
+
+    with pytest.raises(ValueError, match="exactly one"):
+        exporter.parse_sha256_sidecar(
+            f"{digest} other.safetensors\n".encode(),
+            "weights.safetensors",
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        exporter.parse_sha256_sidecar(
+            f"{digest} weights.safetensors\n{'b' * 64} weights.safetensors\n".encode(),
+            "weights.safetensors",
+        )
+
+
+def test_checkpoint_snapshot_hashes_the_exact_bounded_file_used_for_export(tmp_path):
+    source = tmp_path / "weights.safetensors"
+    snapshot = tmp_path / "snapshot.safetensors"
+    source.write_bytes(b"synthetic checkpoint")
+
+    digest = exporter.snapshot_checkpoint(source, snapshot)
+
+    assert snapshot.read_bytes() == source.read_bytes()
+    assert digest == hashlib.sha256(snapshot.read_bytes()).hexdigest()
 
 
 def test_bundle_size_limit_does_not_replace_existing_output(tmp_path, monkeypatch):

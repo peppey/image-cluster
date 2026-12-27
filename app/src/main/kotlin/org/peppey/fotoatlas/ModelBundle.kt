@@ -7,6 +7,7 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.graphics.Bitmap
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -78,12 +79,14 @@ internal data class ModelManifest(
             val sourceUrl = json.getString("source_url")
             val parsedSource = URI.create(sourceUrl)
             require(parsedSource.scheme == "https" && !parsedSource.host.isNullOrBlank() &&
-                parsedSource.rawUserInfo == null && sourceUrl.length <= 2048)
+                parsedSource.rawUserInfo == null && parsedSource.rawQuery == null &&
+                parsedSource.rawFragment == null && sourceUrl.length <= 2048 &&
+                !hasUnsafeDisplayCharacters(sourceUrl))
             val checkpointHash = json.getString("checkpoint_sha256")
             require(checkpointHash.matches(Regex("[0-9a-f]{64}")))
             val licenseExpression = json.getString("license_expression")
             require(licenseExpression.length in 1..128 && licenseExpression.isNotBlank() &&
-                licenseExpression.none(Char::isISOControl))
+                !hasUnsafeDisplayCharacters(licenseExpression))
             require(json.getString("exporter") == "fotoatlas-android-export/1.0.0")
             require(json.getString("open_clip_version") == "2.24.0")
             require(json.getString("torch_version") == "2.10.0")
@@ -120,8 +123,12 @@ internal data class ModelManifest(
                 digests.toSortedMap().forEach { (name, hash) -> append(name).append(':').append(hash).append('\n') }
             }.toByteArray(Charsets.UTF_8)
             return ModelManifest(
-                name = json.getString("name").take(80).also { require(it.isNotBlank()) },
-                version = json.getString("version").take(80).also { require(it.isNotBlank()) },
+                name = json.getString("name").also {
+                    require(it.length in 1..80 && it.isNotBlank() && !hasUnsafeDisplayCharacters(it))
+                },
+                version = json.getString("version").also {
+                    require(it.length in 1..80 && it.isNotBlank() && !hasUnsafeDisplayCharacters(it))
+                },
                 modelId = json.getString("model_id").take(160).also {
                     require(it == "open_clip:ViT-B-32:laion2b_s34b_b79k")
                 },
@@ -157,6 +164,10 @@ internal data class ModelManifest(
             return result
         }
 
+        private fun hasUnsafeDisplayCharacters(value: String): Boolean = value.any {
+            it.isISOControl() || it.code in 0x202a..0x202e || it.code in 0x2066..0x2069
+        }
+
         private fun sha256(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes)
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -164,6 +175,17 @@ internal data class ModelManifest(
 }
 
 internal data class InstalledModel(val root: File, val manifest: ModelManifest)
+
+internal data class ModelBundlePreview(
+    val archive: File,
+    val archiveBytes: Long,
+    val archiveSha256: String,
+    val manifest: ModelManifest,
+) : AutoCloseable {
+    override fun close() {
+        archive.delete()
+    }
+}
 
 internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseable {
     private val environment = OrtEnvironment.getEnvironment()
@@ -404,6 +426,29 @@ internal object ModelImagePreprocessor {
 internal class ModelBundleImporter(
     private val modelsDirectory: File,
 ) {
+    fun inspect(
+        input: InputStream,
+        isCancelled: () -> Boolean = { false },
+    ): ModelBundlePreview = input.use { source ->
+        checkNotCancelled(isCancelled)
+        require(modelsDirectory.isDirectory || modelsDirectory.mkdirs())
+        val archive = File.createTempFile(".preview-", ".zip", modelsDirectory)
+        try {
+            copyBounded(source, archive, MAX_ARCHIVE_BYTES, isCancelled)
+            val manifest = inspectArchive(archive, isCancelled)
+            ModelBundlePreview(archive, archive.length(), sha256(archive, isCancelled), manifest)
+        } catch (failure: Exception) {
+            archive.delete()
+            throw failure
+        }
+    }
+
+    fun cleanupAbandonedPreviews() {
+        modelsDirectory.listFiles { file ->
+            file.name.startsWith(".preview-") && file.name.endsWith(".zip")
+        }?.forEach(File::delete)
+    }
+
     fun loadActiveModel(isCancelled: () -> Boolean = { false }): InstalledModel? {
         checkNotCancelled(isCancelled)
         val pointer = File(modelsDirectory, "active-model")
@@ -427,6 +472,26 @@ internal class ModelBundleImporter(
         isCancelled: () -> Boolean = { false },
     ): InstalledModel = input.use { importVerified(it, expectedArchiveSha256, isCancelled) }
 
+    fun import(
+        preview: ModelBundlePreview,
+        expectedArchiveSha256: String,
+        isCancelled: () -> Boolean = { false },
+    ): InstalledModel = try {
+        checkNotCancelled(isCancelled)
+        require(preview.archive.parentFile?.canonicalFile == modelsDirectory.canonicalFile)
+        val staging = File(modelsDirectory, ".import-${System.nanoTime()}")
+        require(staging.mkdir())
+        try {
+            val archive = File(staging, "bundle.zip")
+            Files.move(preview.archive.toPath(), archive.toPath())
+            importArchive(archive, staging, expectedArchiveSha256, isCancelled)
+        } finally {
+            if (staging.exists()) staging.deleteRecursively()
+        }
+    } finally {
+        preview.close()
+    }
+
     private fun importVerified(
         input: InputStream,
         expectedArchiveSha256: String,
@@ -441,45 +506,93 @@ internal class ModelBundleImporter(
         try {
             val archive = File(staging, "bundle.zip")
             copyBounded(input, archive, MAX_ARCHIVE_BYTES, isCancelled)
-            checkNotCancelled(isCancelled)
-            require(sha256(archive, isCancelled) == expectedArchiveSha256.lowercase()) {
-                "Archive SHA-256 does not match the independently verified fingerprint"
-            }
-            val entries = extract(archive, staging, isCancelled)
-            val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
-            val manifest = ModelManifest.parse(manifestFile.readBytes())
-            manifest.digests.forEach { (name, expected) ->
-                val artifact = entries[name] ?: error("Bundle is missing $name")
-                require(sha256(artifact, isCancelled) == expected) { "Artifact hash mismatch: $name" }
-            }
-            validateSessions(manifest, staging, isCancelled)
-            checkNotCancelled(isCancelled)
-            archive.delete()
-            val modelId = manifest.profileHash
-            val destination = File(modelsDirectory, modelId)
-            val alreadyInstalled = destination.exists()
-            if (alreadyInstalled) {
-                manifest.digests.forEach { (name, expected) ->
-                    require(sha256(File(destination, name), isCancelled) == expected) {
-                        "Existing model profile is damaged"
-                    }
-                }
-                validateSessions(manifest, destination, isCancelled)
-                staging.deleteRecursively()
-            } else {
-                check(staging.renameTo(destination)) { "Cannot activate imported model" }
-            }
-            try {
-                checkNotCancelled(isCancelled)
-                writeActivePointer(modelId)
-            } catch (failure: Exception) {
-                if (!alreadyInstalled) destination.deleteRecursively()
-                throw failure
-            }
-            return InstalledModel(destination, manifest)
+            return importArchive(archive, staging, expectedArchiveSha256, isCancelled)
         } finally {
             if (staging.exists()) staging.deleteRecursively()
         }
+    }
+
+    private fun importArchive(
+        archive: File,
+        staging: File,
+        expectedArchiveSha256: String,
+        isCancelled: () -> Boolean,
+    ): InstalledModel {
+        checkNotCancelled(isCancelled)
+        require(expectedArchiveSha256.matches(Regex("[0-9a-fA-F]{64}"))) {
+            "Enter the independently verified SHA-256 fingerprint"
+        }
+        require(sha256(archive, isCancelled) == expectedArchiveSha256.lowercase()) {
+            "Archive SHA-256 does not match the independently verified fingerprint"
+        }
+        val entries = extract(archive, staging, isCancelled)
+        val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
+        val manifest = ModelManifest.parse(manifestFile.readBytes())
+        manifest.digests.forEach { (name, expected) ->
+            val artifact = entries[name] ?: error("Bundle is missing $name")
+            require(sha256(artifact, isCancelled) == expected) { "Artifact hash mismatch: $name" }
+        }
+        validateSessions(manifest, staging, isCancelled)
+        checkNotCancelled(isCancelled)
+        archive.delete()
+        val modelId = manifest.profileHash
+        val destination = File(modelsDirectory, modelId)
+        val alreadyInstalled = destination.exists()
+        if (alreadyInstalled) {
+            manifest.digests.forEach { (name, expected) ->
+                require(sha256(File(destination, name), isCancelled) == expected) {
+                    "Existing model profile is damaged"
+                }
+            }
+            validateSessions(manifest, destination, isCancelled)
+            staging.deleteRecursively()
+        } else {
+            check(staging.renameTo(destination)) { "Cannot activate imported model" }
+        }
+        try {
+            checkNotCancelled(isCancelled)
+            writeActivePointer(modelId)
+        } catch (failure: Exception) {
+            if (!alreadyInstalled) destination.deleteRecursively()
+            throw failure
+        }
+        return InstalledModel(destination, manifest)
+    }
+
+    private fun inspectArchive(archive: File, isCancelled: () -> Boolean): ModelManifest {
+        val names = mutableSetOf<String>()
+        var total = 0L
+        var manifestBytes: ByteArray? = null
+        ZipInputStream(FileInputStream(archive)).use { zip ->
+            while (true) {
+                checkNotCancelled(isCancelled)
+                val entry = zip.nextEntry ?: break
+                require(!entry.isDirectory && entry.name in ARTIFACT_NAMES && names.add(entry.name)) {
+                    "Bundle contains an unexpected or duplicate file"
+                }
+                var entryBytes = 0L
+                val manifest = if (entry.name == "manifest.json") ByteArrayOutputStream() else null
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    checkNotCancelled(isCancelled)
+                    val read = zip.read(buffer)
+                    if (read < 0) break
+                    entryBytes += read
+                    total += read
+                    require(entryBytes <= MAX_ARTIFACT_BYTES && total <= MAX_UNPACKED_BYTES)
+                    if (manifest != null) {
+                        require(entryBytes <= ModelManifest.MAX_MANIFEST_BYTES) {
+                            "Model manifest exceeds the size limit"
+                        }
+                        manifest.write(buffer, 0, read)
+                    }
+                }
+                if (manifest != null) manifestBytes = manifest.toByteArray()
+                zip.closeEntry()
+            }
+        }
+        require(names == ARTIFACT_NAMES) { "Bundle contents do not match the supported profile" }
+        return ModelManifest.parse(manifestBytes ?: error("Bundle has no manifest"))
     }
 
     private fun writeActivePointer(modelId: String) {

@@ -19,10 +19,14 @@ class ModelBundleTest {
         try {
             val archive = bundle()
             val expectedHash = sha256(archive)
-            val imported = ModelBundleImporter(modelDirectory).import(
-                ByteArrayInputStream(archive),
-                expectedHash,
-            )
+            val importer = ModelBundleImporter(modelDirectory)
+            val preview = importer.inspect(ByteArrayInputStream(archive))
+            assertEquals(archive.size.toLong(), preview.archiveBytes)
+            assertEquals(expectedHash, preview.archiveSha256)
+            assertEquals("synthetic plumbing fixture", preview.manifest.name)
+            assertTrue(preview.manifest.sourceUrl.endsWith("/checkpoint"))
+            val imported = importer.import(preview, expectedHash)
+            assertTrue(!preview.archive.exists())
 
             assertTrue(File(modelDirectory, "active-model").isFile)
             assertEquals(imported.manifest.profileHash, File(modelDirectory, "active-model").readText())
@@ -76,14 +80,16 @@ class ModelBundleTest {
                 sha256(archive),
             )
             val activePointer = File(modelDirectory, "active-model").readText()
+            val preview = ModelBundleImporter(modelDirectory).inspect(ByteArrayInputStream(archive))
             val result = runCatching {
-                ModelBundleImporter(modelDirectory).import(ByteArrayInputStream(archive), "0".repeat(64))
+                ModelBundleImporter(modelDirectory).import(preview, "0".repeat(64))
             }
 
             assertTrue(result.isFailure)
             assertEquals(active.manifest.profileHash, activePointer)
             assertEquals(activePointer, File(modelDirectory, "active-model").readText())
             assertTrue(File(modelDirectory, activePointer).isDirectory)
+            assertTrue(!preview.archive.exists())
         } finally {
             modelDirectory.deleteRecursively()
         }
@@ -98,6 +104,21 @@ class ModelBundleTest {
                 ModelBundleImporter(modelDirectory).import(ByteArrayInputStream(archive), sha256(archive)) {
                     true
                 }
+            }
+
+            assertTrue(result.isFailure)
+            assertTrue(modelDirectory.listFiles().orEmpty().isEmpty())
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cancellationDuringPreviewRemovesThePrivateSnapshot() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val result = runCatching {
+                ModelBundleImporter(modelDirectory).inspect(ByteArrayInputStream(bundle())) { true }
             }
 
             assertTrue(result.isFailure)
