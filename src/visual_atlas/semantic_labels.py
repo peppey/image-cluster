@@ -11,8 +11,8 @@ import numpy as np
 
 from .embeddings.base import ImageEmbedder, l2_normalize
 
-LABEL_VERSION = "1"
-VOCABULARY_VERSION = "1"
+LABEL_VERSION = "2"
+VOCABULARY_VERSION = "2"
 PROMPT_TEMPLATES = (
     "a photo of {topic}",
     "a photograph showing {topic}",
@@ -41,6 +41,16 @@ CANDIDATES = (
     ("Wasser und Boote", "boats, lakes, rivers, or water activities", "water"),
     ("Musik", "musical instruments, concerts, or music performances", "activities"),
     ("Alltagsgegenstände", "household objects and everyday items", "objects"),
+    ("Wildtiere", "wild animals in their natural habitat", "animals"),
+    ("Vögel", "birds perched or flying", "animals"),
+    ("Spielzeug", "toys, building blocks, or stuffed animals", "objects"),
+    ("Gärten und Parks", "gardens, public parks, or garden paths", "outdoors"),
+    ("Sonnenuntergänge", "a sunset or sunrise on the horizon", "outdoors"),
+    ("Spielplätze", "a playground with swings and slides", "activities"),
+    ("Camping", "tents, campsites, or camping equipment", "outdoors"),
+    ("Schilder", "signs, signposts, or street signs", "objects"),
+    ("Märkte", "outdoor market stalls with goods for sale", "activities"),
+    ("Feuerwerk", "fireworks lighting up the night sky", "celebrations"),
 )
 
 COMPATIBLE_PAIRS = {
@@ -66,14 +76,18 @@ def _text_embeddings(embedder: ImageEmbedder, model_id: str, model_version: str,
             with np.load(cache_path, allow_pickle=False) as saved:
                 vectors = np.asarray(saved["vectors"], dtype=np.float32)
             if (vectors.ndim == 2 and vectors.shape[0] == len(prompts)
-                    and np.isfinite(vectors).all()):
+                    and vectors.shape[1] > 0 and np.isfinite(vectors).all()
+                    and np.all(np.linalg.norm(vectors.astype(np.float64), axis=1) > 1e-12)):
                 return vectors
         except Exception:
             pass
 
-    vectors = l2_normalize(embedder.embed_texts(prompts))
-    if vectors.ndim != 2 or len(vectors) != len(prompts) or not np.isfinite(vectors).all():
+    vectors = np.asarray(embedder.embed_texts(prompts), dtype=np.float32)
+    if (vectors.ndim != 2 or len(vectors) != len(prompts) or vectors.shape[1] == 0
+            or not np.isfinite(vectors).all()
+            or np.any(np.linalg.norm(vectors.astype(np.float64), axis=1) <= 1e-12)):
         raise ValueError("Text-Embeddings haben eine ungültige Form.")
+    vectors = (vectors / np.linalg.norm(vectors.astype(np.float64), axis=1)[:, None]).astype(np.float32)
     if cache_path:
         temporary = cache_path.with_suffix(".tmp")
         try:
@@ -96,26 +110,40 @@ def _candidate_vectors(text_vectors: np.ndarray) -> np.ndarray:
 
 def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
                  ordinal: int) -> str:
+    fallback = f"Cluster {ordinal}"
+    images = np.asarray(image_vectors, dtype=np.float64)
+    if (images.ndim != 2 or not len(images) or images.shape[1] != text_vectors.shape[1]):
+        return fallback
+    norms = np.linalg.norm(images, axis=1)
+    valid = np.isfinite(images).all(axis=1) & np.isfinite(norms) & (norms > 1e-12)
+    if not valid.any():
+        return fallback
     candidates = _candidate_vectors(text_vectors)
-    images = l2_normalize(np.asarray(image_vectors, dtype=np.float32))
-    similarities = images @ candidates.T
+    images = images[valid] / norms[valid, None]
+    similarities = images @ candidates.astype(np.float64).T
+    if not np.isfinite(similarities).all():
+        return fallback
     scores = similarities.mean(axis=0)
-    winners = np.argmax(similarities, axis=1)
-    winner_counts = np.bincount(winners, minlength=len(CANDIDATES))
+    ranking = np.argsort(-similarities, axis=1, kind="stable")
+    winners = ranking[:, 0]
+    rows = np.arange(len(images))
+    supported = ((similarities[rows, winners] >= 0.20) &
+                 (similarities[rows, winners] - similarities[rows, ranking[:, 1]] >= 0.025))
+    winner_counts = np.bincount(winners[supported], minlength=len(CANDIDATES))
+    shares = winner_counts / len(image_vectors)
     order = np.argsort(-scores, kind="stable")
     best_index, second_index = int(order[0]), int(order[1])
     best_name = CANDIDATES[best_index][0]
-    best_share = float(winner_counts[best_index]) / max(len(images), 1)
-    if scores[best_index] < 0.20 or best_share < 0.45:
-        return f"Cluster {ordinal}"
-    if scores[second_index] >= 0.20 and scores[best_index] - scores[second_index] < 0.025:
-        second_name = CANDIDATES[second_index][0]
-        combined = COMPATIBLE_PAIRS.get(frozenset((best_name, second_name)))
-        second_share = float(winner_counts[second_index]) / max(len(images), 1)
-        if combined and min(best_share, second_share) >= 0.25:
-            return combined
-        if best_share < 0.65:
-            return "Verschiedene Motive"
+    # Fixed conservative evidence gates, not calibrated model probabilities.
+    supported_order = np.argsort(-winner_counts, kind="stable")
+    first, second = int(supported_order[0]), int(supported_order[1])
+    if (shares[first] >= 0.25 and shares[second] >= 0.25
+            and shares[first] + shares[second] >= 0.75):
+        pair = frozenset((CANDIDATES[first][0], CANDIDATES[second][0]))
+        return COMPATIBLE_PAIRS.get(pair, "Verschiedene Motive")
+    if (scores[best_index] < 0.20 or shares[best_index] < 0.70
+            or scores[best_index] - scores[second_index] < 0.025):
+        return fallback
     return best_name
 
 
@@ -135,9 +163,11 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
 
     positions = {int(image_id): index for index, image_id in enumerate(image_ids)}
     for ordinal, cluster in enumerate(clusters, 1):
-        members = [positions[member] for member in cluster.get("member_ids", [])
+        member_ids = cluster.get("member_ids", [])
+        members = [positions[member] for member in member_ids
                    if member in positions]
-        name = _assign_name(matrix[members], texts, ordinal) if members else f"Cluster {ordinal}"
+        name = (_assign_name(matrix[members], texts, ordinal)
+                if members and len(members) == len(member_ids) else f"Cluster {ordinal}")
         cluster.update(name=name, label_version=_label_version(), label_status="automatic")
     return True
 

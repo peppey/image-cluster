@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from visual_atlas.embeddings.base import ImageEmbedder, ModelInfo, l2_normalize
 from visual_atlas.semantic_labels import CANDIDATES, cached_labels_are_current, label_clusters
@@ -102,8 +103,81 @@ def test_text_embeddings_are_cached_by_model_and_vocabulary_version(tmp_path, mo
     label_for(vectors, changed_model_embedder, tmp_path, model_version="fixture-v2")
     assert changed_model_embedder.calls > 0
 
-    monkeypatch.setattr(labels, "VOCABULARY_VERSION", "2")
+    monkeypatch.setattr(labels, "VOCABULARY_VERSION", "next")
     assert not cached_labels_are_current([cluster], True)
     changed_vocabulary_embedder = SyntheticTextEmbedder()
     label_for(vectors, changed_vocabulary_embedder, tmp_path, model_version="fixture-v2")
     assert changed_vocabulary_embedder.calls > 0
+
+
+@pytest.mark.parametrize("name", [
+    "Wildtiere", "Vögel", "Spielzeug", "Gärten und Parks", "Sonnenuntergänge",
+    "Spielplätze", "Camping", "Schilder", "Märkte", "Feuerwerk",
+])
+def test_new_everyday_categories_have_clear_synthetic_examples(name):
+    vector = candidate_vector(name)
+    cluster, _ = label_for(np.tile(vector, (4, 1)))
+    assert cluster["name"] == name
+
+
+def test_near_ties_and_insufficient_member_evidence_do_not_force_a_label():
+    food = candidate_vector("Essen")
+    documents = candidate_vector("Dokumente")
+    near_tie = food + 0.99 * documents
+    for vectors in ([near_tie], [near_tie] * 4,
+                    [food, food, near_tie], [food, food, np.zeros_like(food)]):
+        cluster, _ = label_for(vectors)
+        assert cluster["name"] == "Cluster 1"
+
+    singleton, _ = label_for([food])
+    assert singleton["name"] == "Essen"
+    mostly_clear, _ = label_for([food] * 7 + [np.zeros_like(food)] * 3)
+    assert mostly_clear["name"] == "Essen"
+
+
+def test_member_disagreement_requires_supported_mixed_or_combined_names():
+    food = candidate_vector("Essen")
+    cake = candidate_vector("Kuchen und Backen")
+    documents = candidate_vector("Dokumente")
+    compatible, _ = label_for([food] * 3 + [cake])
+    unrelated, _ = label_for([food] * 3 + [documents])
+    assert compatible["name"] == "Essen und Kuchen"
+    assert unrelated["name"] == "Verschiedene Motive"
+    reversed_cluster, _ = label_for([documents] + [food] * 3)
+    assert unrelated["name"] == reversed_cluster["name"]
+
+
+def test_invalid_or_missing_members_and_wrong_dimensions_are_conservative():
+    food = candidate_vector("Essen")
+    for invalid in (np.full_like(food, np.nan), np.full_like(food, np.inf),
+                    np.full_like(food, 1e-14)):
+        cluster, _ = label_for([food, invalid])
+        assert cluster["name"] == "Cluster 1"
+
+    cluster, _ = label_for(np.ones((2, len(CANDIDATES) + 1)))
+    assert cluster["name"] == "Cluster 1"
+
+    cluster = {"member_ids": [1, 2]}
+    label_clusters([cluster], np.array([1]), np.array([food]), "fixture", "1",
+                   SyntheticTextEmbedder())
+    assert cluster["name"] == "Cluster 1"
+
+
+def test_invalid_text_vectors_use_unavailable_fallback():
+    class InvalidTextEmbedder(SyntheticTextEmbedder):
+        def embed_texts(self, texts):
+            return np.full((len(texts), len(CANDIDATES)), np.nan, dtype=np.float32)
+
+    cluster, success = label_for([candidate_vector("Essen")], InvalidTextEmbedder())
+    assert not success
+    assert cluster["name"] == "Cluster 1"
+    assert cluster["label_status"] == "unavailable"
+
+
+def test_label_version_invalidates_cached_labels(monkeypatch):
+    import visual_atlas.semantic_labels as labels
+
+    cluster, _ = label_for([candidate_vector("Essen")])
+    assert cached_labels_are_current([cluster], True)
+    monkeypatch.setattr(labels, "LABEL_VERSION", "next")
+    assert not cached_labels_are_current([cluster], True)
