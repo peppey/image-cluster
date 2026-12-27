@@ -141,10 +141,16 @@ graph can still exhaust device resources.
 
 Cluster browsing is an explicitly heuristic connected-component grouping of
 cosine-similar image vectors, limited to the first 400 matching catalog images.
-The app shows representative thumbnails and group/image drilldown, with pinch
-and visible zoom controls; this is not desktop clustering parity and does not
-label people or topics. It does not yet provide an organic cluster landscape,
-persistent cluster layouts, or incremental work scheduling.
+The Android UI shows a native two-dimensional landscape of deterministic,
+non-overlapping organic islands, with cluster count labels and tap-to-gallery
+drilldown. Island positions are a navigation layout, not another similarity
+projection; membership and grouping thresholds still come only from the
+existing local profile vectors and connected-component algorithm. A labeled
+group list remains available and is the default when Android touch exploration
+(screen reader) is active. Single/unclustered vectors remain accessible from a
+separate gallery action. Empty groups and a missing active model have distinct
+messages. This is not desktop clustering parity and does not label people or
+topics; persistent cluster layouts and incremental work scheduling are absent.
 Scanning is bounded to 50,000 documents and 64 folder levels; individual image
 hash reads are limited to 256 MiB. Preview decoding snapshots at most 32 MiB in
 app-private cache and attempts to delete that temporary copy after decoding.
@@ -233,7 +239,7 @@ private key and secure backup process; never put that key in the repository or
 CI logs. No permanent key, signed release APK, or public binary is provided
 here.
 
-No emulator/device install, real model quality/parity, update-preservation,
-real NAS, or real-photo test is claimed unless separately run and recorded.
-The source-level JVM tests use synthetic identifiers, vectors, and tokenizer
-fixtures only.
+No emulator/device install, UI/TalkBack interaction, screen-size visual review,
+real model quality/parity, update-preservation, real NAS, or real-photo test is
+claimed unless separately run and recorded. The source-level JVM tests use
+synthetic identifiers, vectors, and tokenizer fixtures only.

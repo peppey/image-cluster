@@ -3,6 +3,10 @@ package org.peppey.fotoatlas
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.database.Cursor
 import android.graphics.Insets
 import android.graphics.Bitmap
@@ -19,6 +23,9 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -551,11 +558,16 @@ class MainActivity : Activity() {
             runOnUiThread {
                 progress.dismiss()
                 modelImportDialog = null
-                modelImportCancellation = null
-                if (isFinishing || isDestroyed) {
+                if (cancelled.get() || isFinishing || isDestroyed) {
                     preview.getOrNull()?.close()
+                    modelImportCancellation = null
+                    if (!isFinishing && !isDestroyed) {
+                        status.text = "Modellpaket-Prüfung abgebrochen; kein Modell wurde geändert."
+                        status.contentDescription = status.text
+                    }
                     return@runOnUiThread
                 }
+                modelImportCancellation = null
                 preview.fold(
                     ::showModelImportConfirmation,
                     { error ->
@@ -770,13 +782,19 @@ class MainActivity : Activity() {
                 val vectors = catalog.vectors(model.manifest.profileHash, MAX_SEARCH_CANDIDATES)
                     .filter { it.photo.uri in visibleUris }
                 val clusters = VectorMath.cluster(vectors.map { PhotoVector(it.photo.uri, it.vector) })
-                clusters to vectors.associate { it.photo.uri to it.photo }
+                val clusteredUris = clusters.flatMap { it.members.map(PhotoVector::id) }.toSet()
+                val outliers = vectors.filter { it.photo.uri !in clusteredUris }.map { it.photo }
+                Triple(clusters, vectors.associate { it.photo.uri to it.photo }, outliers)
             }
             runOnUiThread {
                 result.fold(
-                    { (clusters, photos) -> showClusterList(clusters, photos) },
+                    { (clusters, photos, outliers) -> showClusterList(clusters, photos, outliers) },
                     { error ->
-                        status.text = "Cluster nicht verfügbar: ${error.message ?: "Modell oder Embeddings fehlen"}"
+                        status.text = if (error.message == "Kein Modell importiert") {
+                            "Kein geprüftes Modell aktiviert. Importieren Sie ein vertrauenswürdiges Modellpaket, bevor Sie Cluster öffnen."
+                        } else {
+                            "Cluster nicht verfügbar: ${error.message ?: "Modell oder Embeddings fehlen"}"
+                        }
                         status.contentDescription = status.text
                     },
                 )
@@ -787,15 +805,20 @@ class MainActivity : Activity() {
     private fun showClusterList(
         clusters: List<PhotoCluster>,
         photos: Map<String, PhotoRecord>,
+        outliers: List<PhotoRecord>,
     ) {
-        if (clusters.isEmpty()) {
-            status.text = "Keine Gruppen mit mindestens zwei ähnlichen Bildern gefunden."
-            status.contentDescription = status.text
-            return
-        }
         val list = ZoomableClusterList()
-        clusters.forEachIndexed { index, cluster ->
-            val representative = photos[cluster.members.first().id] ?: return@forEachIndexed
+        val pendingThumbnails = mutableListOf<Pair<String, ImageView>>()
+        val islands = ClusterLandscapeLayout.layout(
+            clusters,
+            dp(360).toFloat(),
+            dp(maxOf(300, clusters.size * 112)).toFloat(),
+            dp(112).toFloat(),
+        )
+        val orderedClusters = islands.map { clusters[it.clusterIndex] }
+        orderedClusters.forEachIndexed { index, cluster ->
+            val representative = photos[cluster.members.minByOrNull(PhotoVector::id)?.id]
+                ?: return@forEachIndexed
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -820,34 +843,86 @@ class MainActivity : Activity() {
                 setPadding(dp(12), 0, 0, 0)
             })
             row.setOnClickListener {
-                showClusterPhotos(cluster.members.mapNotNull { photos[it.id] }, index + 1)
+                showClusterPhotos(cluster.members.mapNotNull { photos[it.id] }, "Gruppe ${index + 1}")
             }
             list.addView(row)
+            pendingThumbnails += representative.uri to image
+        }
+        val map = ClusterLandscapeView(clusters) { island ->
+            val cluster = clusters[island.clusterIndex]
+            showClusterPhotos(cluster.members.mapNotNull { photos[it.id] }, island.label)
+        }
+        val listMode = (getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager)
+            .isTouchExplorationEnabled
+        map.visibility = if (listMode) View.GONE else View.VISIBLE
+        list.visibility = if (listMode) View.VISIBLE else View.GONE
+        val toggle = button(if (listMode) "Karte anzeigen" else "Zugängliche Liste anzeigen") {}
+        toggle.setOnClickListener {
+            val showList = list.visibility != View.VISIBLE
+            list.visibility = if (showList) View.VISIBLE else View.GONE
+            map.visibility = if (showList) View.GONE else View.VISIBLE
+            toggle.text = if (showList) "Karte anzeigen" else "Zugängliche Liste anzeigen"
+            if (showList) loadListThumbnails(pendingThumbnails)
+        }
+        toggle.contentDescription = "Zwischen Clusterkarte und zugänglicher Gruppenliste wechseln"
+        if (listMode) loadListThumbnails(pendingThumbnails)
+        val zoomControls = LinearLayout(this).apply {
+            addView(button("Verkleinern") {
+                if (list.visibility == View.VISIBLE) list.zoomBy(0.8f) else map.zoomBy(0.8f)
+            }, weighted())
+            addView(button("Vergrößern") {
+                if (list.visibility == View.VISIBLE) list.zoomBy(1.25f) else map.zoomBy(1.25f)
+            }, weighted())
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(toggle)
+            addView(zoomControls)
+            addView(map, LinearLayout.LayoutParams(-1, -2))
+            addView(list, LinearLayout.LayoutParams(-1, -2))
+            if (clusters.isEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = if (outliers.isEmpty()) {
+                        "Keine indizierten Bildvektoren passen zu den Filtern oder es wurden keine Gruppen mit mindestens zwei ähnlichen Bildern gefunden."
+                    } else {
+                        "Keine Gruppen mit mindestens zwei ähnlichen Bildern gefunden."
+                    }
+                    contentDescription = text
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                })
+            }
+            if (outliers.isNotEmpty()) {
+                addView(button("${outliers.size} ungeclusterte Bildvektoren anzeigen") {
+                    showClusterPhotos(outliers, "Ungeclusterte Bildvektoren")
+                })
+            }
+        }
+        val dialogContent = ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Clusterlandschaft · heuristische Gruppen")
+            .setMessage("Gruppen beruhen auf lokalen Vektoren und den aktiven Dateiname-/Jahresfiltern. Positionen dienen der Navigation und stellen keine zusätzliche Ähnlichkeitsmessung dar. Es werden keine Personen oder Themen benannt. Höchstens $MAX_CLUSTER_PHOTOS passende Bilder.")
+            .setView(dialogContent)
+            .setPositiveButton("Schließen", null)
+            .show()
+        status.text = "${clusters.size} heuristische Bildgruppen · ${outliers.size} ungeclusterte Bildvektoren."
+        status.contentDescription = status.text
+    }
+
+    private fun loadListThumbnails(thumbnails: MutableList<Pair<String, ImageView>>) {
+        thumbnails.toList().forEach { (uri, image) ->
             thumbnailWorker.execute {
-                decodeThumbnail(Uri.parse(representative.uri))?.let { bitmap ->
+                decodeThumbnail(Uri.parse(uri))?.let { bitmap ->
                     image.post { image.setImageBitmap(bitmap) }
                 }
             }
         }
-        val scroll = ScrollView(this).apply { addView(list) }
-        AlertDialog.Builder(this)
-            .setTitle("Ähnliche Bilder · heuristische Gruppen")
-            .setMessage("Gruppen basieren auf lokal gespeicherten Bildvektoren und den aktiven Dateiname-/Jahresfiltern, nicht auf erkannten Personen oder Themen. Höchstens $MAX_CLUSTER_PHOTOS passende Bilder.")
-            .setView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(LinearLayout(this@MainActivity).apply {
-                    addView(button("Verkleinern") { list.zoomBy(0.8f) }, weighted())
-                    addView(button("Vergrößern") { list.zoomBy(1.25f) }, weighted())
-                })
-                addView(scroll, LinearLayout.LayoutParams(-1, dp(360)))
-            })
-            .setPositiveButton("Schließen", null)
-            .show()
-        status.text = "${clusters.size} heuristische Bildgruppen."
-        status.contentDescription = status.text
+        thumbnails.clear()
     }
 
-    private fun showClusterPhotos(photos: List<PhotoRecord>, group: Int) {
+    private fun showClusterPhotos(photos: List<PhotoRecord>, group: String) {
         val grid = GridLayout(this).apply {
             columnCount = 2
             contentDescription = "Bilder in Gruppe $group"
@@ -879,7 +954,7 @@ class MainActivity : Activity() {
             }
         }
         AlertDialog.Builder(this)
-            .setTitle("Gruppe $group · ${photos.size} Bilder")
+            .setTitle("$group · ${photos.size} Bilder")
             .setView(ScrollView(this).apply { addView(grid) })
             .setPositiveButton("Schließen", null)
             .show()
@@ -917,6 +992,188 @@ class MainActivity : Activity() {
         override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
             scaleDetector.onTouchEvent(event)
             return super.dispatchTouchEvent(event)
+        }
+    }
+
+    private inner class ClusterLandscapeView(
+        private val clusters: List<PhotoCluster>,
+        private val onIslandClick: (ClusterIsland) -> Unit,
+    ) : View(this@MainActivity) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private val scaleDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    zoom = (zoom * detector.scaleFactor).coerceIn(1f, 2.5f)
+                    if (zoom == 1f) {
+                        panX = 0f
+                        panY = 0f
+                    }
+                    invalidate()
+                    return true
+                }
+            },
+        )
+        private val islandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(37, 49, 48)
+            textAlign = Paint.Align.CENTER
+            textSize = 14f * resources.displayMetrics.scaledDensity
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        }
+        private val countPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(37, 49, 48)
+            textAlign = Paint.Align.CENTER
+            textSize = 12f * resources.displayMetrics.scaledDensity
+            typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+        }
+        private val palette = intArrayOf(
+            Color.rgb(210, 231, 223),
+            Color.rgb(220, 229, 244),
+            Color.rgb(245, 225, 204),
+            Color.rgb(231, 220, 240),
+            Color.rgb(222, 233, 205),
+            Color.rgb(244, 220, 222),
+            Color.rgb(207, 231, 237),
+            Color.rgb(237, 231, 198),
+        )
+        private var zoom = 1f
+        private var panX = 0f
+        private var panY = 0f
+        private var downX = 0f
+        private var downY = 0f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var moved = false
+
+        init {
+            contentDescription = "Zweidimensionale Clusterlandschaft. Inseln antippen, um ähnliche Bilder zu öffnen. Verfügbare Gruppen sind zusätzlich als zugängliche Liste aufgeführt."
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        fun zoomBy(factor: Float) {
+            zoom = (zoom * factor).coerceIn(1f, 2.5f)
+            if (zoom == 1f) {
+                panX = 0f
+                panY = 0f
+            }
+            invalidate()
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val desiredWidth = dp(360)
+            val width = resolveSize(desiredWidth, widthMeasureSpec)
+            val columns = (width / dp(112)).coerceAtLeast(1).coerceAtMost(clusters.size.coerceAtLeast(1))
+            val rows = (clusters.size.coerceAtLeast(1) + columns - 1) / columns
+            val desiredHeight = maxOf(dp(300), rows * dp(112))
+            setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec))
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            canvas.drawColor(Color.rgb(248, 248, 244))
+            if (clusters.isEmpty()) return
+            val islands = ClusterLandscapeLayout.layout(
+                clusters,
+                width.toFloat(),
+                height.toFloat(),
+                dp(112).toFloat(),
+            )
+            val save = canvas.save()
+            canvas.translate(width / 2f + panX, height / 2f + panY)
+            canvas.scale(zoom, zoom)
+            canvas.translate(-width / 2f, -height / 2f)
+            islands.forEach { island ->
+                val path = islandPath(island)
+                islandPaint.color = palette[(island.stableKey.hashCode() and Int.MAX_VALUE) % palette.size]
+                canvas.drawPath(path, islandPaint)
+                val labelY = island.centerY - textPaint.textSize * 0.15f
+                canvas.drawText(island.label, island.centerX, labelY, textPaint)
+                canvas.drawText(
+                    "${island.imageCount} Bilder",
+                    island.centerX,
+                    labelY + countPaint.textSize * 1.25f,
+                    countPaint,
+                )
+            }
+            canvas.restoreToCount(save)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    lastX = event.x
+                    lastY = event.y
+                    moved = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val deltaX = event.x - lastX
+                    val deltaY = event.y - lastY
+                    parent?.requestDisallowInterceptTouchEvent(event.pointerCount > 1 || zoom > 1f)
+                    if (zoom > 1f && !scaleDetector.isInProgress) {
+                        panX = (panX + deltaX).coerceIn(-width * (zoom - 1f) / 2f, width * (zoom - 1f) / 2f)
+                        panY = (panY + deltaY).coerceIn(-height * (zoom - 1f) / 2f, height * (zoom - 1f) / 2f)
+                        invalidate()
+                    }
+                    if (kotlin.math.hypot(event.x - downX, event.y - downY) > touchSlop) moved = true
+                    lastX = event.x
+                    lastY = event.y
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved && !scaleDetector.isInProgress) {
+                        val baseX = (event.x - width / 2f - panX) / zoom + width / 2f
+                        val baseY = (event.y - height / 2f - panY) / zoom + height / 2f
+                        val islands = ClusterLandscapeLayout.layout(
+                            clusters,
+                            width.toFloat(),
+                            height.toFloat(),
+                            dp(112).toFloat(),
+                        )
+                        ClusterLandscapeLayout.hitTest(islands, baseX, baseY)?.let(onIslandClick)
+                    }
+                    performClick()
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+            }
+            return true
+        }
+
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
+        }
+
+        private fun islandPath(island: ClusterIsland): Path {
+            val points = (0 until 12).map { index ->
+                val angle = (2.0 * Math.PI * index / 12.0) - Math.PI / 2.0
+                val hash = island.stableKey.hashCode() * 31 + index * 0x45d9f3b
+                val variation = 0.90f + ((hash ushr 24) and 0xff) / 255f * 0.10f
+                island.centerX + kotlin.math.cos(angle).toFloat() * island.radius * variation to
+                    island.centerY + kotlin.math.sin(angle).toFloat() * island.radius * variation
+            }
+            fun midpoint(left: Pair<Float, Float>, right: Pair<Float, Float>) =
+                (left.first + right.first) / 2f to (left.second + right.second) / 2f
+            val path = Path()
+            path.moveTo(midpoint(points.last(), points.first()).first, midpoint(points.last(), points.first()).second)
+            points.indices.forEach { index ->
+                val current = points[index]
+                val next = points[(index + 1) % points.size]
+                val end = midpoint(current, next)
+                path.quadTo(current.first, current.second, end.first, end.second)
+            }
+            path.close()
+            return path
         }
     }
 
