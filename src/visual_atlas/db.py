@@ -614,6 +614,14 @@ class Repository:
         ).fetchall()
         return {row[0]: row[1] for row in rows}
 
+    def cluster_core_members(self, model_id: str) -> list[tuple[str, int]]:
+        rows = self.db.conn().execute(
+            "SELECT cluster_id, image_id FROM cluster_points "
+            "WHERE model_id=? AND cluster_id IS NOT NULL AND assigned=0 "
+            "ORDER BY cluster_id, image_id", (model_id,)
+        ).fetchall()
+        return [(str(row["cluster_id"]), int(row["image_id"])) for row in rows]
+
     def cluster_preview_points(self, model_id: str, cluster_ids: list[str], *, per_cluster: int = 24,
                                year_from: int | None = None, year_to: int | None = None,
                                unknown_year: bool | None = None) -> dict[str, list[tuple[float, float]]]:

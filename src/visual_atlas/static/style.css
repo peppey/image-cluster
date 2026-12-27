@@ -54,6 +54,13 @@ button { min-height:40px; }
 .cluster-map { display:block; width:100%; height:min(65vh,560px); min-height:300px; background:#111722; border-radius:10px; touch-action:none; user-select:none; }
 .cluster-selectors { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .cluster-selectors button { flex:1 1 160px; min-width:0; min-height:44px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.theme-cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr)); gap:12px; margin-top:12px; }
+.theme-card { display:flex; align-items:center; gap:12px; min-width:0; min-height:96px; padding:10px; text-align:left; background:var(--panel2); }
+.theme-card img { width:72px; height:72px; flex:0 0 72px; border-radius:8px; object-fit:cover; background:var(--bg); }
+.theme-card > span { min-width:0; overflow-wrap:anywhere; }
+.theme-card:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+details > summary { cursor:pointer; font-weight:600; }
+#cluster-hierarchy { scroll-margin-top:16px; }
 .cluster-island { cursor:pointer; }
 .cluster-island:focus { outline:none; }
 .cluster-island:focus circle { stroke:#fff; stroke-width:.035; }
