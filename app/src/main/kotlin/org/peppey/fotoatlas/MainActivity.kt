@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.database.Cursor
 import android.graphics.Insets
 import android.graphics.Bitmap
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Build
@@ -54,6 +55,11 @@ class MainActivity : Activity() {
     private lateinit var searchInput: EditText
     private lateinit var semanticInput: EditText
     private lateinit var yearInput: EditText
+    private lateinit var screenScroll: ScrollView
+    private lateinit var sections: List<View>
+    private lateinit var navigation: List<Button>
+    private var displayedPhotos: List<PhotoRecord> = emptyList()
+    private var currentSection = 0
     private val worker = Executors.newSingleThreadExecutor()
     private val stopped = AtomicBoolean(false)
     private val scanning = AtomicBoolean(false)
@@ -72,6 +78,10 @@ class MainActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val screen = createScreen()
         setContentView(screen)
+        searchInput.setText(savedInstanceState?.getString("filename").orEmpty())
+        yearInput.setText(savedInstanceState?.getString("year").orEmpty())
+        semanticInput.setText(savedInstanceState?.getString("query").orEmpty())
+        selectSection(savedInstanceState?.getInt("section") ?: 0)
         screen.requestApplyInsets()
         if (!processCacheCleanupDone) {
             processCacheCleanupDone = true
@@ -84,6 +94,24 @@ class MainActivity : Activity() {
         refreshSources()
         refreshPhotos()
         refreshModelStatus()
+        if (savedInstanceState?.getBoolean("scanInterrupted") == true) {
+            status.text = "Die Aktualisierung wurde beim Drehen oder Verlassen angehalten. Tippe auf „Bilder aktualisieren“, um sie fortzusetzen."
+            status.contentDescription = status.text
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("section", currentSection)
+        outState.putString("filename", searchInput.text.toString())
+        outState.putString("year", yearInput.text.toString())
+        outState.putString("query", semanticInput.text.toString())
+        outState.putBoolean("scanInterrupted", scanning.get())
+        super.onSaveInstanceState(outState)
+    }
+
+    @Deprecated("Uses platform activity navigation.")
+    override fun onBackPressed() {
+        if (currentSection != 0) selectSection(0) else super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -109,6 +137,7 @@ class MainActivity : Activity() {
                 addSelectedSource(it, data, folder = true, providerMayBeRemote = true)
             }
             PICK_PHOTOS -> {
+                val hadSources = catalog.sources().isNotEmpty()
                 val uris = buildList {
                     data.data?.let(::add)
                     data.clipData?.let { clip ->
@@ -116,6 +145,9 @@ class MainActivity : Activity() {
                     }
                 }.distinct()
                 uris.forEach { addSelectedSource(it, data, folder = false) }
+                if (shouldIndexFirstPhotoSelection(hadSources, uris.size, catalog.sources().size, scanning.get())) {
+                    indexSources()
+                }
             }
             PICK_MODEL -> data.data?.let(::promptModelImport)
         }
@@ -123,10 +155,11 @@ class MainActivity : Activity() {
 
     private fun createScreen(): View {
         val rootScroll = ScrollView(this).apply { isFillViewport = true }
+        screenScroll = rootScroll
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(16))
-            setBackgroundColor(0xfff4f6f6.toInt())
+            setBackgroundColor(0xfff3f5f9.toInt())
         }
         val horizontalPadding = dp(20)
         val verticalPadding = dp(16)
@@ -150,14 +183,146 @@ class MainActivity : Activity() {
             setTextColor(0xff172c36.toInt())
             contentDescription = "Fotoatlas, ausgewählte Fotos"
         })
-        page.addView(TextView(this).apply {
-            text = "Index der ausgewählten Quelle · nur lesen · Originale bleiben unverändert"
+        val navRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val navRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        navRows.addView(navRow)
+        navRows.addView(navRow2)
+        navigation = listOf("Bilder", "Cluster", "Suche", "Einstellungen").mapIndexed { index, label ->
+            button(label) { selectSection(index) }.apply {
+                setAllCaps(false)
+                (if (index < 2) navRow else navRow2).addView(this, weighted())
+            }
+        }
+        page.addView(navRows)
+        status = TextView(this).apply {
+            text = "Deine Fotos bleiben an ihrem Speicherort. Fotoatlas liest nur, was du auswählst."
             textSize = 14f
-            setPadding(0, dp(4), 0, dp(12))
+            setTextColor(0xff172c36.toInt())
+            setPadding(0, dp(8), 0, dp(8))
+            contentDescription = text
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        page.addView(status)
+        indexButton = button("Bilder aktualisieren") {
+            if (scanning.get()) requestStop() else indexSources()
+        }
+        indexButton.visibility = View.GONE
+        page.addView(indexButton)
+        val gallery = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val clusters = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val search = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val settings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sections = listOf(gallery, clusters, search, settings)
+        sections.forEach(page::addView)
+
+        gallery.addView(TextView(this).apply {
+            text = "Deine Bilder"
+            textSize = 22f
+            setTextColor(0xff172c36.toInt())
+            setPadding(0, dp(12), 0, dp(4))
         })
-        page.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(button("Ordner wählen (SAF)") {
+        gallery.addView(button("Fotos hinzufügen") {
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                    )
+                },
+                PICK_PHOTOS,
+            )
+        })
+        photoGrid = GridLayout(this).apply {
+            columnCount = 3
+            useDefaultMargins = true
+            contentDescription = "Bilderraster"
+            addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if (right - left > 0 && right - left != oldRight - oldLeft) {
+                    post { if (!isDestroyed) renderPhotos(displayedPhotos) }
+                }
+            }
+        }
+        gallery.addView(photoGrid, LinearLayout.LayoutParams(-1, -2))
+
+        clusters.addView(TextView(this).apply {
+            text = "Ähnliche Bilder entdecken"
+            textSize = 22f
+            setTextColor(0xff172c36.toInt())
+        })
+        clusters.addView(TextView(this).apply {
+            text = "Fotoatlas gruppiert ähnliche Bilder auf diesem Gerät. Dafür benötigst du ein geprüftes Modell und aktualisierte Bilder."
+            textSize = 16f
+        })
+        clusters.addView(button("Cluster öffnen") { showClusters() })
+        clusters.addView(button("Modell einrichten") { showModelSetup() })
+
+        search.addView(TextView(this).apply {
+            text = "Bilder suchen"
+            textSize = 22f
+            setTextColor(0xff172c36.toInt())
+        })
+        search.addView(TextView(this).apply {
+            text = "Beschreibe, was du suchst. Die Suche läuft auf diesem Gerät und benötigt ein geprüftes Modell."
+            textSize = 16f
+        })
+        semanticInput = EditText(this).apply {
+            hint = "Zum Beispiel: Strand am Meer"
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            contentDescription = "Bildbeschreibung suchen"
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                    semanticSearch()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        search.addView(semanticInput)
+        search.addView(button("Bilder suchen") { semanticSearch() })
+        search.addView(button("Modell einrichten") { showModelSetup() })
+        search.addView(TextView(this).apply {
+            text = "Optional: nach Dateiname oder Änderungsjahr filtern"
+            textSize = 16f
+            setPadding(0, dp(16), 0, 0)
+        })
+        searchInput = EditText(this).apply {
+            hint = "Dateiname"
+            setSingleLine(true)
+            contentDescription = "Nach Dateiname filtern"
+        }
+        search.addView(searchInput)
+        yearInput = EditText(this).apply {
+            hint = "Änderungsjahr, z. B. 2024"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            contentDescription = "Nach Änderungsjahr filtern; kein Aufnahmedatum"
+        }
+        search.addView(yearInput)
+        search.addView(TextView(this).apply {
+            text = "Das Änderungsjahr stammt vom Anbieter und ist nicht unbedingt das Aufnahmedatum."
+            textSize = 14f
+        })
+        search.addView(button("Filter auf Bilder anwenden") {
+            refreshPhotos()
+            selectSection(0)
+        })
+
+        settings.addView(TextView(this).apply {
+            text = "Quellen und Einstellungen"
+            textSize = 22f
+            setTextColor(0xff172c36.toInt())
+        })
+        settings.addView(TextView(this).apply {
+            text = "Ordner und Netzwerkquellen werden nur gelesen. Originale bleiben unverändert."
+            textSize = 16f
+        })
+        settings.addView(button("Ordner hinzufügen") {
                 startActivityForResult(
                     Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -165,8 +330,8 @@ class MainActivity : Activity() {
                     ),
                     PICK_FOLDER,
                 )
-            }, weighted())
-            addView(button("Netzwerk/NAS-Anbieter") {
+            })
+        settings.addView(button("Netzwerk-Anbieter hinzufügen") {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("Android-Dokumentanbieter")
                     .setMessage("Wählen Sie einen zuvor eingerichteten Netzwerk-/NAS-Anbieter. Android oder der Anbieter verwaltet Verbindung und Anmeldung; Fotoatlas erhält nur den ausgewählten Lesezugriff. Offline-Verfügbarkeit wird nicht garantiert.")
@@ -181,126 +346,56 @@ class MainActivity : Activity() {
                     }
                     .setNegativeButton("Abbrechen", null)
                     .show()
-            }, weighted())
-            addView(button("SMB2/3-Freigabe") {
+            })
+        settings.addView(button("NAS-Freigabe hinzufügen") {
                 promptSmbSource()
-            }, weighted())
-            addView(button("Fotos auswählen") {
-                startActivityForResult(
-                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "image/*"
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                        addFlags(
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
-                        )
-                    },
-                    PICK_PHOTOS,
-                )
-            }, weighted())
+            })
+        settings.addView(TextView(this).apply {
+            text = "Meine Quellen"
+            textSize = 18f
+            setPadding(0, dp(12), 0, dp(4))
         })
-        indexButton = button("Indexieren") {
-            if (scanning.get()) requestStop() else indexSources()
-        }
-        page.addView(indexButton)
-        page.addView(button("Offline-Modellpaket auswählen") {
-            startActivityForResult(
-                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "application/zip"
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                },
-                PICK_MODEL,
-            )
-        })
+        sourceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        settings.addView(sourceList)
         modelStatus = TextView(this).apply {
             text = "Kein Modell aktiviert"
             textSize = 14f
             contentDescription = text
         }
-        page.addView(modelStatus)
-        page.addView(TextView(this).apply {
-            text = "SAF-Anbieter können Netzwerkzugriff nutzen. Fotoatlas lädt keine Modelle selbst herunter. Paketdetails und ein unabhängig verifizierter ZIP-SHA-256 werden vor dem Import angezeigt."
-            textSize = 12f
-        })
-        status = TextView(this).apply {
-            text = "Wählen Sie Fotos oder einen Ordner. Es wird kein Speicherzugriff für das gesamte Gerät angefordert."
-            textSize = 14f
-            setPadding(0, dp(8), 0, dp(8))
-            contentDescription = text
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        page.addView(status)
-        page.addView(TextView(this).apply {
-            text = "Quellen"
-            textSize = 20f
-            setTextColor(0xff172c36.toInt())
-            setPadding(0, dp(8), 0, dp(4))
-        })
-        sourceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        page.addView(sourceList)
-
-        page.addView(TextView(this).apply {
-            text = "Ausgewählte Bilder"
-            textSize = 20f
-            setTextColor(0xff172c36.toInt())
-            setPadding(0, dp(12), 0, dp(4))
-        })
-        page.addView(TextView(this).apply { text = "Dateinamefilter" })
-        searchInput = EditText(this).apply {
-            hint = "Dateiname suchen"
-            setSingleLine(true)
-            contentDescription = "Nach Dateiname filtern"
-        }
-        page.addView(searchInput)
-        page.addView(TextView(this).apply { text = "Semantische Suche" })
-        semanticInput = EditText(this).apply {
-            hint = "Semantische Suche (benötigt Modell + Index)"
-            setSingleLine(true)
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
-            contentDescription = "Semantische Suche mit lokalem Modell"
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
-                    semanticSearch()
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        page.addView(semanticInput)
-        page.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(button("Semantisch suchen") { semanticSearch() }, weighted())
-            addView(button("Cluster") { showClusters() }, weighted())
-        })
-        page.addView(button("Dateiname/Datumfilter") {
-            semanticInput.setText("")
-            refreshPhotos()
-        })
-        page.addView(TextView(this).apply { text = "Änderungsjahr" })
-        yearInput = EditText(this).apply {
-            hint = "Jahr, z. B. 2024"
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            contentDescription = "Nach Änderungsjahr filtern; kein Aufnahmedatum"
-        }
-        page.addView(yearInput)
-        page.addView(button("Filter anwenden") { refreshPhotos() })
-        page.addView(TextView(this).apply {
-            text = "Das Jahr basiert auf dem Änderungsdatum des Anbieters, nicht auf dem EXIF-Aufnahmedatum."
-            textSize = 12f
-            setPadding(0, dp(2), 0, dp(8))
-        })
-        photoGrid = GridLayout(this).apply {
-            columnCount = 3
-            useDefaultMargins = true
-            contentDescription = "Bilderraster"
-        }
-        page.addView(photoGrid, LinearLayout.LayoutParams(-1, -2))
+        settings.addView(modelStatus)
+        settings.addView(button("Modell einrichten") { showModelSetup() })
         rootScroll.addView(page)
         return rootScroll
+    }
+
+    private fun selectSection(section: Int) {
+        currentSection = section.coerceIn(0, sections.lastIndex)
+        sections.forEachIndexed { index, view -> view.visibility = if (index == currentSection) View.VISIBLE else View.GONE }
+        screenScroll.post { screenScroll.scrollTo(0, 0) }
+        navigation.forEachIndexed { index, button ->
+            button.isSelected = index == currentSection
+            button.setTextColor(if (button.isSelected) Color.WHITE else 0xff172c36.toInt())
+            button.background = roundedBackground(if (button.isSelected) 0xff285ba8.toInt() else 0xffe3e8f1.toInt())
+            button.contentDescription = if (index == currentSection) "${button.text}, ausgewählt" else button.text
+        }
+    }
+
+    private fun showModelSetup() {
+        AlertDialog.Builder(this)
+            .setTitle("Modell für Suche und Cluster")
+            .setMessage("${modelStatus.text}\n\nFür diese Funktionen brauchst du ein vertrauenswürdiges Modellpaket auf deinem Gerät. Fotoatlas lädt nichts automatisch herunter. Beim Import prüfst du die Paketdetails und den unabhängig erhaltenen SHA-256-Wert. Aktualisiere danach deine Bilder.")
+            .setNegativeButton("Später", null)
+            .setPositiveButton("Paket auswählen") { _, _ ->
+                startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "application/zip"
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    },
+                    PICK_MODEL,
+                )
+            }
+            .show()
     }
 
     private fun reconcilePersistedGrants() {
@@ -459,14 +554,17 @@ class MainActivity : Activity() {
         status.text = if (providerMayBeRemote) {
             "Android-Dokumentanbieter hinzugefügt. Er kann Netzwerkzugriff benötigen; Fotoatlas garantiert keinen Offlinezugriff."
         } else {
-            "SAF-Auswahl hinzugefügt. Der Speicherort wird nicht verifiziert; Indexierung startet erst nach Ihrer Auswahl."
+            "Auswahl hinzugefügt. Tippe auf „Bilder aktualisieren“, um die Bilder einzulesen."
         }
+
         status.contentDescription = status.text
     }
 
     private fun refreshSources() {
         sourceList.removeAllViews()
-        catalog.sources().forEach { source ->
+        val sources = catalog.sources()
+        indexButton.visibility = if (sources.isEmpty() && !scanning.get()) View.GONE else View.VISIBLE
+        sources.forEach { source ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -713,10 +811,12 @@ class MainActivity : Activity() {
         if (!yearIsValid) return
         if (query.isEmpty()) {
             status.text = "Geben Sie einen Suchtext ein."
+            status.contentDescription = status.text
             return
         }
         if (scanning.get()) {
             status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
+            status.contentDescription = status.text
             return
         }
         status.text = "Semantische Suche läuft lokal …"
@@ -748,6 +848,7 @@ class MainActivity : Activity() {
                 search.fold(
                     { photos ->
                         renderPhotos(photos)
+                        selectSection(0)
                         status.text = "Semantische Suche: ${photos.size} lokal gespeicherte Treffer."
                     },
                     { error ->
@@ -765,6 +866,7 @@ class MainActivity : Activity() {
         if (!yearIsValid) return
         if (scanning.get()) {
             status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
+            status.contentDescription = status.text
             return
         }
         status.text = "Cluster werden lokal berechnet …"
@@ -1178,7 +1280,7 @@ class MainActivity : Activity() {
             stopped.set(false)
             scanCancellation = cancellation
         }
-        indexButton.text = "Index stoppen"
+        indexButton.text = "Aktualisierung stoppen"
         status.text = "Indexierung läuft …"
         status.contentDescription = status.text
         worker.execute {
@@ -1383,7 +1485,7 @@ class MainActivity : Activity() {
                         else -> "Fertig · indexiert: $indexed · unverändert: $skipped · entfernt: $removed · Embedding-Fehler: $embeddingFailed."
                     }
                     status.contentDescription = status.text
-                    indexButton.text = "Indexieren"
+                    indexButton.text = "Bilder aktualisieren"
                     refreshSources()
                     refreshPhotos()
                     refreshModelStatus()
@@ -1531,15 +1633,18 @@ class MainActivity : Activity() {
 
     private fun renderPhotos(photos: List<PhotoRecord>) {
         if (!::photoGrid.isInitialized) return
-        val availableWidth = (resources.displayMetrics.widthPixels - dp(40)).coerceAtLeast(dp(48))
-        val columns = (availableWidth / dp(112)).coerceIn(1, 3)
+        displayedPhotos = photos
+        val availableWidth = photoGrid.width
+        if (availableWidth <= 0) return
+        val columns = photoGridColumns(availableWidth, dp(112))
         val cellSize = minOf(dp(140), (availableWidth / columns - dp(12)).coerceAtLeast(dp(48)))
-        photoGrid.columnCount = columns
         photoGrid.removeAllViews()
+        photoGrid.columnCount = columns
         photos.forEach { photo ->
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
+                background = roundedBackground(Color.WHITE)
                 contentDescription = photo.name
                 isClickable = true
                 isFocusable = true
@@ -1570,8 +1675,11 @@ class MainActivity : Activity() {
         }
         if (photos.isEmpty()) {
             photoGrid.addView(TextView(this).apply {
-                text = "Keine passenden Bilder. Wählen Sie Fotos oder indexieren Sie eine Quelle."
+                text = "Noch keine Bilder hier. Füge Fotos hinzu oder aktualisiere eine ausgewählte Quelle."
                 contentDescription = text
+            }, GridLayout.LayoutParams().apply {
+                width = (availableWidth - dp(16)).coerceAtLeast(0)
+                columnSpec = GridLayout.spec(0, columns)
             })
         }
     }
@@ -1669,6 +1777,11 @@ class MainActivity : Activity() {
         setOnClickListener { action() }
     }
 
+    private fun roundedBackground(color: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(8).toFloat()
+    }
+
     private fun weighted() = LinearLayout.LayoutParams(0, -2, 1f)
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -1688,3 +1801,13 @@ class MainActivity : Activity() {
         @Volatile private var processCacheCleanupDone = false
     }
 }
+
+internal fun shouldIndexFirstPhotoSelection(
+    hadSources: Boolean,
+    selectedCount: Int,
+    savedSourceCount: Int,
+    scanning: Boolean,
+): Boolean = !hadSources && selectedCount > 0 && savedSourceCount > 0 && !scanning
+
+internal fun photoGridColumns(availableWidth: Int, minimumCellWidth: Int): Int =
+    (availableWidth / minimumCellWidth).coerceIn(1, 3)
