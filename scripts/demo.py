@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import tempfile
 import threading
 import webbrowser
@@ -15,14 +16,25 @@ from visual_atlas.api import create_app
 from visual_atlas.app import AppContext
 from visual_atlas.config import ConfigStore
 from visual_atlas.embeddings.base import ImageEmbedder, ModelInfo, l2_normalize
+from visual_atlas.semantic_labels import CANDIDATES, PROMPT_TEMPLATES
 
 MODEL_ID = "open_clip:demo:synthetic-fixture"
 MODEL_VERSION = "synthetic-1"
-DIMENSIONS = 6
+_CANDIDATE_PROMPTS = tuple(
+    template.format(topic=topic)
+    for _, topic, _ in CANDIDATES
+    for template in PROMPT_TEMPLATES
+)
+DIMENSIONS = 3 + len(_CANDIDATE_PROMPTS)
 CATEGORIES = ("forest", "ocean", "city")
 SAMPLES_PER_CATEGORY = 6
 
-_TEXT_TERMS = {
+_CATEGORY_TOPICS = {
+    "forest": "nature, mountains, forests, or landscapes",
+    "ocean": "the sea, beaches, or coastal scenery",
+    "city": "buildings, architecture, or house exteriors",
+}
+_SEARCH_TERMS = {
     "forest": ("forest", "forests", "tree", "nature", "mountain", "landscape",
                "wald", "natur"),
     "ocean": ("ocean", "sea", "beach", "coastal", "water", "boat", "meer", "strand"),
@@ -45,15 +57,21 @@ class SyntheticFixtureEmbedder(ImageEmbedder):
         vectors = np.zeros((len(texts), DIMENSIONS), dtype=np.float32)
         for index, text in enumerate(texts):
             normalized = text.casefold()
-            category = next(
-                (name for name, terms in _TEXT_TERMS.items()
-                 if any(term in normalized for term in terms)),
-                None,
-            )
-            if category is None:
-                vectors[index, 3] = 1
-            else:
+            category = next((name for name, topic in _CATEGORY_TOPICS.items()
+                             if topic in normalized), None)
+            if category is None and text not in _CANDIDATE_PROMPTS:
+                category = next(
+                    (name for name, terms in _SEARCH_TERMS.items()
+                     if any(term in normalized for term in terms)),
+                    None,
+                )
+            if category is not None:
                 vectors[index, CATEGORIES.index(category)] = 1
+            else:
+                prompt_index = (_CANDIDATE_PROMPTS.index(text) if text in _CANDIDATE_PROMPTS
+                                else int(hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8], 16)
+                                % len(_CANDIDATE_PROMPTS))
+                vectors[index, 3 + prompt_index] = 1
         return l2_normalize(vectors)
 
 

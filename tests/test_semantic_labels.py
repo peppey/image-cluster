@@ -1,7 +1,10 @@
 import numpy as np
+import pytest
 
 from visual_atlas.embeddings.base import ImageEmbedder, ModelInfo, l2_normalize
-from visual_atlas.semantic_labels import CANDIDATES, cached_labels_are_current, label_clusters
+from visual_atlas.semantic_labels import (
+    CANDIDATES, COMPATIBLE_PAIRS, cached_labels_are_current, label_clusters,
+)
 
 
 class SyntheticTextEmbedder(ImageEmbedder):
@@ -35,6 +38,29 @@ def candidate_vector(name):
     vector = np.zeros(len(CANDIDATES), dtype=np.float32)
     vector[index] = 1
     return vector
+
+
+def legacy_v1_label(vectors):
+    """Reproduce the prior mean-score and winner-share rules for synthetic comparison."""
+    candidates = np.eye(len(CANDIDATES), dtype=np.float32)
+    images = l2_normalize(np.asarray(vectors, dtype=np.float32))
+    similarities = images @ candidates.T
+    scores = similarities.mean(axis=0)
+    winners = np.argmax(similarities, axis=1)
+    winner_counts = np.bincount(winners, minlength=len(CANDIDATES))
+    order = np.argsort(-scores, kind="stable")
+    best, second = int(order[0]), int(order[1])
+    best_share = winner_counts[best] / len(images)
+    if scores[best] < 0.20 or best_share < 0.45:
+        return "Cluster 1"
+    if scores[second] >= 0.20 and scores[best] - scores[second] < 0.025:
+        second_share = winner_counts[second] / len(images)
+        pair = frozenset((CANDIDATES[best][0], CANDIDATES[second][0]))
+        if pair in COMPATIBLE_PAIRS and min(best_share, second_share) >= 0.25:
+            return COMPATIBLE_PAIRS[pair]
+        if best_share < 0.65:
+            return "Verschiedene Motive"
+    return CANDIDATES[best][0]
 
 
 def label_for(vectors, embedder=None, cache_dir=None, model_version="fixture-v1"):
@@ -102,8 +128,131 @@ def test_text_embeddings_are_cached_by_model_and_vocabulary_version(tmp_path, mo
     label_for(vectors, changed_model_embedder, tmp_path, model_version="fixture-v2")
     assert changed_model_embedder.calls > 0
 
-    monkeypatch.setattr(labels, "VOCABULARY_VERSION", "2")
+    monkeypatch.setattr(labels, "VOCABULARY_VERSION", "next")
     assert not cached_labels_are_current([cluster], True)
     changed_vocabulary_embedder = SyntheticTextEmbedder()
     label_for(vectors, changed_vocabulary_embedder, tmp_path, model_version="fixture-v2")
     assert changed_vocabulary_embedder.calls > 0
+
+
+@pytest.mark.parametrize("name", [
+    "Wildtiere", "Vögel", "Spielzeug", "Gärten und Parks", "Sonnenuntergänge",
+    "Spielplätze", "Camping", "Schilder", "Märkte", "Feuerwerk",
+])
+def test_new_everyday_categories_have_clear_synthetic_examples(name):
+    vector = candidate_vector(name)
+    cluster, _ = label_for(np.tile(vector, (4, 1)))
+    assert cluster["name"] == name
+
+
+def test_near_ties_and_insufficient_member_evidence_do_not_force_a_label():
+    food = candidate_vector("Essen")
+    documents = candidate_vector("Dokumente")
+    near_tie = food + 0.99 * documents
+    exact_tie = food + documents
+    for vectors in ([near_tie], [near_tie] * 4, [exact_tie] * 4,
+                    [food, food, near_tie], [food, food, np.zeros_like(food)]):
+        cluster, _ = label_for(vectors)
+        assert cluster["name"] == "Cluster 1"
+
+    singleton, _ = label_for([food])
+    assert singleton["name"] == "Essen"
+    mostly_clear, _ = label_for([food] * 7 + [np.zeros_like(food)] * 3)
+    assert mostly_clear["name"] == "Essen"
+
+
+def test_overlapping_candidate_vectors_still_require_discriminating_evidence():
+    class OverlappingTextEmbedder(SyntheticTextEmbedder):
+        def embed_texts(self, texts):
+            vectors = super().embed_texts(texts)
+            return l2_normalize(np.column_stack((vectors, np.ones(len(texts)))))
+
+    camping = np.append(candidate_vector("Camping"), 1)
+    signs = np.append(candidate_vector("Schilder"), 1)
+    cluster, _ = label_for([camping] * 4, OverlappingTextEmbedder())
+    ambiguous, _ = label_for([camping + signs] * 4, OverlappingTextEmbedder())
+    assert cluster["name"] == "Camping"
+    assert ambiguous["name"] == "Cluster 1"
+
+
+def test_member_disagreement_requires_supported_mixed_or_combined_names():
+    food = candidate_vector("Essen")
+    cake = candidate_vector("Kuchen und Backen")
+    documents = candidate_vector("Dokumente")
+    compatible, _ = label_for([food] * 3 + [cake])
+    unrelated, _ = label_for([food] * 3 + [documents])
+    assert compatible["name"] == "Essen und Kuchen"
+    assert unrelated["name"] == "Verschiedene Motive"
+    reversed_cluster, _ = label_for([documents] + [food] * 3)
+    assert unrelated["name"] == reversed_cluster["name"]
+
+
+def test_invalid_or_missing_members_and_wrong_dimensions_are_conservative():
+    food = candidate_vector("Essen")
+    for invalid in (np.full_like(food, np.nan), np.full_like(food, np.inf),
+                    np.full_like(food, 1e-14)):
+        cluster, _ = label_for([food, invalid])
+        assert cluster["name"] == "Cluster 1"
+
+    cluster, _ = label_for(np.ones((2, len(CANDIDATES) + 1)))
+    assert cluster["name"] == "Cluster 1"
+
+    cluster = {"member_ids": [1, 2]}
+    label_clusters([cluster], np.array([1]), np.array([food]), "fixture", "1",
+                   SyntheticTextEmbedder())
+    assert cluster["name"] == "Cluster 1"
+
+
+def test_invalid_text_vectors_use_unavailable_fallback():
+    class InvalidTextEmbedder(SyntheticTextEmbedder):
+        def __init__(self, value):
+            super().__init__()
+            self.value = value
+
+        def embed_texts(self, texts):
+            return np.full((len(texts), len(CANDIDATES)), self.value, dtype=np.float32)
+
+    for value in (np.nan, 0):
+        cluster, success = label_for([candidate_vector("Essen")], InvalidTextEmbedder(value))
+        assert not success
+        assert cluster["name"] == "Cluster 1"
+        assert cluster["label_status"] == "unavailable"
+
+
+def test_label_version_invalidates_cached_labels(monkeypatch):
+    import visual_atlas.semantic_labels as labels
+
+    cluster, _ = label_for([candidate_vector("Essen")])
+    assert cached_labels_are_current([cluster], True)
+    monkeypatch.setattr(labels, "LABEL_VERSION", "next")
+    assert not cached_labels_are_current([cluster], True)
+
+
+def test_v2_improves_balanced_synthetic_coverage_without_false_confident_labels():
+    food = candidate_vector("Essen")
+    cases = [
+        ([candidate_vector(name)] * 4, name, True)
+        for name in ("Familienfeiern", "Essen", "Natur und Landschaften",
+                     "Dokumente", "Wildtiere", "Gebäude")
+    ]
+    cases.extend([
+        ([food] * 3 + [candidate_vector("Kuchen und Backen")], "Essen und Kuchen", True),
+        ([food] * 3 + [candidate_vector("Dokumente")], "Verschiedene Motive", True),
+        ([food + candidate_vector("Dokumente")] * 4, "Cluster 1", False),
+    ])
+
+    prior_correct = current_correct = 0
+    prior_false_confident = current_false_confident = 0
+    candidate_names = {name for name, _, _ in CANDIDATES}
+    for vectors, expected, informative in cases:
+        prior = legacy_v1_label(vectors)
+        current, _ = label_for(vectors)
+        if informative:
+            prior_correct += prior == expected
+            current_correct += current["name"] == expected
+        expects_non_single = expected not in candidate_names
+        prior_false_confident += expects_non_single and prior in candidate_names
+        current_false_confident += expects_non_single and current["name"] in candidate_names
+
+    assert (prior_correct, current_correct) == (6, 8)
+    assert (prior_false_confident, current_false_confident) == (3, 0)
