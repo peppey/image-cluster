@@ -124,7 +124,8 @@ def test_near_ties_and_insufficient_member_evidence_do_not_force_a_label():
     food = candidate_vector("Essen")
     documents = candidate_vector("Dokumente")
     near_tie = food + 0.99 * documents
-    for vectors in ([near_tie], [near_tie] * 4,
+    exact_tie = food + documents
+    for vectors in ([near_tie], [near_tie] * 4, [exact_tie] * 4,
                     [food, food, near_tie], [food, food, np.zeros_like(food)]):
         cluster, _ = label_for(vectors)
         assert cluster["name"] == "Cluster 1"
@@ -133,6 +134,20 @@ def test_near_ties_and_insufficient_member_evidence_do_not_force_a_label():
     assert singleton["name"] == "Essen"
     mostly_clear, _ = label_for([food] * 7 + [np.zeros_like(food)] * 3)
     assert mostly_clear["name"] == "Essen"
+
+
+def test_overlapping_candidate_vectors_still_require_discriminating_evidence():
+    class OverlappingTextEmbedder(SyntheticTextEmbedder):
+        def embed_texts(self, texts):
+            vectors = super().embed_texts(texts)
+            return l2_normalize(np.column_stack((vectors, np.ones(len(texts)))))
+
+    camping = np.append(candidate_vector("Camping"), 1)
+    signs = np.append(candidate_vector("Schilder"), 1)
+    cluster, _ = label_for([camping] * 4, OverlappingTextEmbedder())
+    ambiguous, _ = label_for([camping + signs] * 4, OverlappingTextEmbedder())
+    assert cluster["name"] == "Camping"
+    assert ambiguous["name"] == "Cluster 1"
 
 
 def test_member_disagreement_requires_supported_mixed_or_combined_names():
@@ -165,13 +180,18 @@ def test_invalid_or_missing_members_and_wrong_dimensions_are_conservative():
 
 def test_invalid_text_vectors_use_unavailable_fallback():
     class InvalidTextEmbedder(SyntheticTextEmbedder):
-        def embed_texts(self, texts):
-            return np.full((len(texts), len(CANDIDATES)), np.nan, dtype=np.float32)
+        def __init__(self, value):
+            super().__init__()
+            self.value = value
 
-    cluster, success = label_for([candidate_vector("Essen")], InvalidTextEmbedder())
-    assert not success
-    assert cluster["name"] == "Cluster 1"
-    assert cluster["label_status"] == "unavailable"
+        def embed_texts(self, texts):
+            return np.full((len(texts), len(CANDIDATES)), self.value, dtype=np.float32)
+
+    for value in (np.nan, 0):
+        cluster, success = label_for([candidate_vector("Essen")], InvalidTextEmbedder(value))
+        assert not success
+        assert cluster["name"] == "Cluster 1"
+        assert cluster["label_status"] == "unavailable"
 
 
 def test_label_version_invalidates_cached_labels(monkeypatch):
