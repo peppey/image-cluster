@@ -143,9 +143,14 @@ Cluster browsing is an explicitly heuristic connected-component grouping of
 cosine-similar image vectors, limited to the first 400 matching catalog images.
 The Android UI shows a native two-dimensional landscape of deterministic,
 non-overlapping organic islands, with cluster count labels and tap-to-gallery
-drilldown. Island positions are a navigation layout, not another similarity
-projection; membership and grouping thresholds still come only from the
-existing local profile vectors and connected-component algorithm. A labeled
+drilldown. Island positions use a deterministic two-dimensional projection of
+the existing normalized cluster-center vectors, so cosine-similar cluster
+centers tend to be closer; positions are approximate navigation coordinates,
+not a desktop similarity projection or a similarity score. Collision-safe
+packing and a regular-grid fallback keep islands separated for invalid,
+degenerate, identical, or dense center data. Membership and grouping thresholds
+still come only from the existing local profile vectors and connected-component
+algorithm. A labeled
 group list remains available and is the default when Android touch exploration
 (screen reader) is active. Single/unclustered vectors remain accessible from a
 separate gallery action. Empty groups and a missing active model have distinct

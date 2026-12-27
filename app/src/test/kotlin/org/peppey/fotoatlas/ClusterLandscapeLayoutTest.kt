@@ -102,6 +102,106 @@ class ClusterLandscapeLayoutTest {
         assertEquals(1, ClusterLandscapeLayout.layout(clusters, 360f, 320f).size)
     }
 
+    @Test
+    fun cosineNeighborsProjectCloserAndInvalidCentersUseGridFallback() {
+        val leftNear = cluster("left-near", 3).copy(center = floatArrayOf(1f, 0f))
+        val leftMid = cluster("left-mid", 3).copy(center = floatArrayOf(0.99f, 0.1f))
+        val rightNear = cluster("right-near", 3).copy(center = floatArrayOf(-1f, 0f))
+        val rightMid = cluster("right-mid", 3).copy(center = floatArrayOf(-0.99f, 0.1f))
+        val layout = ClusterLandscapeLayout.layout(
+            listOf(leftNear, rightMid, leftMid, rightNear),
+            600f,
+            360f,
+            112f,
+        )
+
+        fun distance(leftIndex: Int, rightIndex: Int): Float {
+            val a = layout.first { it.clusterIndex == leftIndex }
+            val b = layout.first { it.clusterIndex == rightIndex }
+            return kotlin.math.hypot(a.centerX - b.centerX, a.centerY - b.centerY)
+        }
+        val leftDistance = distance(0, 2)
+        val crossDistance = distance(0, 3)
+        assertTrue("cosine-near islands should be closer than dissimilar islands",
+            leftDistance < crossDistance)
+        assertTrue(layout.all { it.centerX.isFinite() && it.centerY.isFinite() && it.radius.isFinite() })
+
+        val reversed = ClusterLandscapeLayout.layout(
+            listOf(rightNear, leftMid, rightMid, leftNear),
+            600f,
+            360f,
+            112f,
+        )
+        assertEquals(layout.map(ClusterIsland::stableKey), reversed.map(ClusterIsland::stableKey))
+        assertEquals(layout.map(ClusterIsland::centerX), reversed.map(ClusterIsland::centerX))
+        assertEquals(layout.map(ClusterIsland::centerY), reversed.map(ClusterIsland::centerY))
+
+        val invalid = cluster("invalid", 2).copy(center = floatArrayOf(Float.NaN, 0f))
+        val zero = cluster("zero", 2).copy(center = floatArrayOf(0f, 0f))
+        val fallback = ClusterLandscapeLayout.layout(
+            listOf(invalid, zero, cluster("same-a", 2), cluster("same-b", 2)),
+            480f,
+            360f,
+        )
+        assertEquals(4, fallback.size)
+        assertTrue(fallback.all { it.centerX.isFinite() && it.centerY.isFinite() })
+        fallback.indices.forEach { left ->
+            for (right in left + 1 until fallback.size) {
+                val a = fallback[left]
+                val b = fallback[right]
+                assertTrue(kotlin.math.hypot(a.centerX - b.centerX, a.centerY - b.centerY) >
+                    a.radius + b.radius)
+            }
+        }
+    }
+
+    @Test
+    fun identicalAndDenseDegenerateLayoutsRemainFiniteAndNonOverlapping() {
+        val identical = (0 until 25).map {
+            cluster("identical-$it", (it % 5) + 2).copy(
+                center = floatArrayOf(1f, 0f),
+            )
+        }
+        val layout = ClusterLandscapeLayout.layout(identical, 480f, 1200f)
+        assertEquals(25, layout.size)
+        assertTrue(layout.all { it.centerX.isFinite() && it.centerY.isFinite() && it.radius > 0f })
+        layout.indices.forEach { left ->
+            for (right in left + 1 until layout.size) {
+                val a = layout[left]
+                val b = layout[right]
+                assertTrue(kotlin.math.hypot(a.centerX - b.centerX, a.centerY - b.centerY) >
+                    a.radius + b.radius)
+            }
+        }
+
+        val degenerate = listOf(
+            cluster("empty-center-a", 2).copy(center = floatArrayOf()),
+            cluster("empty-center-b", 2).copy(center = floatArrayOf()),
+        )
+        val degenerateLayout = ClusterLandscapeLayout.layout(degenerate, 320f, 240f)
+        assertEquals(2, degenerateLayout.size)
+    }
+
+    @Test
+    fun threeWayCosineLayoutDoesNotDependOnAllOnesPowerSeed() {
+        val clusters = listOf(
+            cluster("axis-a", 3).copy(center = floatArrayOf(1f, 0f)),
+            cluster("axis-b", 3).copy(center = floatArrayOf(-0.5f, 0.8660254f)),
+            cluster("axis-c", 3).copy(center = floatArrayOf(-0.5f, -0.8660254f)),
+        )
+        val layout = ClusterLandscapeLayout.layout(clusters, 480f, 360f)
+        assertEquals(3, layout.size)
+        assertTrue(layout.all { it.centerX.isFinite() && it.centerY.isFinite() })
+        layout.indices.forEach { left ->
+            for (right in left + 1 until layout.size) {
+                val a = layout[left]
+                val b = layout[right]
+                assertTrue(kotlin.math.hypot(a.centerX - b.centerX, a.centerY - b.centerY) >
+                    a.radius + b.radius)
+            }
+        }
+    }
+
     private fun cluster(prefix: String, count: Int) = PhotoCluster(
         id = prefix.hashCode(),
         members = (0 until count).map { PhotoVector("$prefix-$it", floatArrayOf(1f, 0f)) },
