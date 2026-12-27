@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import zipfile
 from pathlib import Path
 
@@ -101,6 +102,41 @@ def test_manifest_records_separate_android_profile_and_declared_provenance():
         ),
     )
     assert [candidate["id"] for candidate in ranked_ids] == ranking["expected_ids"]
+
+
+def test_synthetic_onnx_plumbing_reference():
+    fixture_path = (
+        Path(__file__).resolve().parent.parent
+        / "app/src/test/resources/android_clip_profile_v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))["synthetic_onnx_plumbing"]
+
+    def normalize(vector):
+        norm = math.sqrt(sum(value * value for value in vector))
+        return [value / norm for value in vector]
+
+    def compare(actual, expected):
+        errors = [abs(a - b) for a, b in zip(actual, expected, strict=True)]
+        cosine = sum(a * b for a, b in zip(actual, expected, strict=True)) / (
+            math.sqrt(sum(a * a for a in actual)) * math.sqrt(sum(b * b for b in expected))
+        )
+        assert max(errors) <= 1e-5
+        assert sum(errors) / len(errors) <= 1e-5
+        assert cosine >= 0.99999
+
+    # The test-only ONNX graphs average each constant image channel and slice
+    # the first three token IDs; neither graph is a CLIP model.
+    text = normalize(fixture["tokens"][:3])
+    compare(text, fixture["text_embedding"])
+    images = []
+    for image in fixture["images"]:
+        vector = normalize(image["channels"])
+        compare(vector, image["embedding"])
+        score = sum(a * b for a, b in zip(text, vector, strict=True))
+        images.append((image["id"], score))
+    ranked = [image_id for image_id, _ in sorted(images, key=lambda item: (-item[1], item[0]))]
+    assert ranked == fixture["expected_ids"]
+    assert ranked[:1] == fixture["expected_ids"][:1]
 
 
 @pytest.mark.parametrize(

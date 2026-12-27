@@ -248,7 +248,11 @@ internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseabl
 
     fun encodeText(text: String): FloatArray {
         require(text.isNotBlank())
-        val tokenIds = tokenizer.encode(text)
+        return encodeTextTokens(tokenizer.encode(text))
+    }
+
+    internal fun encodeTextTokens(tokenIds: LongArray): FloatArray {
+        require(tokenIds.size == model.manifest.contextLength)
         val input = ai.onnxruntime.OnnxTensor.createTensor(
             environment,
             java.nio.LongBuffer.wrap(tokenIds),

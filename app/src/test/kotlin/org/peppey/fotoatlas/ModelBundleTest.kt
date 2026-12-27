@@ -37,32 +37,45 @@ class ModelBundleTest {
             )
             assertEquals(active.manifest.profileHash, reimported.manifest.profileHash)
             OnnxClipEncoder(active).use { encoder ->
-                val textVector = encoder.encodeText("a")
-                val imageInput = FloatArray(3 * 32 * 32) { index ->
-                    when (index / (32 * 32)) {
-                        0 -> 0.2f
-                        1 -> 0.4f
-                        else -> 0.8f
+                val fixture = JSONObject(
+                    requireNotNull(javaClass.getResourceAsStream("/android_clip_profile_v1.json"))
+                        .bufferedReader().use { it.readText() },
+                ).getJSONObject("synthetic_onnx_plumbing")
+                val tokens = fixture.getJSONArray("tokens").let { values ->
+                    LongArray(values.length()) { values.getLong(it) }
+                }
+                val images = fixture.getJSONArray("images")
+                fun imageTensor(index: Int): FloatArray {
+                    val channels = images.getJSONObject(index).getJSONArray("channels")
+                    return FloatArray(3 * 32 * 32) { position ->
+                        channels.getDouble(position / (32 * 32)).toFloat()
                     }
                 }
-                val imageVector = encoder.encodeImageTensor(imageInput)
+                val textVector = encoder.encodeText("a")
+                assertArrayClose(fixture.getJSONArray("text_embedding"), encoder.encodeTextTokens(tokens))
+                assertArrayClose(fixture.getJSONArray("text_embedding"), textVector)
+                assertTrue(runCatching { encoder.encodeTextTokens(tokens.dropLast(1).toLongArray()) }.isFailure)
+                val imageVector = encoder.encodeImageTensor(imageTensor(0))
+                assertArrayClose(images.getJSONObject(0).getJSONArray("embedding"), imageVector)
                 assertEquals(3, textVector.size)
                 assertEquals(3, imageVector.size)
                 assertTrue(textVector.all(Float::isFinite))
                 assertTrue(imageVector.all(Float::isFinite))
                 assertTrue(kotlin.math.abs(imageVector.sumOf { it.toDouble() * it } - 1.0) < 0.00001)
-                val secondImage = encoder.encodeImageTensor(
-                    FloatArray(3 * 32 * 32) { index ->
-                        if (index / (32 * 32) == 0) 0.9f else 0.1f
-                    },
-                )
+                val secondImage = encoder.encodeImageTensor(imageTensor(1))
+                assertArrayClose(images.getJSONObject(1).getJSONArray("embedding"), secondImage)
+                assertTrue(runCatching { encoder.encodeImageTensor(FloatArray(1)) }.isFailure)
                 val ranked = VectorMath.search(
                     textVector,
                     listOf(PhotoVector("photo-a", imageVector), PhotoVector("photo-b", secondImage)),
                     setOf("photo-a", "photo-b"),
                     limit = 2,
                 )
-                assertEquals("photo-a", ranked.first().id)
+                assertEquals(
+                    (0 until fixture.getJSONArray("expected_ids").length())
+                        .map { fixture.getJSONArray("expected_ids").getString(it) },
+                    ranked.map { it.id },
+                )
                 assertTrue(ranked.first().score > ranked.last().score)
             }
         } finally {
@@ -185,6 +198,17 @@ class ModelBundleTest {
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun assertArrayClose(expected: JSONArray, actual: FloatArray) {
+        assertEquals(expected.length(), actual.size)
+        val reference = DoubleArray(expected.length()) { expected.getDouble(it) }
+        val maxError = actual.indices.maxOf { kotlin.math.abs(actual[it] - reference[it]) }
+        val dot = actual.indices.sumOf { actual[it] * reference[it] }
+        val actualNorm = kotlin.math.sqrt(actual.sumOf { it.toDouble() * it })
+        val referenceNorm = kotlin.math.sqrt(reference.sumOf { it * it })
+        assertTrue(maxError <= 0.00001)
+        assertTrue(dot / (actualNorm * referenceNorm) >= 0.99999)
+    }
 
     private fun newTempDirectory(): File =
         File(System.getProperty("java.io.tmpdir"), "fotoatlas-model-${System.nanoTime()}")

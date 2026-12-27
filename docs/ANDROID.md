@@ -116,15 +116,36 @@ The shared synthetic fixture at
 tokens, pixel normalization, and synthetic text/image embedding ranking in both
 the Python exporter tests and Android JVM tests. It is not a real-model
 embedding parity fixture: the desktop OpenCLIP transform/tokenizer and the
-Android profile are different. For a future optional real-checkpoint parity run, use only an
+Android profile are different. The fixture also specifies identical float32
+image tensors and int64 token IDs for the existing test-only ONNX graphs. The
+JVM test compares their normalized outputs and ranking with an independent
+Python arithmetic reference. The synthetic graphs average constant channels
+and slice token IDs; they are not CLIP. The fixture's maximum absolute error
+limit of `1e-5` and cosine minimum of `0.99999` are plumbing tolerances for
+these small float32 operations, not validated real-model thresholds. Full
+ranking and top-1 must agree for the deliberately separated scores. This
+does not test Android bitmap decoding, a device runtime, or end-to-end
+desktop/Android image and text parity.
+
+**Real checkpoint and device parity: NOT VERIFIED.** No canonical fingerprint
+of a verified checkpoint and complete desktop/Android execution contract has
+been established. In particular, a declared checkpoint hash or model ID is
+not independent proof of provenance or licensing. For a future optional
+real-checkpoint parity run, use only an
 independently licensed and verified local checkpoint, export with the exact
 pinned `android-export` dependencies, and feed the same generated non-private
 pixel tensor and text-token inputs to the pinned desktop PyTorch model and the
 imported Android ONNX model. Record the checkpoint/package digests, runtime
 versions, maximum embedding error, cosine similarity, and top-k ranking
 agreement; do not enable shared-cache reuse unless the complete profile and
-numerical/ranking parity are independently demonstrated. This protocol has
-not been run with real weights, and no production parity is claimed.
+numerical/ranking parity are independently demonstrated. The next actual test
+must also independently exercise the production image decoding/EXIF/RGB,
+resize/crop and normalization paths and text cleanup/Unicode/HTML/tokenization
+paths on generated edge cases, including invalid and context-boundary inputs.
+Capture the exact transforms, token IDs, tensor dtype and dimensions, runtime
+versions and execution settings alongside the independently verified
+checkpoint and tokenizer artifact digests. This protocol has not been run
+with real weights, and no production parity is claimed.
 
 The exported Android profile remains distinct from desktop OpenCLIP: Android's
 text cleanup, image decoding/resampling, and preprocessing have not passed
