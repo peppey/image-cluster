@@ -12,6 +12,7 @@ import android.graphics.Insets
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.drawable.GradientDrawable
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.CancellationSignal
@@ -57,6 +58,7 @@ class MainActivity : Activity() {
     private lateinit var searchInput: EditText
     private lateinit var semanticInput: EditText
     private lateinit var yearInput: EditText
+    private lateinit var screenScroll: ScrollView
     private lateinit var sections: List<View>
     private lateinit var navigation: List<Button>
     private var currentSection = 0
@@ -109,6 +111,11 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
     }
 
+    @Deprecated("Uses platform activity navigation.")
+    override fun onBackPressed() {
+        if (currentSection != 0) selectSection(0) else super.onBackPressed()
+    }
+
     override fun onDestroy() {
         requestStop()
         modelImportCancellation?.set(true)
@@ -150,10 +157,11 @@ class MainActivity : Activity() {
 
     private fun createScreen(): View {
         val rootScroll = ScrollView(this).apply { isFillViewport = true }
+        screenScroll = rootScroll
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(16))
-            setBackgroundColor(0xfff4f6f6.toInt())
+            setBackgroundColor(0xfff3f5f9.toInt())
         }
         val horizontalPadding = dp(20)
         val verticalPadding = dp(16)
@@ -356,8 +364,11 @@ class MainActivity : Activity() {
     private fun selectSection(section: Int) {
         currentSection = section.coerceIn(0, sections.lastIndex)
         sections.forEachIndexed { index, view -> view.visibility = if (index == currentSection) View.VISIBLE else View.GONE }
+        screenScroll.post { screenScroll.scrollTo(0, 0) }
         navigation.forEachIndexed { index, button ->
             button.isSelected = index == currentSection
+            button.setTextColor(if (button.isSelected) Color.WHITE else 0xff172c36.toInt())
+            button.background = roundedBackground(if (button.isSelected) 0xff285ba8.toInt() else 0xffe3e8f1.toInt())
             button.contentDescription = if (index == currentSection) "${button.text}, ausgewählt" else button.text
         }
     }
@@ -799,10 +810,12 @@ class MainActivity : Activity() {
         if (!yearIsValid) return
         if (query.isEmpty()) {
             status.text = "Geben Sie einen Suchtext ein."
+            status.contentDescription = status.text
             return
         }
         if (scanning.get()) {
             status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
+            status.contentDescription = status.text
             return
         }
         status.text = "Semantische Suche läuft lokal …"
@@ -852,6 +865,7 @@ class MainActivity : Activity() {
         if (!yearIsValid) return
         if (scanning.get()) {
             status.text = "Warten Sie, bis die Indexierung abgeschlossen ist."
+            status.contentDescription = status.text
             return
         }
         status.text = "Cluster werden lokal berechnet …"
@@ -1265,7 +1279,7 @@ class MainActivity : Activity() {
             stopped.set(false)
             scanCancellation = cancellation
         }
-        indexButton.text = "Index stoppen"
+        indexButton.text = "Aktualisierung stoppen"
         status.text = "Indexierung läuft …"
         status.contentDescription = status.text
         worker.execute {
@@ -1627,6 +1641,7 @@ class MainActivity : Activity() {
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
+                background = roundedBackground(Color.WHITE)
                 contentDescription = photo.name
                 isClickable = true
                 isFocusable = true
@@ -1787,6 +1802,11 @@ class MainActivity : Activity() {
         text = label
         minHeight = dp(48)
         setOnClickListener { action() }
+    }
+
+    private fun roundedBackground(color: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(8).toFloat()
     }
 
     private fun weighted() = LinearLayout.LayoutParams(0, -2, 1f)
