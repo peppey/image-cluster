@@ -678,6 +678,13 @@ class MainActivity : Activity() {
     private fun showModelImportConfirmation(preview: ModelBundlePreview) {
         pendingModelPreview = preview
         val manifest = preview.manifest
+        if (!BuildConfig.REAL_MODEL_PROVISIONING_ENABLED) {
+            pendingModelPreview = null
+            preview.close()
+            status.text = "Modell nicht freigegeben: Diese Build-Version hat keine reale Modellfreigabe."
+            status.contentDescription = status.text
+            return
+        }
         val approvedIdentity = runCatching { StandardOpenClipIdentity.requireApproved(manifest) }
         if (approvedIdentity.isFailure) {
             pendingModelPreview = null
@@ -764,6 +771,12 @@ class MainActivity : Activity() {
     }
 
     private fun importModelPreview(preview: ModelBundlePreview, expectedHash: String) {
+        if (!BuildConfig.REAL_MODEL_PROVISIONING_ENABLED) {
+            preview.close()
+            status.text = "Modell nicht freigegeben; kein aktives Modell wurde geändert."
+            status.contentDescription = status.text
+            return
+        }
         if (runCatching { StandardOpenClipIdentity.requireApproved(preview.manifest) }.isFailure) {
             preview.close()
             status.text = "Modell nicht freigegeben; kein aktives Modell wurde geändert."

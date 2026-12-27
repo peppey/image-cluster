@@ -40,9 +40,13 @@ internal object ModelProvisioningPolicy {
             current.profileIdentity != profileIdentity ||
             current.checkpointSha256 != checkpointSha256
         ) return ModelProvisioningDecision.REJECTED
-        if (syntheticFixture) return ModelProvisioningDecision.APPROVED_SYNTHETIC_TEST_ONLY
-        if (current.approvalKind == "release-authority-real-model") {
-            return ModelProvisioningDecision.APPROVED_REAL_MODEL
+        if (syntheticFixture) {
+            return if (current.authorityId == "fotoatlas-synthetic-test-authority" &&
+                current.approvalKind == "synthetic-test-only" &&
+                profileIdentity == "fotoatlas.synthetic.test.v1" &&
+                checkpointSha256 == "b".repeat(64)
+            ) ModelProvisioningDecision.APPROVED_SYNTHETIC_TEST_ONLY
+            else ModelProvisioningDecision.REJECTED
         }
         return ModelProvisioningDecision.REJECTED
     }

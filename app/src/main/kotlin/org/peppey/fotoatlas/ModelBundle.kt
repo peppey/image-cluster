@@ -485,7 +485,10 @@ internal class ModelBundleImporter(
         }?.forEach(File::delete)
     }
 
-    fun loadActiveModel(isCancelled: () -> Boolean = { false }): InstalledModel? {
+    fun loadActiveModel(
+        isCancelled: () -> Boolean = { false },
+        allowSyntheticTestProfiles: Boolean = false,
+    ): InstalledModel? {
         checkNotCancelled(isCancelled)
         val pointer = File(modelsDirectory, "active-model")
         if (!pointer.isFile) return null
@@ -495,6 +498,9 @@ internal class ModelBundleImporter(
         require(root.isDirectory)
         val manifest = ModelManifest.parse(File(root, "manifest.json").readBytes())
         require(manifest.profileHash == profileHash) { "Model profile identity does not match" }
+        if (!allowSyntheticTestProfiles || !BuildConfig.DEBUG) {
+            StandardOpenClipIdentity.requireApproved(manifest)
+        }
         manifest.digests.forEach { (name, expected) ->
             require(sha256(File(root, name)) == expected) { "Installed model artifact is damaged" }
         }
@@ -506,12 +512,16 @@ internal class ModelBundleImporter(
         input: InputStream,
         expectedArchiveSha256: String,
         isCancelled: () -> Boolean = { false },
-    ): InstalledModel = input.use { importVerified(it, expectedArchiveSha256, isCancelled) }
+        allowSyntheticTestProfiles: Boolean = false,
+    ): InstalledModel = input.use {
+        importVerified(it, expectedArchiveSha256, isCancelled, allowSyntheticTestProfiles)
+    }
 
     fun import(
         preview: ModelBundlePreview,
         expectedArchiveSha256: String,
         isCancelled: () -> Boolean = { false },
+        allowSyntheticTestProfiles: Boolean = false,
     ): InstalledModel = try {
         checkNotCancelled(isCancelled)
         require(preview.archive.parentFile?.canonicalFile == modelsDirectory.canonicalFile)
@@ -520,7 +530,13 @@ internal class ModelBundleImporter(
         try {
             val archive = File(staging, "bundle.zip")
             Files.move(preview.archive.toPath(), archive.toPath())
-            importArchive(archive, staging, expectedArchiveSha256, isCancelled)
+            importArchive(
+                archive,
+                staging,
+                expectedArchiveSha256,
+                isCancelled,
+                allowSyntheticTestProfiles,
+            )
         } finally {
             if (staging.exists()) staging.deleteRecursively()
         }
@@ -532,6 +548,7 @@ internal class ModelBundleImporter(
         input: InputStream,
         expectedArchiveSha256: String,
         isCancelled: () -> Boolean,
+        allowSyntheticTestProfiles: Boolean,
     ): InstalledModel {
         checkNotCancelled(isCancelled)
         require(expectedArchiveSha256.matches(Regex("[0-9a-fA-F]{64}"))) {
@@ -542,7 +559,13 @@ internal class ModelBundleImporter(
         try {
             val archive = File(staging, "bundle.zip")
             copyBounded(input, archive, MAX_ARCHIVE_BYTES, isCancelled)
-            return importArchive(archive, staging, expectedArchiveSha256, isCancelled)
+            return importArchive(
+                archive,
+                staging,
+                expectedArchiveSha256,
+                isCancelled,
+                allowSyntheticTestProfiles,
+            )
         } finally {
             if (staging.exists()) staging.deleteRecursively()
         }
@@ -553,6 +576,7 @@ internal class ModelBundleImporter(
         staging: File,
         expectedArchiveSha256: String,
         isCancelled: () -> Boolean,
+        allowSyntheticTestProfiles: Boolean,
     ): InstalledModel {
         checkNotCancelled(isCancelled)
         require(expectedArchiveSha256.matches(Regex("[0-9a-fA-F]{64}"))) {
@@ -564,6 +588,9 @@ internal class ModelBundleImporter(
         val entries = extract(archive, staging, isCancelled)
         val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
         val manifest = ModelManifest.parse(manifestFile.readBytes())
+        if (!allowSyntheticTestProfiles || !BuildConfig.DEBUG) {
+            StandardOpenClipIdentity.requireApproved(manifest)
+        }
         manifest.digests.forEach { (name, expected) ->
             val artifact = entries[name] ?: error("Bundle is missing $name")
             require(sha256(artifact, isCancelled) == expected) { "Artifact hash mismatch: $name" }

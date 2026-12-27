@@ -54,7 +54,11 @@ class AndroidParityExportTest {
             check(modelDirectory.mkdir())
             checkPrivateChild(scratchDirectory, modelDirectory)
             val installed = bundle.inputStream().use { input ->
-                ModelBundleImporter(modelDirectory).import(input, expectedBundleSha256)
+                ModelBundleImporter(modelDirectory).import(
+                    input,
+                    expectedBundleSha256,
+                    allowSyntheticTestProfiles = true,
+                )
             }
             val manifest = installed.manifest
             check(manifest.checkpointSha256 == expectedCheckpointSha256)

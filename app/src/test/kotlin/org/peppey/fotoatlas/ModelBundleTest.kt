@@ -42,15 +42,18 @@ class ModelBundleTest {
             assertEquals(expectedHash, preview.archiveSha256)
             assertEquals("synthetic plumbing fixture", preview.manifest.name)
             assertTrue(preview.manifest.sourceUrl.endsWith("/checkpoint"))
-            val imported = importer.import(preview, expectedHash)
+            val imported = importer.import(preview, expectedHash, allowSyntheticTestProfiles = true)
             assertTrue(!preview.archive.exists())
 
             assertTrue(File(modelDirectory, "active-model").isFile)
             assertEquals(imported.manifest.profileHash, File(modelDirectory, "active-model").readText())
-            val active = ModelBundleImporter(modelDirectory).loadActiveModel()!!
+            val active = ModelBundleImporter(modelDirectory).loadActiveModel(
+                allowSyntheticTestProfiles = true,
+            )!!
             val reimported = ModelBundleImporter(modelDirectory).import(
                 ByteArrayInputStream(archive),
                 expectedHash,
+                allowSyntheticTestProfiles = true,
             )
             assertEquals(active.manifest.profileHash, reimported.manifest.profileHash)
             OnnxClipEncoder(active).use { encoder ->
@@ -108,6 +111,7 @@ class ModelBundleTest {
             val active = ModelBundleImporter(modelDirectory).import(
                 ByteArrayInputStream(archive),
                 sha256(archive),
+                allowSyntheticTestProfiles = true,
             )
             val activePointer = File(modelDirectory, "active-model").readText()
             val preview = ModelBundleImporter(modelDirectory).inspect(ByteArrayInputStream(archive))

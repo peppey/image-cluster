@@ -124,8 +124,41 @@ class ModelProvisioningPolicyTest {
             syntheticFixture = true,
             realProvisioningEnabled = true,
         )
-        assertEquals(ModelProvisioningDecision.APPROVED_SYNTHETIC_TEST_ONLY, decision)
+        assertEquals(ModelProvisioningDecision.REJECTED, decision)
         assertTrue(decision != ModelProvisioningDecision.APPROVED_REAL_MODEL)
+    }
+
+    @Test
+    fun realApprovalRequiresReleaseAuthorityAndSyntheticAuthorityIsRejected() {
+        val real = ModelProvisioningApproval(
+            authorityId = "separate-release-authority",
+            approvalKind = "release-authority-real-model",
+            bundleSha256 = "d".repeat(64),
+            profileIdentity = "open_clip:ViT-B-32:laion2b_s34b_b79k",
+            checkpointSha256 = "ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6",
+        )
+        assertEquals(
+            ModelProvisioningDecision.REJECTED,
+            ModelProvisioningPolicy.evaluate(
+                real,
+                "d".repeat(64),
+                "open_clip:ViT-B-32:laion2b_s34b_b79k",
+                "ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6",
+                syntheticFixture = false,
+                realProvisioningEnabled = true,
+            ),
+        )
+        assertEquals(
+            ModelProvisioningDecision.REJECTED,
+            ModelProvisioningPolicy.evaluate(
+                testApproval(),
+                syntheticDigest,
+                "fotoatlas.synthetic.test.v1",
+                "b".repeat(64),
+                syntheticFixture = false,
+                realProvisioningEnabled = true,
+            ),
+        )
     }
 
     private fun testApproval() = ModelProvisioningApproval(
