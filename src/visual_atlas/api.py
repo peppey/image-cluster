@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Literal
 from urllib.parse import urlparse
 
+import numpy as np
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -27,6 +28,7 @@ from .app import AppContext
 from .auth import hash_password, verify_password
 from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
                          embedding_fingerprint, layout_embeddings)
+from .cluster_hierarchy import build_cluster_hierarchy
 from .embeddings import openclip
 from .embeddings.base import ImageEmbedder
 from .errors import AtlasError, ConflictError, NotFoundError
@@ -1030,7 +1032,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
         model_id = resolve_model_key(ctx.config.model)
         if not model_id.startswith("open_clip:"):
-            return {"semantic": False, "model_id": model_id, "clusters": [], "outliers": [],
+            return {"semantic": False, "model_id": model_id, "clusters": [], "metaclusters": [],
+                    "outliers": [],
                     "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
                     "core_count": 0, "cluster_total": 0, "next_offset": None,
                     "assignment_mode": assignment_mode,
@@ -1040,6 +1043,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         model = next((m for m in repo.list_models() if m["id"] == model_id), None)
         if not model or model["backend"] != "open_clip":
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
+                    "metaclusters": [],
                     "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
                     "core_count": 0, "cluster_total": 0, "next_offset": None,
                     "assignment_mode": assignment_mode,
@@ -1048,6 +1052,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         ids, matrix = repo.load_matrix(model_id)
         if not len(ids):
             return {"semantic": True, "model_id": model_id, "clusters": [], "outliers": [],
+                    "metaclusters": [],
                     "outlier_count": 0, "initial_outlier_count": 0, "assigned_count": 0,
                     "core_count": 0, "cluster_total": 0, "next_offset": None, "computed_at": None,
                     "assignment_mode": assignment_mode, "assignment_threshold": assignment_threshold}
@@ -1090,6 +1095,19 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             cluster["assigned_count"] = assigned_counts.get(cluster["id"], 0)
             cluster["core_count"] = cluster["count"] - cluster["assigned_count"]
         visible = [cluster for cluster in clusters if cluster["count"]]
+        image_positions = {int(image_id): index for index, image_id in enumerate(ids)}
+        core_vectors: dict[str, list[np.ndarray]] = {}
+        for cluster_id, image_id in repo.cluster_core_members(model_id):
+            position = image_positions.get(image_id)
+            if position is not None:
+                core_vectors.setdefault(cluster_id, []).append(matrix[position])
+        centroids = {}
+        for cluster_id, vectors in core_vectors.items():
+            centroid = np.asarray(vectors, dtype=np.float64).mean(axis=0)
+            norm = float(np.linalg.norm(centroid))
+            if np.isfinite(centroid).all() and norm > 1e-12:
+                centroids[cluster_id] = centroid / norm
+        metaclusters = build_cluster_hierarchy(clusters, centroids)
         cluster_total = len(visible)
         selected_clusters = visible[offset:offset + limit]
         map_points = repo.cluster_preview_points(
@@ -1111,6 +1129,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         core_count = sum(cluster["core_count"] for cluster in visible)
         next_offset = offset + len(selected_clusters) if offset + len(selected_clusters) < cluster_total else None
         response = {"semantic": True, "model_id": model_id, "clusters": selected_clusters,
+                    "metaclusters": metaclusters,
                     "cluster_total": cluster_total, "next_offset": next_offset,
                     "outliers": outliers, "outlier_count": outlier_count,
                     "initial_outlier_count": outlier_count + assigned_count,

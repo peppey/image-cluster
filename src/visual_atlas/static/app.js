@@ -502,7 +502,8 @@ views.clusters = async (el) => {
     : filter.year ? `year=${encodeURIComponent(filter.year)}` : "";
   let diagnosticsEnabled = false;
   let mapRequest = 0, memberRequest = 0;
-  let selected = null, memberItems = [], memberOffset = 0, memberTotal = 0, memberLoading = false;
+  let selected = null, selectedMeta = null, themeOffset = 0;
+  let memberItems = [], memberOffset = 0, memberTotal = 0, memberLoading = false;
   let detail = null;
   const loadMap = async (offset = 0) => {
     const requestId = ++mapRequest;
@@ -517,6 +518,8 @@ views.clusters = async (el) => {
     if (diagnosticsEnabled && sessionInfo.local) params.set("diagnostics", "true");
     const data = await api("/clusters?" + params);
     if (requestId !== mapRequest || year !== filter.year) return;
+    selectedMeta = null;
+    themeOffset = 0;
     if (!data.semantic) {
       el.innerHTML = `<h1>Semantische Cluster</h1><div class="panel"><p class="err">${esc(data.reason)}</p>
         <p class="small muted">Das aktive Modell ist ein Farb-Fallback. Es werden keine semantischen Inseln angezeigt.</p>
@@ -558,7 +561,10 @@ views.clusters = async (el) => {
         <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
           ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span></div>
       ${sessionInfo.admin ? `<section id="cluster-diagnostic-results"></section>` : ""}
-      ${data.clusters.length || data.outlier_count ? `<div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
+      <section id="cluster-hierarchy" class="panel" aria-label="Themenübersicht"></section>
+      <section id="cluster-detail" aria-live="polite"></section>
+      ${data.clusters.length || data.outlier_count ? `<details class="panel"><summary>Einzelclusterkarte und Ausreißer</summary>
+        <div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
         aria-label="Interaktive Karte semantischer Cluster" viewBox="0 0 10 7" preserveAspectRatio="xMidYMid meet"></svg>
         <div class="cluster-selectors">${data.clusters.map(c => `<button class="secondary"
           data-select-cluster="${c.id}" title="${esc(c.name)}"
@@ -567,10 +573,10 @@ views.clusters = async (el) => {
         <div class="row" style="margin-top:10px"><button class="secondary" id="cluster-zoom-in" aria-label="Vergrößern">+</button>
         <button class="secondary" id="cluster-zoom-out" aria-label="Verkleinern">−</button>
         <button class="secondary" id="cluster-reset">Ansicht zurücksetzen</button>
-        <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span></div></div>`
+        <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span></div></div></details>`
         : `<div class="empty">Noch keine gruppierbaren semantischen Embeddings vorhanden.</div>`}
       <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Nicht zugeordnete Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
-      <section id="cluster-detail"></section>`;
+      `;
     $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
     const personWeight = $("#cluster-person-weight");
     if (personWeight) {
@@ -654,6 +660,63 @@ views.clusters = async (el) => {
         <p class="muted">Aggregierte lokale Statistik; keine Pfade, Bilder oder Rohvektoren.</p>
       </div>`;
     }
+    const hierarchy = $("#cluster-hierarchy");
+    const renderHierarchy = () => {
+      const children = selectedMeta?.children || [];
+      hierarchy.innerHTML = `<div class="row"><h2 class="grow">${selectedMeta
+          ? esc(selectedMeta.name) : "Themeninseln"}</h2>
+        ${selectedMeta ? `<button class="secondary" id="theme-back">Alle Themen</button>` : ""}
+        <span class="small muted">${selectedMeta
+          ? `${selectedMeta.cluster_count} Untercluster · ${selectedMeta.count} Bilder`
+          : `${data.cluster_total} Cluster · ${data.core_count + data.assigned_count} Bilder`}</span></div>
+        ${selectedMeta ? `<div class="theme-cards">${children.map(child => `<button class="theme-card"
+          data-theme-leaf="${esc(child.id)}" aria-label="${esc(child.name)}, ${child.count} Bilder">
+          ${child.representative ? `<img loading="lazy" decoding="async" alt=""
+            src="/api/images/${child.representative}/thumbnail">` : ""}
+          <span><b>${esc(child.name)}</b><br><span class="small muted">${child.count} Bilder</span></span></button>`).join("")}</div>`
+          : `<div class="theme-cards">${data.metaclusters.slice(themeOffset, themeOffset + 100).map(theme => `<button class="theme-card"
+            data-theme="${esc(theme.id)}" aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
+            ${theme.children[0]?.representative ? `<img loading="lazy" decoding="async" alt=""
+              src="/api/images/${theme.children[0].representative}/thumbnail">` : ""}
+            <span><b>${esc(theme.name)}</b><br><span class="small muted">${theme.cluster_count} Untercluster ·
+              ${theme.count} Bilder</span></span></button>`).join("")}</div>
+          ${data.metaclusters.length > 100 ? `<div class="row">
+            ${themeOffset > 0 ? `<button class="secondary" data-theme-page="-1">Vorherige Themen</button>` : ""}
+            <span class="small muted">Themen ${themeOffset + 1}–${Math.min(themeOffset + 100, data.metaclusters.length)}
+              von ${data.metaclusters.length}</span>
+            ${themeOffset + 100 < data.metaclusters.length
+              ? `<button class="secondary" data-theme-page="1">Weitere Themen</button>` : ""}</div>` : ""}
+          ${data.outlier_count ? `<p class="small muted">${data.outlier_count} Ausreißer bleiben außerhalb thematischer Gruppen
+            und sind in der Einzelclusterkarte markiert.</p>` : ""}
+          ${!data.metaclusters.length && !data.outlier_count
+            ? `<p class="empty">Keine Themeninseln für diesen Filter vorhanden.</p>` : ""}`}`;
+    };
+    renderHierarchy();
+    hierarchy.onclick = async e => {
+      if (e.target.closest("#theme-back")) {
+        selectedMeta = null;
+        detail.innerHTML = "";
+        renderHierarchy();
+        return;
+      }
+      const page = e.target.closest("[data-theme-page]");
+      if (page) {
+        themeOffset = Math.max(0, themeOffset + Number(page.dataset.themePage) * 100);
+        renderHierarchy();
+        hierarchy.scrollIntoView({ block: "start", behavior: "smooth" });
+        return;
+      }
+      const theme = e.target.closest("[data-theme]");
+      if (theme) {
+        selectedMeta = data.metaclusters.find(item => item.id === theme.dataset.theme) || null;
+        detail.innerHTML = "";
+        renderHierarchy();
+        hierarchy.scrollIntoView({ block: "start", behavior: "smooth" });
+        return;
+      }
+      const leaf = e.target.closest("[data-theme-leaf]");
+      if (leaf) await selectCluster(leaf.dataset.themeLeaf);
+    };
     const rebuild = $("#cluster-rebuild");
     if (rebuild) rebuild.onclick = guard(async () => {
         await api("/clusters/recalculate", { method: "POST" });
@@ -764,15 +827,25 @@ views.clusters = async (el) => {
     svg.onpointerup = endPointer; svg.onpointercancel = endPointer;
     detail = $("#cluster-detail");
     const renderMembers = () => {
-      const selectedCluster = data.clusters.find(c => c.id === selected);
-      detail.innerHTML = `<div class="row"><h2 class="grow">${esc(selectedCluster?.name || "Cluster")} · ${memberTotal} Bilder</h2>
-        <button class="secondary" id="cluster-close">Schließen</button></div>
+      const selectedCluster = data.metaclusters.flatMap(theme => theme.children)
+        .find(cluster => cluster.id === selected);
+      detail.innerHTML = `<div class="row"><button class="secondary" id="cluster-back-themes">Alle Themen</button>
+        ${selectedMeta ? `<span class="muted" aria-current="location">${esc(selectedMeta.name)}</span>` : ""}
+        <h2 class="grow">${esc(selectedCluster?.name || "Cluster")} · ${memberTotal} Bilder</h2>
+        <button class="secondary" id="cluster-close">Zurück zu Unterclustern</button></div>
         <div class="grid" id="cluster-grid">${memberItems.map((item, i) => `<div class="tile" tabindex="0" data-member="${i}">
           <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${item.id}/thumbnail"></div>
           <div class="meta"><div class="name">${esc(item.filename)}</div><div class="date">${esc(fmtDate(item.taken_at))}</div></div></div>`).join("")}</div>
         ${memberOffset < memberTotal ? `<button class="secondary" id="cluster-more">Weitere Bilder laden</button>` : ""}
-        <span class="small muted">${selectedCluster ? `${selectedCluster.count} im gewählten Jahr` : ""}</span>`;
-      $("#cluster-close").onclick = () => { selected = null; detail.innerHTML = ""; };
+        <span class="small muted">${selectedCluster ? `${selectedCluster.count} Bilder im gewählten Filter` : ""}</span>`;
+      $("#cluster-close").onclick = () => {
+        selected = null; detail.innerHTML = ""; memberRequest++;
+        renderHierarchy();
+      };
+      $("#cluster-back-themes").onclick = () => {
+        selected = null; selectedMeta = null; detail.innerHTML = ""; memberRequest++;
+        renderHierarchy();
+      };
       const more = $("#cluster-more");
       if (more) more.onclick = guard(loadMembers);
       const grid = $("#cluster-grid");
@@ -802,6 +875,9 @@ views.clusters = async (el) => {
     }
     const selectCluster = guard(async clusterId => {
       selected = clusterId;
+      selectedMeta = data.metaclusters.find(theme =>
+        theme.children.some(child => child.id === clusterId)) || null;
+      renderHierarchy();
       await loadMembers(true);
     });
     svg.onclick = async e => {

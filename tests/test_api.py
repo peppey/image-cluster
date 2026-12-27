@@ -121,6 +121,7 @@ def test_color_fallback_is_not_reported_as_semantic_clustering(client, ctx):
     ctx.config.model = "builtin-color"
     result = client.get("/api/clusters").json()
     assert result["semantic"] is False
+    assert result["metaclusters"] == []
     assert "keine semantische Clusterung" in result["reason"]
 
 
@@ -159,6 +160,12 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    theme_children = [child for theme in data["metaclusters"] for child in theme["children"]]
+    assert len(theme_children) == data["cluster_total"]
+    assert len({child["id"] for child in theme_children}) == len(theme_children)
+    assert sum(theme["count"] for theme in data["metaclusters"]) == (
+        data["core_count"] + data["assigned_count"])
+    assert data["outlier_count"] == 2
     assert data["assignment_mode"] == "adaptive"
     assert all(cluster["name"].startswith("Cluster ") for cluster in data["clusters"])
     assert data["core_count"] == 18 and data["assigned_count"] == 0
@@ -238,6 +245,64 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
                        headers=headers).status_code == 200
     remote_data = remote.get("/api/clusters?diagnostics=true").json()
     assert "diagnostics" not in remote_data
+
+
+def test_api_metaclusters_keep_leaf_memberships_and_filtered_counts_stable(
+        client, ctx, photos, monkeypatch):
+    from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
+
+    for index in range(6):
+        year = 2020 if index < 3 else 2021
+        make_image(photos / f"{index}.jpg", exif_date=f"{year}:05:05 12:00:00")
+    source_id = ctx.add_source(str(photos))
+    ctx.s.sync.start([source_id])
+    ctx.s.sync.wait(30)
+    ids = [int(row["id"]) for year in (2020, 2021)
+           for row in ctx.s.repo.query_images(year=year, limit=10)[0]]
+    model_id = "open_clip:test:metaclusters"
+    ctx.config.model = model_id
+    ctx.s.repo.upsert_model(model_id, "Fixture CLIP", "test-v1", "open_clip", 2)
+    ctx.s.repo.store_embeddings(model_id, ids, np.tile([1.0, 0.0], (6, 1)))
+
+    def layout(*args, **kwargs):
+        groups = [
+            {"id": "leaf-a", "x": 0.0, "y": 0.0, "radius": 0.5,
+             "count": 3, "core_count": 3, "assigned_count": 0,
+             "representatives": ids[:3], "member_ids": ids[:3]},
+            {"id": "leaf-b", "x": 1.0, "y": 0.0, "radius": 0.5,
+             "count": 3, "core_count": 3, "assigned_count": 0,
+             "representatives": ids[3:], "member_ids": ids[3:]},
+        ]
+        points = {
+            image_id: (group["id"], float(index), 0.0, False)
+            for group in groups
+            for index, image_id in enumerate(group["member_ids"])
+        }
+        return {"clusters": groups, "points": points, "diagnostics": {}}
+
+    def label(groups, *args, **kwargs):
+        for group in groups:
+            group.update(name="Essen", label_status="automatic",
+                         label_version=f"{LABEL_VERSION}:{VOCABULARY_VERSION}")
+        return True
+
+    monkeypatch.setattr("visual_atlas.api.layout_embeddings", layout)
+    monkeypatch.setattr("visual_atlas.api.label_clusters", label)
+
+    all_data = client.get("/api/clusters").json()
+    assert all_data["cluster_total"] == 2
+    assert len(all_data["metaclusters"]) == 1
+    theme = all_data["metaclusters"][0]
+    assert theme["count"] == 6 and theme["cluster_count"] == 2
+    assert {child["id"] for child in theme["children"]} == {"leaf-a", "leaf-b"}
+    assert client.get("/api/clusters/leaf-a/images").json()["total"] == 3
+    assert client.get("/api/clusters/leaf-b/images").json()["total"] == 3
+
+    filtered = client.get("/api/clusters?year=2020").json()
+    filtered_theme = filtered["metaclusters"][0]
+    assert filtered_theme["id"] == theme["id"]
+    assert filtered_theme["count"] == 3 and filtered_theme["cluster_count"] == 1
+    assert [child["id"] for child in filtered_theme["children"]] == ["leaf-a"]
 
 
 def test_manual_slider_exposes_expanded_range_and_three_modes():

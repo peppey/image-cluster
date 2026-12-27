@@ -96,6 +96,23 @@ hochdimensionalen Nachbarschaften. Das Layout ist keine automatisch vergebene Bi
 semantische lokale CLIP/SigLIP-Vektoren werden verwendet; `builtin-color` wird explizit als nicht semantischer
 Fallback behandelt.
 
+Über den Leaf-Clustern erzeugt die Fotoatlas-Übersicht eine abgeleitete, nicht persistierte Themenebene.
+Nur aktuelle automatische Labels, die nach Unicode-NFKC, `casefold` und Whitespace-Normalisierung exakt
+einem bekannten Kandidaten oder einem dokumentierten kombinierten Namen entsprechen, liefern Label-Evidenz.
+Fallbacks wie „Cluster 1“, „Verschiedene Motive“, unbekannte Labels und nicht verfügbare Labels bleiben
+Einzelthemen. Gleiche Labels benötigen mindestens 0,84 Kosinusähnlichkeit der normalisierten Mittelwerte
+der Kernbild-Embeddings; andere Labels derselben gepflegten Kandidatenfamilie benötigen mindestens 0,90.
+Die zwei expliziten Paare aus `semantic_labels.py` benötigen mindestens 0,88. Familien-Tags allein reichen
+nicht aus. Eine Gruppe wird nur gebildet, wenn jedes neue Blatt die jeweilige Schwelle zu allen vorhandenen
+Blättern erfüllt (Complete Linkage); dadurch werden Ähnlichkeitsketten nicht transitiv zusammengeführt.
+Die Zuordnung, Ordnung und Themen-ID sind deterministisch. Unterfilter ändern nur angezeigte Kinder und
+Bildzahlen, nicht die zugrunde liegende Gruppierung. Leaf-IDs, Leaf-Mitgliedschaften, Ausreißer und
+Einzelbildnavigation bleiben unverändert; ein Metacluster speichert weder Embeddings noch Bildpfade.
+Die Übersicht bietet den Drill-down Themeninsel → bestehender Cluster → bestehende Bildansicht und bleibt
+auch für einzelne oder nicht zuverlässig benannte Cluster verfügbar. Grenzwerte und Taxonomie sind
+konservative Heuristiken, keine kalibrierten Wahrscheinlichkeiten; synthetische Tests belegen keine
+Qualität auf echten Fotos.
+
 ## Mehrere Geräte und optionaler NAS-Cache
 
 Jedes Gerät behält SQLite, Gesichter, Namen, Clusterlayouts, private Bildquellen und private Einstellungen
