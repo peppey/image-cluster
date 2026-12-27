@@ -205,6 +205,10 @@ internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseabl
     )
 
     fun encodeImage(bitmap: android.graphics.Bitmap): FloatArray {
+        return encodeImageTensor(preprocessImage(bitmap))
+    }
+
+    internal fun preprocessImage(bitmap: android.graphics.Bitmap): FloatArray {
         val manifest = model.manifest
         val scale = manifest.inputSize.toFloat() / minOf(bitmap.width, bitmap.height)
         val scaledWidth = (bitmap.width * scale).toInt().coerceAtLeast(manifest.inputSize)
@@ -234,7 +238,7 @@ internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseabl
             }
         }
         if (scaled !== bitmap) scaled.recycle()
-        return encodeImageTensor(input)
+        return input
     }
 
     internal fun encodeImageTensor(input: FloatArray): FloatArray =
@@ -248,7 +252,13 @@ internal class OnnxClipEncoder(private val model: InstalledModel) : AutoCloseabl
 
     fun encodeText(text: String): FloatArray {
         require(text.isNotBlank())
-        val tokenIds = tokenizer.encode(text)
+        return encodeTextTokens(tokenize(text))
+    }
+
+    internal fun tokenize(text: String): LongArray = tokenizer.encode(text)
+
+    internal fun encodeTextTokens(tokenIds: LongArray): FloatArray {
+        require(tokenIds.size == model.manifest.contextLength)
         val input = ai.onnxruntime.OnnxTensor.createTensor(
             environment,
             java.nio.LongBuffer.wrap(tokenIds),

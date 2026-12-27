@@ -116,15 +116,130 @@ The shared synthetic fixture at
 tokens, pixel normalization, and synthetic text/image embedding ranking in both
 the Python exporter tests and Android JVM tests. It is not a real-model
 embedding parity fixture: the desktop OpenCLIP transform/tokenizer and the
-Android profile are different. For a future optional real-checkpoint parity run, use only an
-independently licensed and verified local checkpoint, export with the exact
-pinned `android-export` dependencies, and feed the same generated non-private
-pixel tensor and text-token inputs to the pinned desktop PyTorch model and the
-imported Android ONNX model. Record the checkpoint/package digests, runtime
-versions, maximum embedding error, cosine similarity, and top-k ranking
-agreement; do not enable shared-cache reuse unless the complete profile and
-numerical/ranking parity are independently demonstrated. This protocol has
-not been run with real weights, and no production parity is claimed.
+Android profile are different. The fixture also specifies identical float32
+image tensors and int64 token IDs for the existing test-only ONNX graphs. The
+JVM test compares their normalized outputs and ranking with an independent
+Python arithmetic reference. The synthetic graphs average constant channels
+and slice token IDs; they are not CLIP. The fixture's maximum absolute error
+limit of `1e-5` and cosine minimum of `0.99999` are plumbing tolerances for
+these small float32 operations, not validated real-model thresholds. Full
+ranking and top-1 must agree for the deliberately separated scores. This
+does not test Android bitmap decoding, a device runtime, or end-to-end
+desktop/Android image and text parity.
+
+**Real checkpoint and device parity: NOT VERIFIED.** A versioned execution
+contract now defines the runtime, preprocessing/tokenizer profiles,
+dimensions, numerical gates, and ranking checks. A run-time fingerprint binds
+that contract to the local checkpoint, Android bundle, and manifest; no
+particular real checkpoint has been independently verified or approved by
+this repository. A declared hash, provenance URL, or license expression is
+not itself independent proof of model origin or licensing. The optional
+harness below compares exact shared tensors/tokens separately from generated
+image/text inputs processed by the production desktop and Android pipelines.
+It has not been run with real weights or a device in this change, and makes no
+production-parity claim.
+
+An optional local harness is available in `tools/android_clip_parity.py`. It
+does not download model weights, contact provenance URLs, access photo
+collections, or upload results. It requires an operator-supplied local
+checkpoint and Android package, their independently obtained SHA-256 values,
+a provenance URL, and a reviewed license expression plus explicit
+`--license-reviewed` acknowledgement. These attestations are checked against
+the bytes and manifest, but remain operator-provided evidence, not proof of
+licensing or model origin. Missing or inconsistent inputs produce a
+`NOT VERIFIED` report. The canonical versioned execution contract and
+deterministic generated RGB/alpha/grayscale/odd-size/EXIF/text fixtures can
+be inspected locally:
+
+```bash
+python tools/android_clip_parity.py contract
+python tools/android_clip_parity.py prepare --output parity-inputs.json
+python -m pip install -e '.[android-parity]'
+```
+
+With an already available, independently verified checkpoint and its exported
+Android bundle, generate the desktop PyTorch and desktop ONNX CPU evidence
+(all inference is CPU-only, fp32, one thread):
+
+```bash
+python tools/android_clip_parity.py desktop-evidence \
+  --checkpoint /local/path/to/verified.safetensors \
+  --bundle /local/path/to/android-model.zip \
+  --checkpoint-sha256 CHECKPOINT_SHA256 \
+  --bundle-sha256 BUNDLE_SHA256 \
+  --provenance-url https://reviewed-public-reference.example/model \
+  --license-expression REVIEWED_LICENSE_EXPRESSION \
+  --license-reviewed \
+  --inputs parity-inputs.json \
+  --output desktop-evidence.json
+```
+
+To capture actual Android-device output, build and install both local debug
+test APKs on a user-selected test device. Copy only the generated fixture JSON
+and the already verified model package into the app's private `files/parity`
+directory:
+
+```bash
+./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell run-as org.peppey.fotoatlas mkdir -p files/parity
+adb push parity-inputs.json /data/local/tmp/fotoatlas-parity-inputs.json
+adb push /local/path/to/android-model.zip /data/local/tmp/fotoatlas-parity-model.zip
+adb shell run-as org.peppey.fotoatlas sh -c \
+  'cat /data/local/tmp/fotoatlas-parity-inputs.json > files/parity/inputs.json'
+adb shell run-as org.peppey.fotoatlas sh -c \
+  'cat /data/local/tmp/fotoatlas-parity-model.zip > files/parity/bundle.zip'
+adb shell am instrument -w \
+  -e class org.peppey.fotoatlas.AndroidParityExportTest \
+  -e checkpoint_sha256 CHECKPOINT_SHA256 \
+  -e bundle_sha256 BUNDLE_SHA256 \
+  -e provenance_url https://reviewed-public-reference.example/model \
+  -e license_expression REVIEWED_LICENSE_EXPRESSION \
+  -e license_reviewed true \
+  -e execute_graphs true \
+  org.peppey.fotoatlas.test/androidx.test.runner.AndroidJUnitRunner
+adb exec-out run-as org.peppey.fotoatlas cat files/parity/android-evidence.json \
+  > android-evidence.json
+```
+
+The instrumentation test writes only generated fixture tensors/tokens and
+embeddings, never catalog or real-photo data. It uses the production sampled
+BitmapFactory/EXIF loader, image resize/crop/normalization and BPE tokenizer,
+and runs the imported ONNX graphs in the Android runtime. Select the intended
+test device explicitly when more than one device is connected. All copied
+model/evidence files remain local; remove them from the device after use.
+
+Then compare the two local result files:
+
+```bash
+python tools/android_clip_parity.py compare \
+  --checkpoint /local/path/to/verified.safetensors \
+  --bundle /local/path/to/android-model.zip \
+  --checkpoint-sha256 CHECKPOINT_SHA256 \
+  --bundle-sha256 BUNDLE_SHA256 \
+  --provenance-url https://reviewed-public-reference.example/model \
+  --license-expression REVIEWED_LICENSE_EXPRESSION \
+  --license-reviewed \
+  --inputs parity-inputs.json \
+  --desktop-evidence desktop-evidence.json \
+  --android-evidence android-evidence.json \
+  --output parity-report.json
+```
+
+The harness compares exact shared tensor/token inputs separately from
+end-to-end production tensors and tokens. It records maximum/mean absolute
+embedding error, cosine similarity, token mismatch locations, and top-k/mean
+rank differences. Near-tie boundaries are reported as ambiguous rather than
+treated as stable ranking agreement. Numerical gates are conservative
+investigation thresholds, not validated guarantees. Desktop PyTorch,
+desktop ONNX Runtime, and actual Android-device ONNX Runtime are labeled
+separately; host ONNX success is not device evidence. A passing report means
+only that the supplied local evidence met the declared gates. It is not a
+general production-parity claim and does not enable shared-cache reuse.
+No real checkpoint, Android device, or real photos were used to run this
+harness in this change; until the owner runs the local steps above, real
+checkpoint/device parity remains **NOT VERIFIED**.
 
 The exported Android profile remains distinct from desktop OpenCLIP: Android's
 text cleanup, image decoding/resampling, and preprocessing have not passed
@@ -192,8 +307,8 @@ Requirements: JDK 17 and Android SDK Platform 35. The app supports Android 8.0
 (API 26) and newer. From the repository root:
 
 ```bash
-./gradlew :app:testDebugUnitTest :app:assembleDebug
-python -m pytest tests/test_android_clip_export.py
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+python -m pytest tests/test_android_clip_export.py tests/test_android_clip_parity.py
 ```
 
 The Python command requires the repository's development dependencies
