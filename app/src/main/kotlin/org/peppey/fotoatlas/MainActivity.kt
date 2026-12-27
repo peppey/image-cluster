@@ -10,9 +10,6 @@ import android.graphics.Path
 import android.database.Cursor
 import android.graphics.Insets
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Build
@@ -1642,40 +1639,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(snapshot.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
-                bounds.outWidth.toLong() * bounds.outHeight > MAX_IMAGE_PIXELS
-            ) return null
-            val options = BitmapFactory.Options()
-            while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > maxDimension) {
-                options.inSampleSize *= 2
-            }
-            BitmapFactory.decodeFile(snapshot.absolutePath, options)?.let { decoded ->
-                val orientation = ExifInterface(snapshot.absolutePath)
-                    .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                val transform = Matrix()
-                when (orientation) {
-                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
-                    ExifInterface.ORIENTATION_ROTATE_180 -> transform.setRotate(180f)
-                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> transform.setScale(1f, -1f)
-                    ExifInterface.ORIENTATION_TRANSPOSE -> {
-                        transform.setRotate(90f)
-                        transform.postScale(-1f, 1f)
-                    }
-                    ExifInterface.ORIENTATION_ROTATE_90 -> transform.setRotate(90f)
-                    ExifInterface.ORIENTATION_TRANSVERSE -> {
-                        transform.setRotate(270f)
-                        transform.postScale(-1f, 1f)
-                    }
-                    ExifInterface.ORIENTATION_ROTATE_270 -> transform.setRotate(270f)
-                    else -> Unit
-                }
-                if (transform.isIdentity) decoded else {
-                    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, transform, true)
-                        .also { if (it !== decoded) decoded.recycle() }
-                }
-            }
+            PhotoBitmapDecoder.decode(snapshot, maxDimension)
         } finally {
             if (snapshot.exists() && !snapshot.delete()) reportPreviewCleanupFailure()
         }
@@ -1716,7 +1680,6 @@ class MainActivity : Activity() {
         private const val PICK_PROVIDER_TREE = 4
         private const val MAX_IMAGE_BYTES = 256L * 1024 * 1024
         private const val MAX_THUMBNAIL_BYTES = 32L * 1024 * 1024
-        private const val MAX_IMAGE_PIXELS = 80_000_000L
         private const val MAX_DOCUMENTS = 50_000
         private const val MAX_DEPTH = 64
         private const val MAX_GRID_PHOTOS = 60
