@@ -46,11 +46,14 @@ const themeData = {
   person_weight:0
 };
 const requests = [];
+let delayLeaf = false, releaseLeaf;
 global.fetch = async path => {
   requests.push(path);
   if (path === "/api/years") return {ok:true,json:async()=>({years:[],unknown:0})};
-  if (path.startsWith("/api/clusters/leaf-1/images?"))
+  if (path.startsWith("/api/clusters/leaf-1/images?")) {
+    if (delayLeaf) return await new Promise(resolve => { releaseLeaf = resolve; });
     return {ok:true,json:async()=>({total:3,items:[{id:42,filename:"fixture.jpg",taken_at:null}]})};
+  }
   if (path.startsWith("/api/clusters/leaf-2/images?"))
     return {ok:true,json:async()=>({total:3,items:[{id:43,filename:"second.jpg",taken_at:null}]})};
   if (path.startsWith("/api/clusters?"))
@@ -83,6 +86,26 @@ vm.runInThisContext(source);
   await element("#cluster-map").onclick({target:{closest:selector =>
     selector === "[data-cluster]" ? {dataset:{cluster:"leaf-2"}} : null}});
   assert(hierarchy.innerHTML.includes("Kuchen"));
+  assert(element("#cluster-detail").innerHTML.includes("second.jpg"));
+
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "#theme-back" ? {} : null}});
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme]" ? {dataset:{theme:"theme-1"}} : null}});
+  delayLeaf = true;
+  const pending = hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme-leaf]" ? {dataset:{themeLeaf:"leaf-1"}} : null}});
+  assert(releaseLeaf);
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "#theme-back" ? {} : null}});
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme]" ? {dataset:{theme:"theme-2"}} : null}});
+  releaseLeaf({ok:true,json:async()=>({total:1,items:[{id:42,filename:"stale.jpg"}]})});
+  await pending;
+  assert(hierarchy.innerHTML.includes("Kuchen"));
+  assert.equal(element("#cluster-detail").innerHTML, "");
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme-leaf]" ? {dataset:{themeLeaf:"leaf-2"}} : null}});
   assert(element("#cluster-detail").innerHTML.includes("second.jpg"));
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
