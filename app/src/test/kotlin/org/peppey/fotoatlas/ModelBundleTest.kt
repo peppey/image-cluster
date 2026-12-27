@@ -14,6 +14,23 @@ import java.util.zip.ZipOutputStream
 
 class ModelBundleTest {
     @Test
+    fun syntheticFixtureIsRejectedByFixedRealModelIdentity() {
+        val archive = bundle()
+        val directory = newTempDirectory()
+        val preview = ModelBundleImporter(directory).inspect(
+            ByteArrayInputStream(archive),
+        )
+        try {
+            assertTrue(runCatching {
+                StandardOpenClipIdentity.requireApproved(preview.manifest)
+            }.isFailure)
+        } finally {
+            preview.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun importsTrustedSyntheticOnnxBundleAndRunsImageAndTextInference() {
         val modelDirectory = newTempDirectory()
         try {

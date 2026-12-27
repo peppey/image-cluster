@@ -236,6 +236,7 @@ class MainActivity : Activity() {
                 PICK_PHOTOS,
             )
         })
+        gallery.addView(button("Modell einrichten (optional)") { showModelSetup() })
         photoGrid = GridLayout(this).apply {
             columnCount = 3
             useDefaultMargins = true
@@ -383,9 +384,9 @@ class MainActivity : Activity() {
     private fun showModelSetup() {
         AlertDialog.Builder(this)
             .setTitle("Modell für Suche und Cluster")
-            .setMessage("${modelStatus.text}\n\nFür diese Funktionen brauchst du ein vertrauenswürdiges Modellpaket auf deinem Gerät. Fotoatlas lädt nichts automatisch herunter. Beim Import prüfst du die Paketdetails und den unabhängig erhaltenen SHA-256-Wert. Aktualisiere danach deine Bilder.")
+            .setMessage("${modelStatus.text}\n\nIn dieser App-Version ist kein freigegebenes reales Modell verfügbar. Deine Galerie bleibt uneingeschränkt nutzbar. Keine automatische Einrichtung oder ein Download findet statt.")
             .setNegativeButton("Später", null)
-            .setPositiveButton("Paket auswählen") { _, _ ->
+            .setNeutralButton("Erweiterter Import") { _, _ ->
                 startActivityForResult(
                     Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -677,6 +678,14 @@ class MainActivity : Activity() {
     private fun showModelImportConfirmation(preview: ModelBundlePreview) {
         pendingModelPreview = preview
         val manifest = preview.manifest
+        val approvedIdentity = runCatching { StandardOpenClipIdentity.requireApproved(manifest) }
+        if (approvedIdentity.isFailure) {
+            pendingModelPreview = null
+            preview.close()
+            status.text = "Modell nicht freigegeben: Nur das konkrete freigegebene Standardprofil kann aktiviert werden. Dieses Paket wurde nicht geändert."
+            status.contentDescription = status.text
+            return
+        }
         val details = TextView(this).apply {
             text = """
                 ZIP-Größe: ${preview.archiveBytes} Bytes
@@ -755,6 +764,12 @@ class MainActivity : Activity() {
     }
 
     private fun importModelPreview(preview: ModelBundlePreview, expectedHash: String) {
+        if (runCatching { StandardOpenClipIdentity.requireApproved(preview.manifest) }.isFailure) {
+            preview.close()
+            status.text = "Modell nicht freigegeben; kein aktives Modell wurde geändert."
+            status.contentDescription = status.text
+            return
+        }
         val cancelled = AtomicBoolean(false)
         modelImportCancellation = cancelled
         val progressContent = LinearLayout(this).apply {

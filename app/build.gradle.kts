@@ -3,6 +3,20 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Default: no real model is provisioned or bundled.
+// These separately named properties are an interface only. This code intentionally
+// rejects both when present because no release authority is configured in this PR.
+val privateBundleSource = providers.gradleProperty("fotoatlas.private.bundleSource").orNull
+val privateReleaseApproval = providers.gradleProperty("fotoatlas.private.releaseApproval").orNull
+require((privateBundleSource == null) == (privateReleaseApproval == null)) {
+    "Private bundle and release approval must be supplied together"
+}
+if (privateBundleSource != null) {
+    throw GradleException(
+        "Real model provisioning is disabled: no release-authority approval is configured"
+    )
+}
+
 android {
     namespace = "org.peppey.fotoatlas"
     compileSdk = 35
@@ -14,6 +28,11 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "REAL_MODEL_PROVISIONING_ENABLED", "false")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

@@ -301,6 +301,37 @@ adaptive launcher, round, and monochrome icons reuse the existing Fotoatlas SVG
 geometry. No model files are bundled or downloaded. Unsupported features are
 not represented by placeholder results.
 
+## Private model provisioning boundary
+
+Real model provisioning is disabled in the checked-in build. The Gradle
+configuration exposes two separately named optional properties for a future
+release-authority interface:
+
+- `fotoatlas.private.bundleSource` identifies an external bundle source.
+- `fotoatlas.private.releaseApproval` identifies a separate, read-only release
+  approval descriptor.
+
+When either property is supplied, the build currently fails closed; this PR
+does not configure a release authority or activate real weights. The
+application never reads a synthetic bundle as a real model, does not bundle
+or download real weights, and does not enable shared-cache reuse. Synthetic
+packages are test fixtures only.
+
+The normal app keeps the gallery usable and shows an optional model setup
+action. When no approved real package is available, setup is reported as
+unavailable. The advanced document-provider import remains available, but it
+must match the fixed OpenCLIP ViT-B-32/laion2b_s34b_b79k identity and existing
+profile contract before activation. Synthetic manifests, changed package
+bytes, missing approvals, identity mismatches, cancellation, storage limits,
+and interrupted setup must leave the active model and gallery catalog
+unchanged.
+
+A future bundled APK asset would be extractable by anyone holding the APK; an
+APK must not be presented as private model distribution. Provenance, deployment
+rights, license/export approval, real bundle digest, graph-to-checkpoint
+parity, and real-device/airplane-mode acceptance remain separate unresolved
+gates.
+
 ## Build and test
 
 Requirements: JDK 17 and Android SDK Platform 35. The app supports Android 8.0

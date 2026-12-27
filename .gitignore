@@ -5,3 +5,5 @@ __pycache__/
 dist/
 build/
 .gradle/
+.private-model/
+*.fotoatlas-private

@@ -433,6 +433,32 @@ internal object ModelImagePreprocessor {
     }
 }
 
+internal object StandardOpenClipIdentity {
+    const val MODEL_ID = "open_clip:ViT-B-32:laion2b_s34b_b79k"
+    const val CHECKPOINT_SHA256 =
+        "ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6"
+    const val SOURCE_URL =
+        "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K"
+
+    fun requireApproved(manifest: ModelManifest) {
+        require(manifest.modelId == MODEL_ID &&
+            manifest.checkpointSha256 == CHECKPOINT_SHA256 &&
+            manifest.sourceUrl == SOURCE_URL &&
+            manifest.embeddingDimensions == 512 &&
+            manifest.imageShape.contentEquals(longArrayOf(1, 3, 224, 224)) &&
+            manifest.textShape.contentEquals(longArrayOf(1, 77)) &&
+            manifest.contextLength == 77 &&
+            manifest.inputSize == 224 &&
+            manifest.startToken == 49406L &&
+            manifest.endToken == 49407L &&
+            manifest.padToken == 0L &&
+            manifest.mean.contentEquals(floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f)) &&
+            manifest.std.contentEquals(floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f)) &&
+            manifest.exporter == "fotoatlas-android-export/1.0.0"
+        ) { "Das Paket ist kein freigegebenes Standardmodell" }
+    }
+}
+
 internal class ModelBundleImporter(
     private val modelsDirectory: File,
 ) {
