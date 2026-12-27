@@ -80,6 +80,25 @@ def test_demo_uses_only_isolated_synthetic_paths_and_supports_cluster_and_search
         ctx.close()
 
 
+def test_demo_text_fixture_distinguishes_unmatched_topics_without_weakening_labels():
+    embedder = demo.SyntheticFixtureEmbedder()
+    vectors = embedder.embed_texts(demo._CANDIDATE_PROMPTS)
+    category_indices = {name: CATEGORIES.index(name) for name in CATEGORIES}
+    canonical_topics = set(demo._CATEGORY_TOPICS.values())
+
+    for name, topic in demo._CATEGORY_TOPICS.items():
+        matching = [vector for prompt, vector in zip(demo._CANDIDATE_PROMPTS, vectors)
+                    if topic in prompt]
+        assert matching
+        assert all(np.array_equal(vector, np.eye(demo.DIMENSIONS)[category_indices[name]])
+                   for vector in matching)
+
+    unmatched = [vector for prompt, vector in zip(demo._CANDIDATE_PROMPTS, vectors)
+                 if not any(topic in prompt for topic in canonical_topics)]
+    assert len({tuple(vector) for vector in unmatched}) == len(unmatched)
+    assert all(not vector[:len(CATEGORIES)].any() for vector in unmatched)
+
+
 def test_demo_assets_and_fixture_embeddings_are_reproducible_across_starts(tmp_path):
     roots = [tmp_path / "first", tmp_path / "second"]
     contexts = [create_demo(root) for root in roots]
