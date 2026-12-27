@@ -198,7 +198,7 @@ adb shell am instrument -w \
   -e license_expression REVIEWED_LICENSE_EXPRESSION \
   -e license_reviewed true \
   -e execute_graphs true \
-  org.peppey.fotoatlas.test/android.test.InstrumentationTestRunner
+  org.peppey.fotoatlas.test/androidx.test.runner.AndroidJUnitRunner
 adb exec-out run-as org.peppey.fotoatlas cat files/parity/android-evidence.json \
   > android-evidence.json
 ```

@@ -2,17 +2,22 @@ package org.peppey.fotoatlas
 
 import android.graphics.Bitmap
 import android.os.Build
-import android.test.InstrumentationTestCase
-import android.test.InstrumentationTestRunner
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Test
+import org.junit.runner.RunWith
 import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
 
-class AndroidParityExportTest : InstrumentationTestCase() {
+@RunWith(AndroidJUnit4::class)
+class AndroidParityExportTest {
+    @Test
     fun testExportEvidence() {
-        val arguments = (instrumentation as InstrumentationTestRunner).arguments
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val arguments = InstrumentationRegistry.getArguments()
         val expectedBundleSha256 = arguments.getString("bundle_sha256")
             ?: error("bundle_sha256 is required")
         val expectedCheckpointSha256 = arguments.getString("checkpoint_sha256")
