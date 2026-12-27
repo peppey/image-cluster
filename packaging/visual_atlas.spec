@@ -1,5 +1,6 @@
 # PyInstaller-Spec: `pyinstaller packaging/visual_atlas.spec` (aus dem Repo-Root)
 import sys
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 datas = collect_data_files("visual_atlas")  # static/ UI
@@ -15,7 +16,10 @@ for pkg in ("open_clip", "webview"):
     datas += d; binaries += b; hiddenimports += h
 
 gui = sys.platform in ("win32", "darwin")
-a = Analysis(["entry.py"], pathex=["../src"], datas=datas, binaries=binaries, hiddenimports=hiddenimports)
+root = Path(SPECPATH).parent
+a = Analysis([str(root / "packaging" / "entry.py")], pathex=[str(root / "src")],
+             datas=datas, binaries=binaries, hiddenimports=hiddenimports,
+             module_collection_mode={"visual_atlas": "pyz+py"})
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="VisualAtlas", console=not gui)
 coll = COLLECT(exe, a.binaries, a.datas, name="VisualAtlas")

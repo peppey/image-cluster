@@ -1,96 +1,53 @@
-name: Release
+name: Desktop packaging test (no distribution)
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      with_clip:
-        description: "CLIP-Modell (torch CPU) einbinden – deutlich größerer Installer"
-        type: boolean
-        default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - run: pip install -e '.[dev]' && pytest -q
-
   build:
-    needs: test
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: windows-latest, name: windows }
           - { os: macos-latest, name: macos }
-          - { os: ubuntu-latest, name: linux }
     runs-on: ${{ matrix.os }}
-    env:
-      WITH_CLIP: ${{ github.event_name == 'push' || inputs.with_clip }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Version
         shell: bash
-        run: echo "VERSION=$(python -c "import re;print(re.search(r'version = \"(.+?)\"',open('pyproject.toml').read()).group(1))")" >> "$GITHUB_ENV"
-      - name: Abhängigkeiten
-        shell: bash
-        run: |
-          python -m pip install --upgrade pip
-          if [ "$WITH_CLIP" = "true" ]; then
-            if [ "${{ matrix.name }}" = "macos" ]; then pip install torch
-            else pip install torch --index-url https://download.pytorch.org/whl/cpu; fi
-            pip install open_clip_torch
-          fi
-          pip install -e '.[build,desktop]'
+        run: echo "VERSION=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" >> "$GITHUB_ENV"
+      - name: Install build dependencies (no model weights)
+        run: python -m pip install -e ".[build,desktop,dev]"
       - name: Tests
-        shell: bash
-        run: pip install pytest httpx && pytest -q
-      - name: tkinter (Ordnerdialog) für Linux-Build
-        if: matrix.name == 'linux'
-        run: sudo apt-get install -y python3-tk
+        run: python -m pytest -q
       - name: PyInstaller
         run: pyinstaller --noconfirm --distpath dist --workpath build packaging/visual_atlas.spec
-
-      - name: Windows-Installer
+      - name: Windows frozen smoke
         if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $result = Start-Process -FilePath "$PWD\dist\VisualAtlas\VisualAtlas.exe" -ArgumentList '--packaging-smoke' -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Frozen smoke failed: $($result.ExitCode)" }
+      - name: Windows test installer
+        if: matrix.name == 'windows'
+        shell: pwsh
         run: |
           choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$env:VERSION packaging\windows\installer.iss
-
-      - name: macOS-DMG
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: macOS frozen smoke and test DMG
         if: matrix.name == 'macos'
         run: |
-          hdiutil create -volname "Visual Atlas" -srcfolder "dist/Visual Atlas.app" -ov -format UDZO "dist/VisualAtlas-$VERSION-macos.dmg"
-
-      - name: Linux-Archiv
-        if: matrix.name == 'linux'
+          "dist/Fotoatlas.app/Contents/MacOS/VisualAtlas" --packaging-smoke
+          hdiutil create -volname "Fotoatlas" -srcfolder "dist/Fotoatlas.app" -ov -format UDZO "dist/Fotoatlas-$VERSION-macos.dmg"
+      - name: Print test package SHA-256
+        shell: bash
         run: |
-          sudo apt-get install -y python3-tk >/dev/null
-          mkdir -p stage && cp -r dist/VisualAtlas packaging/linux/install.sh stage/
-          tar -C stage -czf "dist/VisualAtlas-$VERSION-linux.tar.gz" .
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: visual-atlas-${{ matrix.name }}
-          path: |
-            dist/*-setup.exe
-            dist/*.dmg
-            dist/*.tar.gz
-
-      - name: An Release anhängen
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*-setup.exe
-            dist/*.dmg
-            dist/*.tar.gz
+          python -c 'import hashlib, pathlib; files = list(pathlib.Path("dist").glob("*-setup.exe")) + list(pathlib.Path("dist").glob("*.dmg")); assert len(files) == 1, files; p = files[0]; print(hashlib.file_digest(p.open("rb"), "sha256").hexdigest(), p.name)'
