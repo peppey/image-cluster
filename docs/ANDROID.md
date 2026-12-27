@@ -222,7 +222,6 @@ python tools/android_clip_parity.py compare \
   --license-expression REVIEWED_LICENSE_EXPRESSION \
   --license-reviewed \
   --inputs parity-inputs.json \
-  --inputs parity-inputs.json \
   --desktop-evidence desktop-evidence.json \
   --android-evidence android-evidence.json \
   --output parity-report.json

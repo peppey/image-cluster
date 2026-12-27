@@ -117,7 +117,17 @@ def test_contract_and_generated_synthetic_inputs_are_reproducible():
     assert parity.CONTRACT_SHA256 == hashlib.sha256(parity.canonical_json(parity.CONTRACT)).hexdigest()
     assert first == second
     assert {case["id"] for case in first["images"]} >= {"exif_rotate_90", "alpha_png", "landscape_odd"}
+    assert {case["format"] for case in first["images"]} <= parity.SUPPORTED_FIXTURE_IMAGE_FORMATS
     assert {case["id"] for case in first["texts"]} >= {"html_entities", "unicode_punctuation", "context_boundary"}
+
+
+def test_fixture_validation_rejects_unapproved_image_extensions():
+    inputs = parity.build_inputs()
+    inputs["images"][0]["format"] = "../outside"
+    inputs["fixture_sha256"] = parity._fixture_content_sha256(inputs)
+
+    with pytest.raises(parity.NotVerified, match="unsupported image format"):
+        parity.validate_inputs(inputs)
 
 
 def test_artifact_validation_requires_local_verified_digests_and_reviewed_license(tmp_path):

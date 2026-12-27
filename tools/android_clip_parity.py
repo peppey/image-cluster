@@ -28,6 +28,7 @@ except ImportError:
 
 CONTRACT_VERSION = "fotoatlas.model-parity-contract.v1"
 EVIDENCE_VERSION = "fotoatlas.model-parity-evidence.v1"
+SUPPORTED_FIXTURE_IMAGE_FORMATS = frozenset({"jpg", "png"})
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 CONTRACT = {
     "schema": CONTRACT_VERSION,
@@ -691,6 +692,12 @@ def build_inputs() -> dict:
 def validate_inputs(inputs: dict) -> None:
     if not isinstance(inputs, dict) or inputs.get("schema") != "fotoatlas.model-parity-inputs.v1":
         raise NotVerified("synthetic inputs are missing or use an unsupported schema")
+    images = inputs.get("images")
+    if not isinstance(images, list) or any(
+        not isinstance(image, dict) or image.get("format") not in SUPPORTED_FIXTURE_IMAGE_FORMATS
+        for image in images
+    ):
+        raise NotVerified("synthetic fixture uses an unsupported image format")
     recorded_digest = inputs.get("fixture_sha256")
     if recorded_digest != _fixture_content_sha256(inputs):
         raise NotVerified("synthetic input fixture digest does not match its contents")

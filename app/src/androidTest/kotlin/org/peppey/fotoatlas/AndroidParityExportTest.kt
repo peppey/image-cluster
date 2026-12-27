@@ -24,7 +24,10 @@ class AndroidParityExportTest : InstrumentationTestCase() {
         check(arguments.getString("license_reviewed") == "true")
         check(arguments.getString("execute_graphs") == "true")
 
-        val parityDirectory = File(instrumentation.targetContext.filesDir, "parity")
+        val filesDirectory = instrumentation.targetContext.filesDir
+        val parityDirectory = File(filesDirectory, "parity")
+        check(!java.nio.file.Files.isSymbolicLink(parityDirectory.toPath()))
+        checkPrivateChild(filesDirectory, parityDirectory)
         check(parityDirectory.isDirectory)
         val bundle = File(parityDirectory, "bundle.zip")
         val inputsFile = File(parityDirectory, "inputs.json")
@@ -37,131 +40,183 @@ class AndroidParityExportTest : InstrumentationTestCase() {
         check(inputs.getString("contract_sha256") == CONTRACT_SHA256)
         check(inputs.getString("fixture_sha256") == inputsSha256(inputs))
 
-        val modelDirectory = File(instrumentation.targetContext.cacheDir, "parity-model")
-        modelDirectory.deleteRecursively()
-        val installed = ModelBundleImporter(modelDirectory).import(
-            bundle.inputStream(),
-            expectedBundleSha256,
-        )
-        val manifest = installed.manifest
-        check(manifest.checkpointSha256 == expectedCheckpointSha256)
-        check(manifest.sourceUrl == provenanceUrl)
-        check(manifest.licenseExpression == licenseExpression)
-        check(manifest.modelId == "open_clip:ViT-B-32:laion2b_s34b_b79k")
-
-        OnnxClipEncoder(installed).use { encoder ->
-            val direct = inputs.getJSONObject("direct_inputs")
-            val channels = direct.getJSONArray("image_channels").toFloatArray()
-            val planeSize = manifest.inputSize * manifest.inputSize
-            val directImage = FloatArray(3 * planeSize) { index ->
-                channels[index / planeSize]
+        val scratchDirectory = java.nio.file.Files
+            .createTempDirectory(parityDirectory.toPath(), "android-parity-")
+            .toFile()
+        try {
+            checkPrivateChild(parityDirectory, scratchDirectory)
+            val modelDirectory = File(scratchDirectory, "model")
+            check(modelDirectory.mkdir())
+            checkPrivateChild(scratchDirectory, modelDirectory)
+            val installed = bundle.inputStream().use { input ->
+                ModelBundleImporter(modelDirectory).import(input, expectedBundleSha256)
             }
-            val directTokens = direct.getJSONArray("token_ids").toLongArray()
+            val manifest = installed.manifest
+            check(manifest.checkpointSha256 == expectedCheckpointSha256)
+            check(manifest.sourceUrl == provenanceUrl)
+            check(manifest.licenseExpression == licenseExpression)
+            check(manifest.modelId == "open_clip:ViT-B-32:laion2b_s34b_b79k")
 
-            val directImageEmbeddings = JSONObject().put(
-                "direct_image",
-                encoder.encodeImageTensor(directImage).toJson(),
-            )
-            val directTextEmbeddings = JSONObject().put(
-                "direct_text",
-                encoder.encodeTextTokens(directTokens).toJson(),
-            )
-            val productionTensors = JSONObject()
-            val productionImageEmbeddings = JSONObject()
-            val imageCases = inputs.getJSONArray("images")
-            check(imageCases.length() in 1..16)
-            for (index in 0 until imageCases.length()) {
-                val imageCase = imageCases.getJSONObject(index)
-                val id = imageCase.getString("id")
-                require(id.matches(Regex("[a-z0-9_]{1,64}")))
-                val bytes = Base64.getDecoder().decode(imageCase.getString("base64"))
-                require(bytes.size <= 2 * 1024 * 1024)
-                val imageFile = File(parityDirectory, "$id.${imageCase.getString("format")}")
-                check(!java.nio.file.Files.isSymbolicLink(imageFile.toPath()))
-                imageFile.delete()
-                imageFile.writeBytes(bytes)
-                val bitmap = requireNotNull(PhotoBitmapDecoder.decode(imageFile, manifest.inputSize))
-                try {
-                    val tensor = encoder.preprocessImage(bitmap)
-                    productionTensors.put(id, tensor.toJson())
-                    productionImageEmbeddings.put(id, encoder.encodeImageTensor(tensor).toJson())
-                } finally {
-                    bitmap.recycle()
-                    imageFile.delete()
+            OnnxClipEncoder(installed).use { encoder ->
+                val direct = inputs.getJSONObject("direct_inputs")
+                val channels = direct.getJSONArray("image_channels").toFloatArray()
+                val planeSize = manifest.inputSize * manifest.inputSize
+                val directImage = FloatArray(3 * planeSize) { index ->
+                    channels[index / planeSize]
                 }
-            }
+                val directTokens = direct.getJSONArray("token_ids").toLongArray()
 
-            val tokenIds = JSONObject()
-            val productionTextEmbeddings = JSONObject()
-            val textCases = inputs.getJSONArray("texts")
-            check(textCases.length() in 1..32)
-            for (index in 0 until textCases.length()) {
-                val textCase = textCases.getJSONObject(index)
-                val id = textCase.getString("id")
-                require(id.matches(Regex("[a-z0-9_]{1,64}")))
-                val text = textCase.getString("text")
-                val encoded = runCatching { encoder.tokenize(text) }.getOrNull()
-                val embedding = runCatching { encoder.encodeText(text) }.getOrNull()
-                if (encoded == null || embedding == null) {
-                    tokenIds.put(id, JSONObject().put("status", "rejected"))
-                } else {
-                    tokenIds.put(
-                        id,
+                val directImageEmbeddings = JSONObject().put(
+                    "direct_image",
+                    encoder.encodeImageTensor(directImage).toJson(),
+                )
+                val directTextEmbeddings = JSONObject().put(
+                    "direct_text",
+                    encoder.encodeTextTokens(directTokens).toJson(),
+                )
+                val productionTensors = JSONObject()
+                val productionImageEmbeddings = JSONObject()
+                val imageCases = inputs.getJSONArray("images")
+                check(imageCases.length() in 1..16)
+                for (index in 0 until imageCases.length()) {
+                    val imageCase = imageCases.getJSONObject(index)
+                    val id = imageCase.getString("id")
+                    require(id.matches(Regex("[a-z0-9_]{1,64}")))
+                    val format = imageCase.getString("format")
+                    require(format in IMAGE_FORMATS)
+                    val bytes = Base64.getDecoder().decode(imageCase.getString("base64"))
+                    require(bytes.size <= 2 * 1024 * 1024)
+                    val imageFile = java.nio.file.Files
+                        .createTempFile(scratchDirectory.toPath(), "$id-", ".$format")
+                        .toFile()
+                    checkPrivateChild(scratchDirectory, imageFile)
+                    try {
+                        imageFile.writeBytes(bytes)
+                        val bitmap = requireNotNull(
+                            PhotoBitmapDecoder.decode(imageFile, manifest.inputSize),
+                        )
+                        try {
+                            val tensor = encoder.preprocessImage(bitmap)
+                            productionTensors.put(id, tensor.toJson())
+                            productionImageEmbeddings.put(
+                                id,
+                                encoder.encodeImageTensor(tensor).toJson(),
+                            )
+                        } finally {
+                            bitmap.recycle()
+                        }
+                    } finally {
+                        imageFile.delete()
+                    }
+                }
+
+                val tokenIds = JSONObject()
+                val productionTextEmbeddings = JSONObject()
+                val textCases = inputs.getJSONArray("texts")
+                check(textCases.length() in 1..32)
+                for (index in 0 until textCases.length()) {
+                    val textCase = textCases.getJSONObject(index)
+                    val id = textCase.getString("id")
+                    require(id.matches(Regex("[a-z0-9_]{1,64}")))
+                    val text = textCase.getString("text")
+                    val encoded = runCatching { encoder.tokenize(text) }.getOrNull()
+                    val embedding = runCatching { encoder.encodeText(text) }.getOrNull()
+                    if (encoded == null || embedding == null) {
+                        tokenIds.put(id, JSONObject().put("status", "rejected"))
+                    } else {
+                        tokenIds.put(
+                            id,
+                            JSONObject()
+                                .put("status", "encoded")
+                                .put("tokens", encoded.toJson()),
+                        )
+                        productionTextEmbeddings.put(id, embedding.toJson())
+                    }
+                }
+
+                val output = JSONObject()
+                    .put("schema", "fotoatlas.model-parity-evidence.v1")
+                    .put("runtime_kind", "android-device")
+                    .put("runtime", "onnxruntime-android-1.20.0")
+                    .put("android_api", Build.VERSION.SDK_INT)
+                    .put("contract_sha256", inputs.getString("contract_sha256"))
+                    .put("fixture_sha256", inputs.getString("fixture_sha256"))
+                    .put("checkpoint_sha256", expectedCheckpointSha256)
+                    .put("bundle_sha256", expectedBundleSha256)
+                    .put("manifest_sha256", sha256(bundleManifestBytes(bundle)))
+                    .put("android_profile_hash", manifest.profileHash)
+                    .put("provenance_sha256", sha256(provenanceUrl.toByteArray(Charsets.UTF_8)))
+                    .put("license_expression", licenseExpression)
+                    .put("license_reviewed", true)
+                    .put(
+                        "direct_inputs",
                         JSONObject()
-                            .put("status", "encoded")
-                            .put("tokens", encoded.toJson()),
+                            .put("image_shape", direct.getJSONArray("image_shape"))
+                            .put("image_channels", direct.getJSONArray("image_channels"))
+                            .put("token_shape", direct.getJSONArray("token_shape"))
+                            .put("token_ids", direct.getJSONArray("token_ids")),
                     )
-                    productionTextEmbeddings.put(id, embedding.toJson())
-                }
+                    .put(
+                        "production_inputs",
+                        JSONObject()
+                            .put("image_tensors", productionTensors)
+                            .put("token_ids", tokenIds),
+                    )
+                    .put(
+                        "direct",
+                        JSONObject()
+                            .put("image_embeddings", directImageEmbeddings)
+                            .put("text_embeddings", directTextEmbeddings),
+                    )
+                    .put(
+                        "production",
+                        JSONObject()
+                            .put("image_embeddings", productionImageEmbeddings)
+                            .put("text_embeddings", productionTextEmbeddings),
+                    )
+                val outputFile = File(parityDirectory, "android-evidence.json")
+                check(!java.nio.file.Files.isSymbolicLink(outputFile.toPath()))
+                outputFile.delete()
+                check(outputFile.createNewFile())
+                outputFile.writeText(output.toString())
             }
-
-            val output = JSONObject()
-                .put("schema", "fotoatlas.model-parity-evidence.v1")
-                .put("runtime_kind", "android-device")
-                .put("runtime", "onnxruntime-android-1.20.0")
-                .put("android_api", Build.VERSION.SDK_INT)
-                .put("contract_sha256", inputs.getString("contract_sha256"))
-                .put("fixture_sha256", inputs.getString("fixture_sha256"))
-                .put("checkpoint_sha256", expectedCheckpointSha256)
-                .put("bundle_sha256", expectedBundleSha256)
-                .put("manifest_sha256", sha256(bundleManifestBytes(bundle)))
-                .put("android_profile_hash", manifest.profileHash)
-                .put("provenance_sha256", sha256(provenanceUrl.toByteArray(Charsets.UTF_8)))
-                .put("license_expression", licenseExpression)
-                .put("license_reviewed", true)
-                .put(
-                    "direct_inputs",
-                    JSONObject()
-                        .put("image_shape", direct.getJSONArray("image_shape"))
-                        .put("image_channels", direct.getJSONArray("image_channels"))
-                        .put("token_shape", direct.getJSONArray("token_shape"))
-                        .put("token_ids", direct.getJSONArray("token_ids")),
-                )
-                .put(
-                    "production_inputs",
-                    JSONObject()
-                        .put("image_tensors", productionTensors)
-                        .put("token_ids", tokenIds),
-                )
-                .put(
-                    "direct",
-                    JSONObject()
-                        .put("image_embeddings", directImageEmbeddings)
-                        .put("text_embeddings", directTextEmbeddings),
-                )
-                .put(
-                    "production",
-                    JSONObject()
-                        .put("image_embeddings", productionImageEmbeddings)
-                        .put("text_embeddings", productionTextEmbeddings),
-                )
-            val outputFile = File(parityDirectory, "android-evidence.json")
-            check(!java.nio.file.Files.isSymbolicLink(outputFile.toPath()))
-            outputFile.delete()
-            check(outputFile.createNewFile())
-            outputFile.writeText(output.toString())
+        } finally {
+            deleteTreeSafely(scratchDirectory)
         }
-        modelDirectory.deleteRecursively()
+    }
+
+    private fun checkPrivateChild(parent: File, child: File) {
+        check(!java.nio.file.Files.isSymbolicLink(child.toPath()))
+        check(child.canonicalFile.parentFile == parent.canonicalFile)
+    }
+
+    private fun deleteTreeSafely(directory: File) {
+        if (!java.nio.file.Files.exists(
+                directory.toPath(),
+                java.nio.file.LinkOption.NOFOLLOW_LINKS,
+            )
+        ) return
+        java.nio.file.Files.walkFileTree(
+            directory.toPath(),
+            object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                override fun visitFile(
+                    file: java.nio.file.Path,
+                    attributes: java.nio.file.attribute.BasicFileAttributes,
+                ): java.nio.file.FileVisitResult {
+                    java.nio.file.Files.deleteIfExists(file)
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(
+                    dir: java.nio.file.Path,
+                    error: java.io.IOException?,
+                ): java.nio.file.FileVisitResult {
+                    if (error != null) throw error
+                    java.nio.file.Files.deleteIfExists(dir)
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+            },
+        )
     }
 
     private fun bundleManifestBytes(bundle: File): ByteArray =
@@ -252,5 +307,6 @@ class AndroidParityExportTest : InstrumentationTestCase() {
 
     companion object {
         private const val CONTRACT_SHA256 = "ce0879541d844d2d331572605dcf17e80d164b944024387625b0fffa73227f86"
+        private val IMAGE_FORMATS = setOf("jpg", "png")
     }
 }
