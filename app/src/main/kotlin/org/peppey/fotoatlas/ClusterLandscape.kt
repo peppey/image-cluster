@@ -34,10 +34,7 @@ internal object ClusterLandscapeLayout {
                 val memberIds = members.map(PhotoVector::id)
                 val stableKey = memberIds.joinToString("") { "${it.length}:$it;" }
                 val centerKey = cluster.center.joinToString(",") { java.lang.Float.toHexString(it) }
-                val memberVectorKey = members.joinToString("|") { member ->
-                    "${member.id}:${member.vector.joinToString(",") { java.lang.Float.toHexString(it) }}"
-                }
-                val stableOrderKey = "${cluster.id}|$centerKey|$memberVectorKey"
+                val stableOrderKey = "${cluster.id}|$centerKey"
                 Triple(index, members, stableKey to stableOrderKey)
             }
         }.sortedWith(compareBy({ it.third.first }, { it.third.second }))
@@ -46,7 +43,7 @@ internal object ClusterLandscapeLayout {
         val maxCount = entries.maxOf { it.second.size }
         val radii = entries.map { (_, members, _) ->
             val countScale = sqrt(members.size.toFloat() / maxCount)
-            minOf(width, height, preferredCellSize) * (0.32f + 0.06f * countScale)
+            (minOf(width, height, preferredCellSize) * (0.32f + 0.06f * countScale))
                 .coerceAtLeast(10f)
         }
         val targets = cosineTargets(entries, clusters, width, height, radii)
@@ -311,4 +308,30 @@ internal object ClusterLandscapeLayout {
             val dy = y - island.centerY
             dx * dx + dy * dy <= island.radius * island.radius
         }
+}
+
+internal class ClusterLandscapeLayoutCache(
+    private val clusters: List<PhotoCluster>,
+) {
+    private var cachedWidth = Float.NaN
+    private var cachedHeight = Float.NaN
+    private var cachedCellSize = Float.NaN
+    private var cachedIslands: List<ClusterIsland> = emptyList()
+
+    fun layout(width: Float, height: Float, preferredCellSize: Float): List<ClusterIsland> {
+        if (width != cachedWidth || height != cachedHeight ||
+            preferredCellSize != cachedCellSize
+        ) {
+            cachedIslands = ClusterLandscapeLayout.layout(
+                clusters,
+                width,
+                height,
+                preferredCellSize,
+            )
+            cachedWidth = width
+            cachedHeight = height
+            cachedCellSize = preferredCellSize
+        }
+        return cachedIslands
+    }
 }

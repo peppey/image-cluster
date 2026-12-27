@@ -903,7 +903,7 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Clusterlandschaft · heuristische Gruppen")
-            .setMessage("Gruppen beruhen auf lokalen Vektoren und den aktiven Dateiname-/Jahresfiltern. Positionen dienen der Navigation und stellen keine zusätzliche Ähnlichkeitsmessung dar. Es werden keine Personen oder Themen benannt. Höchstens $MAX_CLUSTER_PHOTOS passende Bilder.")
+            .setMessage("Gruppen beruhen auf lokalen Vektoren und den aktiven Dateiname-/Jahresfiltern. Inselpositionen approximieren die Ähnlichkeit ihrer Zentren; sie sind weder exakte Distanzen noch zusätzliche Ähnlichkeitswerte. Es werden keine Personen oder Themen benannt. Höchstens $MAX_CLUSTER_PHOTOS passende Bilder.")
             .setView(dialogContent)
             .setPositiveButton("Schließen", null)
             .show()
@@ -999,6 +999,7 @@ class MainActivity : Activity() {
         private val clusters: List<PhotoCluster>,
         private val onIslandClick: (ClusterIsland) -> Unit,
     ) : View(this@MainActivity) {
+        private val layoutCache = ClusterLandscapeLayoutCache(clusters)
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private val scaleDetector = ScaleGestureDetector(
             context,
@@ -1070,16 +1071,14 @@ class MainActivity : Activity() {
             setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec))
         }
 
+        private fun currentIslands(): List<ClusterIsland> =
+            layoutCache.layout(width.toFloat(), height.toFloat(), dp(112).toFloat())
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             canvas.drawColor(Color.rgb(248, 248, 244))
             if (clusters.isEmpty()) return
-            val islands = ClusterLandscapeLayout.layout(
-                clusters,
-                width.toFloat(),
-                height.toFloat(),
-                dp(112).toFloat(),
-            )
+            val islands = currentIslands()
             val save = canvas.save()
             canvas.translate(width / 2f + panX, height / 2f + panY)
             canvas.scale(zoom, zoom)
@@ -1129,12 +1128,7 @@ class MainActivity : Activity() {
                     if (!moved && !scaleDetector.isInProgress) {
                         val baseX = (event.x - width / 2f - panX) / zoom + width / 2f
                         val baseY = (event.y - height / 2f - panY) / zoom + height / 2f
-                        val islands = ClusterLandscapeLayout.layout(
-                            clusters,
-                            width.toFloat(),
-                            height.toFloat(),
-                            dp(112).toFloat(),
-                        )
+                        val islands = currentIslands()
                         ClusterLandscapeLayout.hitTest(islands, baseX, baseY)?.let(onIslandClick)
                     }
                     performClick()

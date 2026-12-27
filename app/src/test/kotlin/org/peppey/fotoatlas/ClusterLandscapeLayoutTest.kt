@@ -1,6 +1,8 @@
 package org.peppey.fotoatlas
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -104,30 +106,34 @@ class ClusterLandscapeLayoutTest {
 
     @Test
     fun cosineNeighborsProjectCloserAndInvalidCentersUseGridFallback() {
-        val leftNear = cluster("left-near", 3).copy(center = floatArrayOf(1f, 0f))
-        val leftMid = cluster("left-mid", 3).copy(center = floatArrayOf(0.99f, 0.1f))
-        val rightNear = cluster("right-near", 3).copy(center = floatArrayOf(-1f, 0f))
-        val rightMid = cluster("right-mid", 3).copy(center = floatArrayOf(-0.99f, 0.1f))
+        val leftNear = cluster("aa-1", 3).copy(center = floatArrayOf(1f, 0f))
+        val rightNear = cluster("bb-1", 3).copy(center = floatArrayOf(-1f, 0f))
+        val leftMid = cluster("cc-1", 3).copy(center = floatArrayOf(0.99f, 0.1f))
+        val rightMid = cluster("dd-1", 3).copy(center = floatArrayOf(-0.99f, 0.1f))
         val layout = ClusterLandscapeLayout.layout(
-            listOf(leftNear, rightMid, leftMid, rightNear),
+            listOf(leftNear, rightNear, leftMid, rightMid),
             600f,
             360f,
             112f,
         )
 
-        fun distance(leftIndex: Int, rightIndex: Int): Float {
-            val a = layout.first { it.clusterIndex == leftIndex }
-            val b = layout.first { it.clusterIndex == rightIndex }
+        fun distance(leftId: String, rightId: String): Float {
+            val a = layout.first { it.stableKey.contains(leftId) }
+            val b = layout.first { it.stableKey.contains(rightId) }
             return kotlin.math.hypot(a.centerX - b.centerX, a.centerY - b.centerY)
         }
-        val leftDistance = distance(0, 2)
-        val crossDistance = distance(0, 3)
+        val cosineNeighborDistance = distance("aa-1", "cc-1") +
+            distance("bb-1", "dd-1")
+        val dissimilarDistance = distance("aa-1", "bb-1") +
+            distance("cc-1", "dd-1")
         assertTrue("cosine-near islands should be closer than dissimilar islands",
-            leftDistance < crossDistance)
+            cosineNeighborDistance < dissimilarDistance)
+        assertTrue("island radius must remain within viewport scale",
+            layout.all { it.radius in 10f..100f })
         assertTrue(layout.all { it.centerX.isFinite() && it.centerY.isFinite() && it.radius.isFinite() })
 
         val reversed = ClusterLandscapeLayout.layout(
-            listOf(rightNear, leftMid, rightMid, leftNear),
+            listOf(rightMid, leftMid, rightNear, leftNear),
             600f,
             360f,
             112f,
@@ -200,6 +206,22 @@ class ClusterLandscapeLayoutTest {
                     a.radius + b.radius)
             }
         }
+    }
+
+    @Test
+    fun layoutCacheReusesIslandsUntilViewportOrCellSizeChanges() {
+        val cache = ClusterLandscapeLayoutCache(
+            listOf(
+                cluster("aa-1", 2).copy(center = floatArrayOf(1f, 0f)),
+                cluster("bb-1", 2).copy(center = floatArrayOf(0f, 1f)),
+            ),
+        )
+        val first = cache.layout(360f, 300f, 112f)
+        assertSame(first, cache.layout(360f, 300f, 112f))
+        assertNotSame(first, cache.layout(400f, 300f, 112f))
+        val resized = cache.layout(400f, 300f, 112f)
+        assertSame(resized, cache.layout(400f, 300f, 112f))
+        assertNotSame(resized, cache.layout(400f, 300f, 96f))
     }
 
     private fun cluster(prefix: String, count: Int) = PhotoCluster(
