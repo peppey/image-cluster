@@ -61,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var screenScroll: ScrollView
     private lateinit var sections: List<View>
     private lateinit var navigation: List<Button>
+    private var displayedPhotos: List<PhotoRecord> = emptyList()
     private var currentSection = 0
     private val worker = Executors.newSingleThreadExecutor()
     private val stopped = AtomicBoolean(false)
@@ -185,14 +186,18 @@ class MainActivity : Activity() {
             setTextColor(0xff172c36.toInt())
             contentDescription = "Fotoatlas, ausgewählte Fotos"
         })
+        val navRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val navRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        navRows.addView(navRow)
+        navRows.addView(navRow2)
         navigation = listOf("Bilder", "Cluster", "Suche", "Einstellungen").mapIndexed { index, label ->
-            button(label) { selectSection(index) }.also { navRow.addView(it) }
+            button(label) { selectSection(index) }.apply {
+                setAllCaps(false)
+                (if (index < 2) navRow else navRow2).addView(this, weighted())
+            }
         }
-        page.addView(android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(navRow)
-        })
+        page.addView(navRows)
         status = TextView(this).apply {
             text = "Deine Fotos bleiben an ihrem Speicherort. Fotoatlas liest nur, was du auswählst."
             textSize = 14f
@@ -238,6 +243,11 @@ class MainActivity : Activity() {
             columnCount = 3
             useDefaultMargins = true
             contentDescription = "Bilderraster"
+            addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if (right - left > 0 && right - left != oldRight - oldLeft) {
+                    post { if (!isDestroyed) renderPhotos(displayedPhotos) }
+                }
+            }
         }
         gallery.addView(photoGrid, LinearLayout.LayoutParams(-1, -2))
 
@@ -550,12 +560,6 @@ class MainActivity : Activity() {
             "Auswahl hinzugefügt. Tippe auf „Bilder aktualisieren“, um die Bilder einzulesen."
         }
 
-        internal fun shouldIndexFirstPhotoSelection(
-            hadSources: Boolean,
-            selectedCount: Int,
-            savedSourceCount: Int,
-            scanning: Boolean,
-        ): Boolean = !hadSources && selectedCount > 0 && savedSourceCount > 0 && !scanning
         status.contentDescription = status.text
     }
 
@@ -1632,11 +1636,13 @@ class MainActivity : Activity() {
 
     private fun renderPhotos(photos: List<PhotoRecord>) {
         if (!::photoGrid.isInitialized) return
-        val availableWidth = (resources.displayMetrics.widthPixels - dp(40)).coerceAtLeast(dp(48))
-        val columns = (availableWidth / dp(112)).coerceIn(1, 3)
+        displayedPhotos = photos
+        val availableWidth = photoGrid.width
+        if (availableWidth <= 0) return
+        val columns = photoGridColumns(availableWidth, dp(112))
         val cellSize = minOf(dp(140), (availableWidth / columns - dp(12)).coerceAtLeast(dp(48)))
-        photoGrid.columnCount = columns
         photoGrid.removeAllViews()
+        photoGrid.columnCount = columns
         photos.forEach { photo ->
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1674,6 +1680,9 @@ class MainActivity : Activity() {
             photoGrid.addView(TextView(this).apply {
                 text = "Noch keine Bilder hier. Füge Fotos hinzu oder aktualisiere eine ausgewählte Quelle."
                 contentDescription = text
+            }, GridLayout.LayoutParams().apply {
+                width = (availableWidth - dp(16)).coerceAtLeast(0)
+                columnSpec = GridLayout.spec(0, columns)
             })
         }
     }
@@ -1829,3 +1838,13 @@ class MainActivity : Activity() {
         @Volatile private var processCacheCleanupDone = false
     }
 }
+
+internal fun shouldIndexFirstPhotoSelection(
+    hadSources: Boolean,
+    selectedCount: Int,
+    savedSourceCount: Int,
+    scanning: Boolean,
+): Boolean = !hadSources && selectedCount > 0 && savedSourceCount > 0 && !scanning
+
+internal fun photoGridColumns(availableWidth: Int, minimumCellWidth: Int): Int =
+    (availableWidth / minimumCellWidth).coerceIn(1, 3)
