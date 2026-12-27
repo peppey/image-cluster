@@ -107,6 +107,28 @@ vm.runInThisContext(source);
   await hierarchy.onclick({target:{closest:selector =>
     selector === "[data-theme-leaf]" ? {dataset:{themeLeaf:"leaf-2"}} : null}});
   assert(element("#cluster-detail").innerHTML.includes("second.jpg"));
+
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme]" ? {dataset:{theme:"theme-1"}} : null}});
+  const pendingDirectSwitch = hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme-leaf]" ? {dataset:{themeLeaf:"leaf-1"}} : null}});
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme]" ? {dataset:{theme:"theme-2"}} : null}});
+  releaseLeaf({ok:true,json:async()=>({total:1,items:[{id:42,filename:"stale-direct.jpg"}]})});
+  await pendingDirectSwitch;
+  assert(hierarchy.innerHTML.includes("Kuchen"));
+  assert.equal(element("#cluster-detail").innerHTML, "");
+
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme]" ? {dataset:{theme:"theme-1"}} : null}});
+  const pendingBack = hierarchy.onclick({target:{closest:selector =>
+    selector === "[data-theme-leaf]" ? {dataset:{themeLeaf:"leaf-1"}} : null}});
+  await hierarchy.onclick({target:{closest:selector =>
+    selector === "#theme-back" ? {} : null}});
+  releaseLeaf({ok:true,json:async()=>({total:1,items:[{id:42,filename:"stale-back.jpg"}]})});
+  await pendingBack;
+  assert(hierarchy.innerHTML.includes("Themeninseln"));
+  assert.equal(element("#cluster-detail").innerHTML, "");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(

@@ -505,12 +505,15 @@ views.clusters = async (el) => {
   let selected = null, selectedMeta = null, themeOffset = 0;
   let memberItems = [], memberOffset = 0, memberTotal = 0, memberLoading = false;
   let detail = null;
+  const clearMembers = () => {
+    memberRequest++;
+    selected = null;
+    memberLoading = false;
+    if (detail) detail.innerHTML = "";
+  };
   const loadMap = async (offset = 0) => {
     const requestId = ++mapRequest;
-    memberRequest++;
-    memberLoading = false;
-    selected = null;
-    if (detail) detail.innerHTML = "";
+    clearMembers();
     const year = filter.year;
     const params = new URLSearchParams({ offset, limit: PAGE_CLUSTERS });
     const query = yearsQuery();
@@ -694,13 +697,14 @@ views.clusters = async (el) => {
     renderHierarchy();
     hierarchy.onclick = async e => {
       if (e.target.closest("#theme-back")) {
+        clearMembers();
         selectedMeta = null;
-        detail.innerHTML = "";
         renderHierarchy();
         return;
       }
       const page = e.target.closest("[data-theme-page]");
       if (page) {
+        clearMembers();
         themeOffset = Math.max(0, themeOffset + Number(page.dataset.themePage) * 100);
         renderHierarchy();
         hierarchy.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -708,8 +712,8 @@ views.clusters = async (el) => {
       }
       const theme = e.target.closest("[data-theme]");
       if (theme) {
+        clearMembers();
         selectedMeta = data.metaclusters.find(item => item.id === theme.dataset.theme) || null;
-        detail.innerHTML = "";
         renderHierarchy();
         hierarchy.scrollIntoView({ block: "start", behavior: "smooth" });
         return;
@@ -839,11 +843,11 @@ views.clusters = async (el) => {
         ${memberOffset < memberTotal ? `<button class="secondary" id="cluster-more">Weitere Bilder laden</button>` : ""}
         <span class="small muted">${selectedCluster ? `${selectedCluster.count} Bilder im gewählten Filter` : ""}</span>`;
       $("#cluster-close").onclick = () => {
-        selected = null; detail.innerHTML = ""; memberRequest++;
+        clearMembers();
         renderHierarchy();
       };
       $("#cluster-back-themes").onclick = () => {
-        selected = null; selectedMeta = null; detail.innerHTML = ""; memberRequest++;
+        clearMembers(); selectedMeta = null;
         renderHierarchy();
       };
       const more = $("#cluster-more");
