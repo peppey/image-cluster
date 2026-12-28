@@ -256,7 +256,7 @@ internal class PrivateTestApprovalStore(
                 StandardCopyOption.ATOMIC_MOVE,
                 StandardCopyOption.REPLACE_EXISTING,
             )
-            if (previous != null) previous.deleteRecursively()
+            if (previous != null) runCatching { previous.deleteRecursively() }
             true
         } catch (_: Exception) {
             temporary.delete()
