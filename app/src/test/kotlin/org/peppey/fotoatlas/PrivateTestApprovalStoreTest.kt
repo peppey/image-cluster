@@ -29,6 +29,7 @@ class PrivateTestApprovalStoreTest {
         try {
             val bundle = syntheticBundle()
             val signed = signedApproval(bundle)
+            StandardOpenClipIdentity.requireApproved(ModelManifest.parse(manifestBytes()))
             val store = store(directory)
             assertTrue(store.install(ByteArrayInputStream(bundle), signed.first, signed.second))
             var callbacks = 0
@@ -109,6 +110,32 @@ class PrivateTestApprovalStoreTest {
     }
 
     @Test
+    fun rejectsSignedManifestsThatViolateSharedIdentityOrPreviousPrecisionBounds() {
+        val changes = listOf(
+            "profile" to "fotoatlas.invalid.v1",
+            "image_preprocessing" to "invalid",
+            "checkpoint_sha256" to "a".repeat(64),
+            "input_size" to 32,
+            "mean" to org.json.JSONArray(listOf(0.4814546715, 0.4578275, 0.40821073)),
+        )
+        changes.forEach { (field, value) ->
+            val directory = newTempDirectory()
+            try {
+                val changedManifest = JSONObject(manifestBytes().toString(Charsets.UTF_8))
+                    .put(field, value).toString().toByteArray(Charsets.UTF_8)
+                val bundle = syntheticBundle(changedManifest)
+                val signed = signedApproval(bundle, manifestBytes = changedManifest)
+                val store = store(directory)
+                assertFalse(field, store.install(ByteArrayInputStream(bundle), signed.first, signed.second))
+                assertNull(store.useVerifiedArchive { error("Unexpected graph validation") })
+                assertFalse(File(directory, "active-approval").exists())
+            } finally {
+                directory.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
     fun rejectsExpiredApprovalAndPersistedClockRollbackBeforeCallback() {
         val expiredDirectory = newTempDirectory()
         try {
@@ -167,8 +194,11 @@ class PrivateTestApprovalStoreTest {
             nowEpochSeconds = { now },
         )
 
-    private fun signedApproval(bundle: ByteArray, expires: Long = 1767225700L): Pair<ByteArray, ByteArray> {
-        val manifestBytes = manifestBytes()
+    private fun signedApproval(
+        bundle: ByteArray,
+        expires: Long = 1767225700L,
+        manifestBytes: ByteArray = manifestBytes(),
+    ): Pair<ByteArray, ByteArray> {
         val payload = listOf(
             "version=fotoatlas.private-test-approval.v1",
             "purpose=private-test",
@@ -190,14 +220,13 @@ class PrivateTestApprovalStoreTest {
         return payload to signature
     }
 
-    private fun syntheticBundle(): ByteArray {
+    private fun syntheticBundle(manifest: ByteArray = manifestBytes()): ByteArray {
         val artifacts = linkedMapOf(
             "image.onnx" to byteArrayOf(1, 2, 3),
             "text.onnx" to byteArrayOf(4, 5, 6),
             "vocab.json" to "{}".toByteArray(),
             "merges.txt" to "# synthetic fixture\n".toByteArray(),
         )
-        val manifest = manifestBytes(artifacts)
         return ByteArrayOutputStream().use { bytes ->
             ZipOutputStream(bytes).use { zip ->
                 (artifacts + ("manifest.json" to manifest)).forEach { (name, content) ->

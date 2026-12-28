@@ -177,58 +177,18 @@ internal class PrivateTestApprovalStore(
     }
 
     private fun validateManifest(bytes: ByteArray, actualDigests: Map<String, String>): Boolean {
+        val manifest = ModelManifest.parse(bytes)
+        StandardOpenClipIdentity.requireApproved(manifest)
+        if (manifest.digests.any { (name, digest) -> actualDigests[name] != digest }) return false
         val json = JSONObject(bytes.toString(Charsets.UTF_8))
-        if (json.getString("profile") != APPROVED_PROFILE ||
-            json.getString("model_id") != APPROVED_MODEL_ID ||
-            json.getString("checkpoint_sha256") != APPROVED_CHECKPOINT ||
-            json.getString("source_url") !in APPROVED_SOURCES ||
-            json.getString("image_preprocessing") != IMAGE_PREPROCESSING ||
-            json.getString("image_loader_profile") != IMAGE_LOADER_PROFILE ||
-            json.getString("tokenizer_profile") != TOKENIZER_PROFILE ||
-            json.getString("text_normalization") != TEXT_NORMALIZATION ||
-            json.getString("exporter") != EXPORTER ||
-            json.getString("open_clip_version") != OPEN_CLIP_VERSION ||
-            json.getString("torch_version") != TORCH_VERSION ||
-            json.getString("onnx_version") != ONNX_VERSION ||
-            json.getInt("opset") != 17 ||
-            json.getInt("embedding_dimensions") != 512 ||
-            json.getInt("input_size") != 224 ||
-            json.getInt("context_length") != 77 ||
-            json.getLong("start_token") != 49406L ||
-            json.getLong("end_token") != 49407L ||
-            json.getLong("pad_token") != 0L ||
-            !json.getString("name").isSafeDisplayText(80) ||
-            !json.getString("version").isSafeDisplayText(80) ||
-            !json.getString("license_expression").isSafeDisplayText(128)
-        ) return false
-        if (!json.getJSONArray("image_shape").longsEqual(1, 3, 224, 224) ||
-            !json.getJSONArray("text_shape").longsEqual(1, 77) ||
-            !json.getJSONArray("mean").doublesEqual(0.48145466, 0.4578275, 0.40821073) ||
-            !json.getJSONArray("std").doublesEqual(0.26862954, 0.26130258, 0.27577711)
-        ) return false
-        listOf("image_input", "image_output", "text_input", "text_output").forEach {
-            val tensorName = json.getString(it)
-            if (tensorName.isBlank() || tensorName.length > 128) return false
-        }
-        val declared = json.getJSONObject("sha256")
-        if (declared.length() != ARTIFACTS.size - 1) return false
-        ARTIFACTS.filterNot { it == MANIFEST_NAME }.forEach { name ->
-            if (declared.optString(name) != actualDigests[name]) return false
-        }
-        return true
+        // Preserve the store's original bounds on the signed decimal values before float rounding.
+        return json.getJSONArray("mean").doublesEqual(0.48145466, 0.4578275, 0.40821073) &&
+            json.getJSONArray("std").doublesEqual(0.26862954, 0.26130258, 0.27577711)
     }
-
-    private fun org.json.JSONArray.longsEqual(vararg expected: Long): Boolean =
-        length() == expected.size && expected.indices.all { getLong(it) == expected[it] }
 
     private fun org.json.JSONArray.doublesEqual(vararg expected: Double): Boolean =
         length() == expected.size && expected.indices.all {
             kotlin.math.abs(getDouble(it) - expected[it]) < 0.00000001
-        }
-
-    private fun String.isSafeDisplayText(maxLength: Int): Boolean =
-        isNotBlank() && length in 1..maxLength && none {
-            it.isISOControl() || it.code in 0x202a..0x202e || it.code in 0x2066..0x2069
         }
 
     private fun readLastTime(root: File, now: Long): Long? {
@@ -371,24 +331,6 @@ internal class PrivateTestApprovalStore(
 
     companion object {
         private const val APPROVED_APPLICATION_ID = "org.peppey.fotoatlas.privatetest"
-        private const val APPROVED_PROFILE = "fotoatlas.android-onnx.v1"
-        private const val APPROVED_MODEL_ID = "open_clip:ViT-B-32:laion2b_s34b_b79k"
-        private const val APPROVED_CHECKPOINT =
-            "ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6"
-        private const val IMAGE_PREPROCESSING =
-            "rgb-white-short-edge-bilinear-center-crop-mean-std-v1"
-        private const val IMAGE_LOADER_PROFILE = "android-bitmapfactory-sampled-exif-transpose-v1"
-        private const val TOKENIZER_PROFILE = "fotoatlas.byte-bpe-lowercase-whitespace-v1"
-        private const val TEXT_NORMALIZATION = "unicode-lowercase-whitespace-delimited-v1"
-        private const val EXPORTER = "fotoatlas-android-export/1.0.0"
-        private const val OPEN_CLIP_VERSION = "2.24.0"
-        private const val TORCH_VERSION = "2.10.0"
-        private const val ONNX_VERSION = "1.21.0"
-        private const val SOURCE =
-            "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K"
-        private const val CHECKPOINT_SOURCE =
-            "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K/blob/main/open_clip_model.safetensors"
-        private val APPROVED_SOURCES = setOf(SOURCE, CHECKPOINT_SOURCE)
         private const val ARCHIVE_NAME = "model.zip"
         private const val PAYLOAD_NAME = "approval.payload"
         private const val SIGNATURE_NAME = "approval.signature"
