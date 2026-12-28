@@ -341,6 +341,19 @@ persisted grants. Its permissions and model restrictions are unchanged. It is
 a debuggable test build, not a release or approval for real models. The
 regular app remains `org.peppey.fotoatlas`.
 
+An isolated `PrivateTestApprovalStore` can atomically retain a bounded signed
+archive and its separately supplied descriptor/signature, then revalidate the
+signature, exact manifest bytes, package identity and every declared artifact
+hash before invoking a caller-supplied graph-validation boundary. It also
+persists the greatest observed device time in app-private storage and rejects
+an absent, malformed, or lower subsequent time. This is best-effort rollback
+detection, not tamper-proof time: a rooted device or restored private-data
+backup can roll back the record. It is currently a testable component only;
+no trust key is configured and it is not wired to model import, reload,
+activation, or ONNX sessions. The regular and private application paths
+therefore remain fail-closed. Its tests use synthetic archive bytes and a
+short-lived test key only.
+
 Model archive snapshots and import staging check the destination filesystem's
 reported usable bytes before creating files and before each bounded write.
 They reserve 16 MiB for unrelated app/system activity, check the actual archive
@@ -352,12 +365,13 @@ remain independent. I/O or capacity failure aborts staging and preserves the
 active-model pointer and previously installed models.
 
 Any future model reload/revalidation work must verify the exact signed archive
-and manifest descriptor again and re-hash installed artifacts; it must not
-trust a previously accepted descriptor alone. Since no source archive is
-retained with the installed model, a future re-import/recovery flow must
-account for the archive and a complete extracted staging copy coexisting, plus
-the safety reserve, before it starts. These checks do not add an approval
-integration or change the current real-model activation gates.
+and manifest descriptor again and re-hash installed artifacts before graph
+validation; it must not trust a previously accepted descriptor alone. Since no
+source archive is retained with the installed model, a future re-import or
+recovery flow must account for the archive and a complete extracted staging
+copy coexisting, plus the safety reserve, before it starts. These checks do
+not add an approval integration or change the current real-model activation
+gates.
 
 The normal app keeps the gallery usable and shows an optional model setup
 action. When no approved real package is available, setup is reported as
