@@ -16,7 +16,7 @@ internal object PhotoBitmapDecoder {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
             bounds.outWidth.toLong() * bounds.outHeight > MAX_IMAGE_PIXELS
         ) return null
-        val options = BitmapFactory.Options()
+        val options = BitmapFactory.Options().apply { inSampleSize = 1 }
         while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > maxDimension) {
             options.inSampleSize *= 2
         }

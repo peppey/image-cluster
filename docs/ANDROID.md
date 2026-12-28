@@ -44,17 +44,17 @@ After a complete, error-free source scan, entries no longer present in that
 source are removed from the local catalog. Cancellation, traversal limits,
 permission loss, and provider or file errors preserve existing entries.
 The Android database is independent of the desktop database.
-Users can select an ONNX model package through the document picker; its provider
-may be remote, but the app never fetches models itself. Before import, the app
-copies the bounded archive into private staging, calculates and displays its
-actual byte size and ZIP SHA-256, and shows manifest values as unverified
-declarations. The user must enter that package SHA-256 from an independently
-trusted channel and explicitly accept that the ONNX graphs will be executed.
-Import then uses the same private snapshot, validates a strict versioned
-manifest, checks hashes for every model/tokenizer artifact and supported fixed
-tensor shapes, and runs image- and text-encoder smoke inference before
-activation. A fingerprint match establishes byte equality only; it does not
-prove model provenance, license rights, or safety. Image vectors are normalized float32 values stored in the
+The model setup is currently unavailable in both application variants: no
+independently trusted approval key is configured and real provisioning is
+disabled. The prepared private-test setup selects three separate inputs via
+the document picker: the ZIP model package, signed approval descriptor and
+its binary signature. It never asks the user to provide the trust key or to
+confirm a ZIP fingerprint as approval. It opens no document provider while
+the gate is closed; when authorized in a future build, the provider may be
+remote but the app does not fetch models itself. The signed transaction
+stages the exact archive privately, validates the manifest and hashes, checks
+the pinned authority, application identity and expiry, then validates and
+probes both graphs before selecting a generation. Image vectors are normalized float32 values stored in the
 app-private SQLite database, keyed by photo SHA-256 and the complete model
 profile hash. Re-indexing fills missing vectors for unchanged catalog entries.
 Text search runs the selected text encoder and ranks all matching stored
@@ -64,7 +64,7 @@ The full home view scrolls vertically, the gallery column count adapts to
 available width, invalid years are reported, and the current filename/year
 filters also constrain cluster candidates. The active model and embedding
 coverage remain visible. Model import shows a spinner and can be cancelled
-during the bounded preview, archive extraction, and validation; provider reads
+during the bounded descriptor/signature read, archive extraction, and validation; provider reads
 and a running ONNX call may not stop immediately after cancellation.
 
 An imported package is a ZIP with exactly these entries:
@@ -97,8 +97,9 @@ digest, provenance reference, and reviewed license. The provenance URL and
 license expression are included as declarations, not independently verified
 facts; URLs containing credentials, query strings, or fragments are rejected.
 No model is downloaded or uploaded. The result shows the ZIP size and ZIP
-SHA-256, which differ from the checkpoint SHA-256; transfer the package
-fingerprint separately through a trusted channel for Android import. Existing
+SHA-256, which differ from the checkpoint SHA-256. These hashes are needed for
+a separately issued signed approval; they cannot authorize Android import by
+themselves. Existing
 destinations require an explicit replacement confirmation.
 
 The exporter accepts
@@ -247,9 +248,9 @@ embedding or ranking parity tests. The exporter has not yet been validated with
 a real licensed checkpoint, and no weights are included or automatically
 downloaded. Therefore it is an offline export tool, not a verified production
 model delivery; no production semantic quality or parity is claimed.
-The fingerprint is an explicit user-supplied trust decision, not a signature
-or a repository-maintained allowlist. Import only from independently trusted
-sources: ONNX graphs are native-runtime inputs and this app does not yet enforce
+A fingerprint alone establishes byte equality, not approval. The private-test
+transaction requires the independently pinned authority's signature. ONNX
+graphs are native-runtime inputs and this app does not yet enforce
 comprehensive limits on internal graph memory or compute. Inference uses
 sequential execution with one intra-/inter-op thread, but a malicious trusted
 graph can still exhaust device resources.
@@ -327,12 +328,11 @@ is exclusive. Validity is limited to 366 days and dates from 2025 through
 2099. The signature is raw RSA PKCS#1 v1.5 with SHA-256 over the exact bytes;
 the separately supplied trusted public key is DER SubjectPublicKeyInfo (RSA
 2048–4096 bits), never a key taken from the payload or package. Both hashes
-must be calculated independently from the actual manifest and archive by any
-future caller. The verifier is not connected to builds, import, reload or
-inference, and no authority is configured. A future integration must anchor
-the public key independently, obtain its own application ID, verify bytes at
-use and handle clock rollback;
-offline device time is not a production trust guarantee.
+are calculated independently from the actual manifest and archive by the
+signed-generation transaction and reload. Build-time provisioning and actual
+model activation remain disabled. No authority is configured; any future
+provisioning must independently anchor the public key. Offline device time
+is not a production trust guarantee.
 
 The `privateDebug` build type is a separately installable **Fotoatlas Test**
 app (`org.peppey.fotoatlas.privatetest`). Android gives it a separate private
@@ -341,18 +341,27 @@ persisted grants. Its permissions and model restrictions are unchanged. It is
 a debuggable test build, not a release or approval for real models. The
 regular app remains `org.peppey.fotoatlas`.
 
-An isolated `PrivateTestApprovalStore` can atomically retain a bounded signed
-archive and its separately supplied descriptor/signature, then revalidate the
-signature, exact manifest bytes, package identity and every declared artifact
-hash before invoking a caller-supplied graph-validation boundary. It also
+The `PrivateTestApprovalStore` prepares a bounded signed archive, its
+separately supplied descriptor/signature and extracted model files together
+in one private staging generation. It checks the signature, exact manifest
+bytes, package identity and declared artifact hashes before the shared
+importer's graph-validation boundary. Only after validation and rechecking
+the retained bytes and time does it atomically replace the single generation
+pointer; a failed replacement retains the previous generation. It also
 persists the greatest observed device time in app-private storage and rejects
 an absent, malformed, or lower subsequent time. This is best-effort rollback
 detection, not tamper-proof time: a rooted device or restored private-data
-backup can roll back the record. It is currently a testable component only;
-no trust key is configured and it is not wired to model import, reload,
-activation, or ONNX sessions. The regular and private application paths
-therefore remain fail-closed. Its tests use synthetic archive bytes and a
-short-lived test key only.
+backup can roll back the record. The app's status, semantic search,
+clustering and indexing now select only this signed generation. The app checks
+its actual application identity and the existing disabled provisioning flag;
+no independently trusted key is configured. Both app variants remain
+fail-closed, and the old unsigned model pointer is not a fallback. The
+previous unsigned import confirmation has been removed. The prepared UI and
+reload share the same application gate; the UI explains the disabled state
+and opens no provider without an independently provisioned trust anchor and
+a separately authorized build flag. Key provisioning and actual activation
+remain future work. Transaction, setup-input and reload tests use synthetic
+archive bytes, ephemeral test keys and a stub graph boundary.
 
 Model archive snapshots and import staging check the destination filesystem's
 reported usable bytes before creating files and before each bounded write.
@@ -362,16 +371,15 @@ extracting. Import temporarily needs free space for the actual expanded
 archive contents plus that reserve; the archive itself is already consuming
 space in the same private filesystem. The existing archive and entry limits
 remain independent. I/O or capacity failure aborts staging and preserves the
-active-model pointer and previously installed models.
+previous signed generation pointer and previously installed models.
 
-Any future model reload/revalidation work must verify the exact signed archive
-and manifest descriptor again and re-hash installed artifacts before graph
-validation; it must not trust a previously accepted descriptor alone. Since no
-source archive is retained with the installed model, a future re-import or
-recovery flow must account for the archive and a complete extracted staging
-copy coexisting, plus the safety reserve, before it starts. These checks do
-not add an approval integration or change the current real-model activation
-gates.
+The signed generation retains the source archive and extracted model together.
+Reload revalidates the signed archive, descriptor, recorded time, exact manifest
+and installed artifact hashes before the graph probe and again before model
+use. It does not trust a previously accepted descriptor alone. A re-import or recovery flow must
+account for the archive and a complete extracted staging copy coexisting, plus
+the safety reserve. The legacy model importer does not retain the archive.
+No current real-model activation gate has changed.
 
 The normal app keeps the gallery usable and shows an optional model setup
 action. When no approved real package is available, setup is reported as

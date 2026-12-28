@@ -186,12 +186,392 @@ class PrivateTestApprovalStoreTest {
         }
     }
 
-    private fun store(directory: File, key: ByteArray? = authority.public.encoded, appId: String = PRIVATE_APP_ID) =
-        PrivateTestApprovalStore(
+    @Test
+    fun commitsOnlyOneGenerationAfterSignedExtractionAndGraphValidation() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            var graphCalls = 0
+            val store = store(directory, graphValidation = { manifest, root, _ ->
+                graphCalls++
+                assertFalse(File(directory, "active-approval").exists())
+                assertFalse(File(directory, "active-model").exists())
+                assertEquals(manifest.profileHash, ModelManifest.parse(File(root, "manifest.json").readBytes()).profileHash)
+                manifest.digests.forEach { (name, expected) ->
+                    assertEquals(expected, sha256(File(root, name).readBytes()))
+                }
+            })
+            assertTrue(store.install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            assertEquals(1, graphCalls)
+            val active = activeDirectory(directory)
+            assertTrue(File(active, "model/image.onnx").isFile)
+            assertTrue(File(active, "model.zip").readBytes().contentEquals(bundle))
+            assertEquals(setOf("active-approval", active.name), directory.list()?.toSet())
+            assertFalse(File(directory, "active-model").exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun graphFailureCancellationIoFailureAndChangedFilesPreservePreviousGeneration() {
+        val directory = newTempDirectory()
+        try {
+            val original = syntheticBundle()
+            val signed = signedApproval(original)
+            assertTrue(store(directory).install(ByteArrayInputStream(original), signed.first, signed.second))
+            val before = activeDirectory(directory)
+            val manifest = JSONObject(manifestBytes().toString(Charsets.UTF_8))
+                .put("version", "replacement").toString().toByteArray(Charsets.UTF_8)
+            val replacement = syntheticBundle(manifest)
+            val nextSignature = signedApproval(replacement, manifestBytes = manifest)
+            fun unchanged() {
+                assertEquals(before, activeDirectory(directory))
+                assertEquals(setOf("active-approval", before.name), directory.list()?.toSet())
+                assertTrue(File(before, "model.zip").readBytes().contentEquals(original))
+                assertTrue(File(before, "model/manifest.json").readBytes().contentEquals(manifestBytes()))
+            }
+            var graphCalls = 0
+            val failedGraph = store(directory, graphValidation = { _, _, _ ->
+                graphCalls++
+                throw IllegalArgumentException("synthetic graph rejection")
+            })
+            assertFalse(failedGraph.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second))
+            assertEquals(1, graphCalls)
+            unchanged()
+
+            var cancelled = false
+            val cancelledGraph = store(directory, graphValidation = { _, _, _ -> cancelled = true })
+            assertFalse(cancelledGraph.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second) { cancelled })
+            unchanged()
+
+            val brokenStream = object : ByteArrayInputStream(replacement) {
+                override fun close() { throw java.io.IOException("synthetic close failure") }
+            }
+            assertFalse(store(directory).install(brokenStream, nextSignature.first, nextSignature.second))
+            unchanged()
+
+            val tampered = store(directory, graphValidation = { _, root, _ -> File(root, "image.onnx").writeText("changed") })
+            assertFalse(tampered.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second))
+            unchanged()
+
+            val insufficientSpace = store(directory, usableSpaceBytes = { 0L })
+            assertFalse(insufficientSpace.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second))
+            unchanged()
+
+            var extractionExhausted = false
+            val extractionFailure = store(directory, usableSpaceBytes = { root ->
+                if (root.listFiles().orEmpty().any { it.name.startsWith(".approval-") &&
+                        File(it, "model/image.onnx").exists()
+                    }
+                ) {
+                    extractionExhausted = true
+                    0L
+                } else Long.MAX_VALUE
+            })
+            assertFalse(extractionFailure.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second))
+            assertTrue(extractionExhausted)
+            unchanged()
+
+            val originalNow = now
+            val expiredDuringGraph = store(directory, graphValidation = { _, _, _ -> now = 1767225700L })
+            assertFalse(expiredDuringGraph.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second))
+            now = originalNow
+            unchanged()
+
+            val valid = store(directory, graphValidation = { _, _, _ ->
+                assertEquals(before, activeDirectory(directory))
+                assertTrue(File(before, "model.zip").readBytes().contentEquals(original))
+            })
+            assertTrue(valid.install(ByteArrayInputStream(replacement), nextSignature.first, nextSignature.second))
+            val after = activeDirectory(directory)
+            assertTrue(after != before)
+            assertEquals(setOf("active-approval", after.name), directory.list()?.toSet())
+            assertTrue(File(after, "model/manifest.json").readBytes().contentEquals(manifest))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun invalidApprovalNeverReachesGraphAndCorruptInstalledModelNeverReachesReloadCallback() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            var graphCalls = 0
+            val store = store(directory, graphValidation = { _, _, _ -> graphCalls++ })
+            assertFalse(store.install(ByteArrayInputStream(bundle), signed.first, signed.second.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }))
+            assertEquals(0, graphCalls)
+            assertTrue(directory.listFiles().orEmpty().isEmpty())
+            assertTrue(store.install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            assertEquals(1, graphCalls)
+            File(activeDirectory(directory), "model/manifest.json").appendText(" ")
+            var reloadCalls = 0
+            assertNull(store.useVerifiedArchive { reloadCalls++; true })
+            assertEquals(0, reloadCalls)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun signedReloadChecksNewStoreBeforeGraphAndConsumerWithoutLegacyPointer() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            assertTrue(store(directory).install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            val active = activeDirectory(directory)
+            val calls = mutableListOf<String>()
+            val reloaded = store(directory, graphValidation = { model, root, _ ->
+                assertEquals(File(active, "model"), root)
+                assertEquals("test-1", model.version)
+                calls += "graph"
+            }).useVerifiedModel { model ->
+                assertEquals(File(active, "model"), model.root)
+                assertEquals("test-1", model.manifest.version)
+                calls += "consumer"
+                model.manifest.profileHash
+            }
+            assertNotNull(reloaded)
+            assertEquals(listOf("graph", "consumer"), calls)
+            assertEquals(active, activeDirectory(directory))
+            assertFalse(File(directory, "active-model").exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun signedReloadRejectsTamperedComponentsBeforeGraphOrConsumer() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            assertTrue(store(directory).install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            val generation = activeDirectory(directory)
+            val files = listOf(
+                "approval.payload", "approval.signature", "model.zip", "last-observed-time",
+                "model/manifest.json", "model/image.onnx", "model/text.onnx", "model/vocab.json", "model/merges.txt",
+            )
+            var graphCalls = 0
+            val validation = store(directory, graphValidation = { _, _, _ -> graphCalls++ })
+            files.forEach { path ->
+                val file = File(generation, path)
+                val original = file.readBytes()
+                try {
+                    file.writeBytes(original + byteArrayOf(1))
+                    var consumerCalls = 0
+                    assertNull(path, validation.useVerifiedModel { consumerCalls++; true })
+                    assertEquals(path, 0, consumerCalls)
+                    assertEquals(generation, activeDirectory(directory))
+                } finally {
+                    file.writeBytes(original)
+                }
+            }
+            assertNull(store(directory, key = null, graphValidation = { _, _, _ -> error("No trust") }).useVerifiedModel { true })
+            assertNull(store(directory, appId = "org.peppey.fotoatlas", graphValidation = { _, _, _ -> error("Wrong app") }).useVerifiedModel { true })
+            now += 20
+            assertTrue(store(directory).useVerifiedModel { true } == true)
+            now -= 1
+            assertNull(validation.useVerifiedModel { true })
+            now = 1767225700L
+            assertNull(validation.useVerifiedModel { true })
+            assertEquals(0, graphCalls)
+        } finally {
+            directory.deleteRecursively()
+            now = 1767225600L
+        }
+    }
+
+    @Test
+    fun reloadProbeFailureCancellationExpiryAndMutationCannotReachConsumer() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            assertTrue(store(directory).install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            val generation = activeDirectory(directory)
+            var consumerCalls = 0
+            assertNull(store(directory, graphValidation = { _, _, _ -> error("synthetic graph rejection") })
+                .useVerifiedModel { consumerCalls++; true })
+            var cancelled = false
+            assertNull(store(directory, graphValidation = { _, _, _ -> cancelled = true })
+                .useVerifiedModel(isCancelled = { cancelled }) { consumerCalls++; true })
+            assertNull(store(directory, graphValidation = { _, _, _ -> now = 1767225700L })
+                .useVerifiedModel { consumerCalls++; true })
+            now = 1767225600L
+            val image = File(generation, "model/image.onnx")
+            val saved = image.readBytes()
+            assertNull(store(directory, graphValidation = { _, root, _ -> File(root, "image.onnx").appendText("changed") })
+                .useVerifiedModel { consumerCalls++; true })
+            image.writeBytes(saved)
+            assertEquals(0, consumerCalls)
+            assertEquals(generation, activeDirectory(directory))
+            assertTrue(store(directory).useVerifiedModel { true } == true)
+        } finally {
+            directory.deleteRecursively()
+            now = 1767225600L
+        }
+    }
+
+    @Test
+    fun realApplicationModelEntryRemainsClosedEvenWithStoredSignedAndLegacyPointers() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            assertTrue(store(directory).install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            val generation = activeDirectory(directory)
+            val priorClock = File(generation, "last-observed-time").readBytes()
+            val legacyId = ModelManifest.parse(manifestBytes()).profileHash
+            val legacy = File(directory, legacyId).apply { mkdir() }
+            File(legacy, "manifest.json").writeBytes(manifestBytes())
+            File(directory, "active-model").writeText(legacyId)
+            assertFalse(BuildConfig.REAL_MODEL_PROVISIONING_ENABLED)
+            var consumerCalls = 0
+            val importer = ModelBundleImporter(directory)
+            assertNull(importer.useApplicationModel(BuildConfig.APPLICATION_ID) { consumerCalls++; true })
+            assertNull(importer.useApplicationModel("org.peppey.fotoatlas.privatetest") { consumerCalls++; true })
+            assertEquals(0, consumerCalls)
+            assertEquals(generation, activeDirectory(directory))
+            assertEquals(legacyId, File(directory, "active-model").readText())
+            assertTrue(File(generation, "last-observed-time").readBytes().contentEquals(priorClock))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun separateBoundedInputsCommitOnlyAfterActualSignedArchiveAndGraphChecks() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            val events = mutableListOf<String>()
+            fun input(label: String, bytes: ByteArray): ByteArrayInputStream {
+                events += "open:$label"
+                return object : ByteArrayInputStream(bytes) {
+                    override fun close() { events += "close:$label" }
+                }
+            }
+            val store = store(directory, graphValidation = { _, _, _ ->
+                assertFalse(File(directory, "active-approval").exists())
+                events += "graph"
+            })
+            assertTrue(store.installFromInputs(
+                openArchive = { input("archive", bundle) },
+                openDescriptor = { input("descriptor", signed.first) },
+                openSignature = { input("signature", signed.second) },
+            ))
+            assertEquals(listOf("open:descriptor", "close:descriptor", "open:signature", "close:signature",
+                "open:archive", "graph", "close:archive"), events)
+            val generation = activeDirectory(directory)
+            assertTrue(File(generation, "approval.payload").readBytes().contentEquals(signed.first))
+            assertTrue(File(generation, "approval.signature").readBytes().contentEquals(signed.second))
+            assertTrue(File(generation, "model.zip").readBytes().contentEquals(bundle))
+            assertFalse(File(directory, "active-model").exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun invalidApprovalStreamsAndCancellationLeavePreviousGenerationAndDoNotOpenArchive() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            assertTrue(store(directory).install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            val generation = activeDirectory(directory)
+            var archiveOpens = 0
+            var signatureOpens = 0
+            var graphCalls = 0
+            val store = store(directory, graphValidation = { _, _, _ -> graphCalls++ })
+            fun attempt(descriptor: ByteArray, signature: ByteArray, cancelled: () -> Boolean = { false }): Boolean =
+                store.installFromInputs(
+                    openArchive = { archiveOpens++; ByteArrayInputStream(bundle) },
+                    openDescriptor = { ByteArrayInputStream(descriptor) },
+                    openSignature = { signatureOpens++; ByteArrayInputStream(signature) },
+                    isCancelled = cancelled,
+                )
+            assertFalse(attempt(ByteArray(2049), signed.second))
+            assertFalse(attempt(ByteArray(0), signed.second))
+            assertEquals(0, signatureOpens)
+            assertFalse(attempt(signed.first, ByteArray(513)))
+            assertFalse(attempt(signed.first, ByteArray(255)))
+            assertFalse(attempt(signed.first, signed.second) { true })
+            assertFalse(store.installFromInputs(
+                openArchive = { archiveOpens++; ByteArrayInputStream(bundle) },
+                openDescriptor = {
+                    object : ByteArrayInputStream(signed.first) {
+                        override fun close() { throw java.io.IOException("synthetic provider failure") }
+                    }
+                },
+                openSignature = { signatureOpens++; ByteArrayInputStream(signed.second) },
+            ))
+            assertEquals(2, signatureOpens)
+            assertEquals(0, archiveOpens)
+            assertEquals(0, graphCalls)
+            assertEquals(generation, activeDirectory(directory))
+            assertTrue(File(generation, "model.zip").readBytes().contentEquals(bundle))
+            assertEquals(setOf("active-approval", generation.name), directory.list()?.toSet())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appSetupGateDeniesAllProviderAccessAndCannotFallBackToUnsignedImport() {
+        val directory = newTempDirectory()
+        try {
+            val bundle = syntheticBundle()
+            val signed = signedApproval(bundle)
+            assertTrue(store(directory).install(ByteArrayInputStream(bundle), signed.first, signed.second))
+            val generation = activeDirectory(directory)
+            assertFalse(BuildConfig.REAL_MODEL_PROVISIONING_ENABLED)
+            val importer = ModelBundleImporter(directory)
+            var providersOpened = 0
+            listOf(BuildConfig.APPLICATION_ID, PRIVATE_APP_ID, "org.peppey.fotoatlas", "unrelated.app").forEach { appId ->
+                assertFalse(importer.isApplicationModelSetupAvailable(appId))
+                assertFalse(importer.installApplicationModel(
+                    appId,
+                    openArchive = { providersOpened++; ByteArrayInputStream(bundle) },
+                    openDescriptor = { providersOpened++; ByteArrayInputStream(signed.first) },
+                    openSignature = { providersOpened++; ByteArrayInputStream(signed.second) },
+                ))
+                assertNull(importer.useApplicationModel(appId) { error("No model authority configured") })
+            }
+            val noAuthority = store(directory, key = null)
+            assertFalse(noAuthority.installFromInputs(
+                openArchive = { providersOpened++; ByteArrayInputStream(bundle) },
+                openDescriptor = { providersOpened++; ByteArrayInputStream(signed.first) },
+                openSignature = { providersOpened++; ByteArrayInputStream(signed.second) },
+            ))
+            assertEquals(0, providersOpened)
+            assertFalse(File(directory, "active-model").exists())
+            assertEquals(generation, activeDirectory(directory))
+            assertTrue(File(generation, "model.zip").readBytes().contentEquals(bundle))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun store(
+        directory: File,
+        key: ByteArray? = authority.public.encoded,
+        appId: String = PRIVATE_APP_ID,
+        usableSpaceBytes: (File) -> Long = { it.usableSpace },
+        graphValidation: (ModelManifest, File, () -> Boolean) -> Unit = { _, _, _ -> },
+    ) = PrivateTestApprovalStore(
             directory,
             key,
             appId,
             nowEpochSeconds = { now },
+            usableSpaceBytes = usableSpaceBytes,
+            testGraphValidation = graphValidation,
         )
 
     private fun signedApproval(

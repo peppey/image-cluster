@@ -500,6 +500,44 @@ internal class ModelBundleImporter(
         }?.forEach(File::delete)
     }
 
+    /** Both the setup and reload paths require the same independently anchored authority. */
+    private fun applicationApprovalStore(runtimeApplicationId: String): PrivateTestApprovalStore? {
+        if (!BuildConfig.REAL_MODEL_PROVISIONING_ENABLED ||
+            runtimeApplicationId != BuildConfig.APPLICATION_ID ||
+            runtimeApplicationId != PrivateTestApprovalStore.APPROVED_APPLICATION_ID
+        ) return null
+        val trustedKey = independentlyConfiguredPublicKey() ?: return null
+        return PrivateTestApprovalStore(
+            modelsDirectory, trustedPublicKeySpki = trustedKey, applicationId = runtimeApplicationId,
+            nowEpochSeconds = { System.currentTimeMillis() / 1000 },
+            usableSpaceBytes = usableSpaceBytes,
+        )
+    }
+
+    // Deliberately unavailable: never derive the key from any of the three selected files.
+    private fun independentlyConfiguredPublicKey(): ByteArray? = null
+
+    fun isApplicationModelSetupAvailable(runtimeApplicationId: String): Boolean =
+        applicationApprovalStore(runtimeApplicationId) != null
+
+    /** The gate is checked before invoking any provider stream, including descriptor/signature. */
+    fun installApplicationModel(
+        runtimeApplicationId: String,
+        openArchive: () -> InputStream,
+        openDescriptor: () -> InputStream,
+        openSignature: () -> InputStream,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean = applicationApprovalStore(runtimeApplicationId)?.installFromInputs(
+        openArchive, openDescriptor, openSignature, isCancelled,
+    ) ?: false
+
+    /** Application entry point: only the signed private-test generation may be selected. */
+    fun <T> useApplicationModel(
+        runtimeApplicationId: String,
+        isCancelled: () -> Boolean = { false },
+        useModel: (InstalledModel) -> T,
+    ): T? = applicationApprovalStore(runtimeApplicationId)?.useVerifiedModel(isCancelled, useModel)
+
     fun loadActiveModel(
         isCancelled: () -> Boolean = { false },
         allowSyntheticTestProfiles: Boolean = false,
@@ -603,24 +641,9 @@ internal class ModelBundleImporter(
             "Archive SHA-256 does not match the independently verified fingerprint"
         }
         val inspection = inspectArchive(archive, isCancelled)
-        val requiredExtractionBytes = Math.addExact(
-            inspection.unpackedBytes,
-            MIN_FREE_SPACE_RESERVE_BYTES,
+        val manifest = extractValidatedModel(
+            archive, staging, inspection, isCancelled, allowSyntheticTestProfiles,
         )
-        ensureStorage(requiredExtractionBytes)
-        val entries = extract(archive, staging, inspection.unpackedBytes, isCancelled)
-        val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
-        val manifest = ModelManifest.parse(manifestFile.readBytes())
-        require(manifest.profileHash == inspection.manifest.profileHash) {
-            "Model manifest changed during extraction"
-        }
-        if (!allowSyntheticTestProfiles || !BuildConfig.DEBUG) {
-            StandardOpenClipIdentity.requireApproved(manifest)
-        }
-        manifest.digests.forEach { (name, expected) ->
-            val artifact = entries[name] ?: error("Bundle is missing $name")
-            require(sha256(artifact, isCancelled) == expected) { "Artifact hash mismatch: $name" }
-        }
         validateSessions(manifest, staging, isCancelled)
         checkNotCancelled(isCancelled)
         archive.delete()
@@ -646,6 +669,101 @@ internal class ModelBundleImporter(
             throw failure
         }
         return InstalledModel(destination, manifest)
+    }
+
+    /** Prepare the signed generation inside its private staging root, without a model pointer. */
+    internal fun stageApprovedArchive(
+        archive: File,
+        destination: File,
+        expectedArchiveSha256: String,
+        expectedManifestSha256: String,
+        isCancelled: () -> Boolean,
+        testGraphValidation: ((ModelManifest, File, () -> Boolean) -> Unit)? = null,
+    ) {
+        checkNotCancelled(isCancelled)
+        require(destination.parentFile?.canonicalFile == archive.parentFile?.canonicalFile)
+        require(!destination.exists() && destination.mkdir())
+        require(sha256(archive, isCancelled) == expectedArchiveSha256)
+        val inspection = inspectArchive(archive, isCancelled)
+        val manifest = extractValidatedModel(
+            archive, destination, inspection, isCancelled, allowSyntheticTestProfiles = false,
+        )
+        require(sha256(File(destination, "manifest.json"), isCancelled) == expectedManifestSha256)
+        validateApprovedGraph(InstalledModel(destination, manifest), isCancelled, testGraphValidation)
+    }
+
+    /** Shared graph check, with an explicit debug-only seam for synthetic JVM fixtures. */
+    internal fun validateApprovedGraph(
+        model: InstalledModel,
+        isCancelled: () -> Boolean,
+        testGraphValidation: ((ModelManifest, File, () -> Boolean) -> Unit)? = null,
+    ) {
+        checkNotCancelled(isCancelled)
+        StandardOpenClipIdentity.requireApproved(model.manifest)
+        if (testGraphValidation != null) {
+            check(BuildConfig.DEBUG)
+            testGraphValidation(model.manifest, model.root, isCancelled)
+        } else {
+            validateSessions(model.manifest, model.root, isCancelled)
+        }
+        checkNotCancelled(isCancelled)
+    }
+
+    /** Verify the extracted snapshot still matches the exact signed manifest and artifact hashes. */
+    internal fun verifyApprovedSnapshot(
+        root: File,
+        expectedManifestSha256: String,
+        isCancelled: () -> Boolean,
+    ): InstalledModel {
+        checkNotCancelled(isCancelled)
+        require(root.isDirectory && !Files.isSymbolicLink(root.toPath()))
+        require(root.list()?.toSet() == ARTIFACT_NAMES)
+        ARTIFACT_NAMES.forEach { name ->
+            val file = File(root, name)
+            require(file.isFile && !Files.isSymbolicLink(file.toPath()) &&
+                file.canonicalFile.parentFile == root.canonicalFile)
+        }
+        val file = File(root, "manifest.json")
+        require(file.length() in 1..ModelManifest.MAX_MANIFEST_BYTES.toLong())
+        val bytes = file.readBytes()
+        require(sha256(bytes) == expectedManifestSha256)
+        val manifest = ModelManifest.parse(bytes)
+        StandardOpenClipIdentity.requireApproved(manifest)
+        manifest.digests.forEach { (name, expected) ->
+            val artifact = File(root, name)
+            require(artifact.length() <= MAX_ARTIFACT_BYTES)
+            require(sha256(artifact, isCancelled) == expected)
+        }
+        checkNotCancelled(isCancelled)
+        return InstalledModel(root, manifest)
+    }
+
+    private fun extractValidatedModel(
+        archive: File,
+        staging: File,
+        inspection: ArchiveInspection,
+        isCancelled: () -> Boolean,
+        allowSyntheticTestProfiles: Boolean,
+    ): ModelManifest {
+        val requiredExtractionBytes = Math.addExact(
+            inspection.unpackedBytes,
+            MIN_FREE_SPACE_RESERVE_BYTES,
+        )
+        ensureStorage(requiredExtractionBytes)
+        val entries = extract(archive, staging, inspection.unpackedBytes, isCancelled)
+        val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
+        val manifest = ModelManifest.parse(manifestFile.readBytes())
+        require(manifest.profileHash == inspection.manifest.profileHash) {
+            "Model manifest changed during extraction"
+        }
+        if (!allowSyntheticTestProfiles || !BuildConfig.DEBUG) {
+            StandardOpenClipIdentity.requireApproved(manifest)
+        }
+        manifest.digests.forEach { (name, expected) ->
+            val artifact = entries[name] ?: error("Bundle is missing $name")
+            require(sha256(artifact, isCancelled) == expected) { "Artifact hash mismatch: $name" }
+        }
+        return manifest
     }
 
     private data class ArchiveInspection(
@@ -770,6 +888,7 @@ internal class ModelBundleImporter(
                             throw privateStorageFailure(failure)
                         }
                     }
+                    output.fd.sync()
                 }
                 files[name] = target
                 zip.closeEntry()

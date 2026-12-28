@@ -19,77 +19,153 @@ internal class PrivateTestApprovalStore(
     private val applicationId: String,
     private val nowEpochSeconds: () -> Long?,
     private val usableSpaceBytes: (File) -> Long = { it.usableSpace },
+    private val testGraphValidation: ((ModelManifest, File, () -> Boolean) -> Unit)? = null,
 ) {
     private val trustedKey = trustedPublicKeySpki?.copyOf()
 
-    @Synchronized
+    /** Read small, separate approval inputs before opening the potentially large archive. */
+    fun installFromInputs(
+        openArchive: () -> InputStream,
+        openDescriptor: () -> InputStream,
+        openSignature: () -> InputStream,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
+        if (trustedKey == null || applicationId != APPROVED_APPLICATION_ID) return false
+        return try {
+            checkNotCancelled(isCancelled)
+            val payload = readInputBounded(openDescriptor(), 1, MAX_DESCRIPTOR_BYTES, isCancelled)
+            checkNotCancelled(isCancelled)
+            val signature = readInputBounded(openSignature(), 256, MAX_SIGNATURE_BYTES, isCancelled)
+            checkNotCancelled(isCancelled)
+            install(openArchive(), payload, signature, isCancelled)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun install(
         archive: InputStream,
         payload: ByteArray?,
         signature: ByteArray?,
         isCancelled: () -> Boolean = { false },
-    ): Boolean = archive.use { source ->
-        installOpenArchive(source, payload, signature, isCancelled)
-    }
-
-    private fun installOpenArchive(
-        archive: InputStream,
-        payload: ByteArray?,
-        signature: ByteArray?,
-        isCancelled: () -> Boolean,
-    ): Boolean {
-        if (trustedKey == null || payload == null || signature == null ||
-            applicationId != APPROVED_APPLICATION_ID ||
-            payload.size !in 1..MAX_DESCRIPTOR_BYTES || signature.size !in 256..512
-        ) return false
-
-        val now = nowEpochSeconds() ?: return false
-        if (!directory.isDirectory && !directory.mkdirs()) return false
-        if (Files.isSymbolicLink(directory.toPath())) return false
-        val activeBeforeInstall = activeDirectory()
-        if (File(directory, ACTIVE_POINTER).exists() && activeBeforeInstall == null) return false
-        if (activeBeforeInstall != null && readLastTime(activeBeforeInstall, now) == null) return false
-        val staging = File(directory, ".approval-${System.nanoTime()}")
-        if (!staging.mkdir()) return false
+    ): Boolean = synchronized(GENERATION_LOCK) {
+        var staging: File? = null
         try {
-            val archiveFile = File(staging, ARCHIVE_NAME)
-            copyBounded(archive, archiveFile, isCancelled)
-            val details = inspectArchive(archiveFile, isCancelled) ?: return false
-            ensureStorage(Math.addExact(details.expandedBytes, MIN_FREE_SPACE_RESERVE_BYTES))
-            if (!PrivateTestApprovalVerifier.verify(
-                    payload,
-                    signature,
-                    trustedKey,
-                    applicationId,
-                    details.archiveSha256,
-                    details.manifestSha256,
-                    now,
+            // Close the source before committing anything: even a close failure is pre-commit.
+            val prepared = archive.use { source ->
+                if (trustedKey == null || payload == null || signature == null ||
+                    applicationId != APPROVED_APPLICATION_ID ||
+                    payload.size !in 1..MAX_DESCRIPTOR_BYTES || signature.size !in 256..512
+                ) return@synchronized false
+                val descriptor = payload.copyOf()
+                val signedBytes = signature.copyOf()
+                val now = nowEpochSeconds() ?: return@synchronized false
+                if (!directory.isDirectory && !directory.mkdirs()) return@synchronized false
+                if (Files.isSymbolicLink(directory.toPath())) return@synchronized false
+                val activeBeforeInstall = activeDirectory()
+                if (Files.exists(File(directory, ACTIVE_POINTER).toPath(),
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS) && activeBeforeInstall == null
+                ) return@synchronized false
+                if (activeBeforeInstall != null && readLastTime(activeBeforeInstall, now) == null) {
+                    return@synchronized false
+                }
+                val root = File(directory, ".approval-${java.util.UUID.randomUUID()}")
+                if (!root.mkdir()) return@synchronized false
+                staging = root
+                val archiveFile = File(root, ARCHIVE_NAME)
+                copyBounded(source, archiveFile, isCancelled)
+                val details = inspectArchive(archiveFile, isCancelled) ?: return@synchronized false
+                ensureStorage(Math.addExact(details.expandedBytes, MIN_FREE_SPACE_RESERVE_BYTES))
+                if (!PrivateTestApprovalVerifier.verify(
+                        descriptor, signedBytes, trustedKey, applicationId,
+                        details.archiveSha256, details.manifestSha256, now,
+                    )
+                ) return@synchronized false
+                writeSynced(File(root, PAYLOAD_NAME), descriptor)
+                writeSynced(File(root, SIGNATURE_NAME), signedBytes)
+                writeSynced(File(root, CLOCK_NAME), "$now\n".toByteArray(Charsets.US_ASCII))
+                ModelBundleImporter(directory, usableSpaceBytes).stageApprovedArchive(
+                    archiveFile, File(root, MODEL_DIRECTORY), details.archiveSha256,
+                    details.manifestSha256, isCancelled, testGraphValidation,
                 )
-            ) return false
-            writeSynced(File(staging, PAYLOAD_NAME), payload)
-            writeSynced(File(staging, SIGNATURE_NAME), signature)
-            writeSynced(File(staging, CLOCK_NAME), "$now\n".toByteArray(Charsets.US_ASCII))
-            return replaceActive(staging)
+                now
+            }
+            // Validate the final retained generation after graph validation and before its sole pointer.
+            val root = checkNotNull(staging)
+            val commitTime = nowEpochSeconds() ?: return@synchronized false
+            if (commitTime < prepared) return@synchronized false
+            val verified = revalidate(root, commitTime, isCancelled, needsExpansionSpace = false)
+                ?: return@synchronized false
+            if (!writeClock(root, verified.observedTime)) return@synchronized false
+            replaceActive(root, isCancelled)
         } catch (_: Exception) {
-            return false
+            false
         } finally {
-            if (staging.exists()) staging.deleteRecursively()
+            staging?.let { if (it.exists()) it.deleteRecursively() }
         }
     }
 
-    @Synchronized
     fun <T> useVerifiedArchive(
         isCancelled: () -> Boolean = { false },
         beforeGraphValidation: (File) -> T,
-    ): T? {
-        if (trustedKey == null || applicationId != APPROVED_APPLICATION_ID) return null
-        val now = nowEpochSeconds() ?: return null
-        if (Files.isSymbolicLink(directory.toPath())) return null
-        val active = activeDirectory() ?: return null
-        val archive = revalidate(active, now, isCancelled) ?: return null
-        if (!writeClock(active, now)) return null
-        return beforeGraphValidation(archive)
+    ): T? = synchronized(GENERATION_LOCK) {
+        val verified = verifyActiveGeneration(isCancelled, needsExpansionSpace = true)
+            ?: return@synchronized null
+        beforeGraphValidation(verified.archive)
     }
+
+    /**
+     * Reloads the single signed generation, rechecks its graph and holds the in-process
+     * generation lock through the consumer's session creation or model operation.
+     * Failure cannot select a legacy unsigned model or update the generation pointer.
+     */
+    fun <T> useVerifiedModel(
+        isCancelled: () -> Boolean = { false },
+        useModel: (InstalledModel) -> T,
+    ): T? = synchronized(GENERATION_LOCK) {
+        val beforeGraph = verifyActiveGeneration(isCancelled, needsExpansionSpace = false)
+            ?: return@synchronized null
+        val afterGraph = try {
+            ModelBundleImporter(directory, usableSpaceBytes).validateApprovedGraph(
+                beforeGraph.model, isCancelled, testGraphValidation,
+            )
+            // Validate again before handing over the model. The probe must not allow a
+            // changed file, expired approval or rolled-back clock to reach the consumer.
+            verifyActiveGeneration(isCancelled, needsExpansionSpace = false)
+                ?.takeIf { it.model.root == beforeGraph.model.root }
+                ?: return@synchronized null
+        } catch (_: Exception) {
+            return@synchronized null
+        }
+        useModel(afterGraph.model)
+    }
+
+    private fun verifyActiveGeneration(
+        isCancelled: () -> Boolean,
+        needsExpansionSpace: Boolean,
+    ): VerifiedGeneration? {
+        return try {
+            if (trustedKey == null || applicationId != APPROVED_APPLICATION_ID) null
+            else {
+                val now = nowEpochSeconds() ?: return null
+                checkNotCancelled(isCancelled)
+                if (Files.isSymbolicLink(directory.toPath())) return null
+                val active = activeDirectory() ?: return null
+                val verified = revalidate(active, now, isCancelled, needsExpansionSpace) ?: return null
+                if (!writeClock(active, verified.observedTime)) return null
+                checkNotCancelled(isCancelled)
+                verified
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private data class VerifiedGeneration(
+        val archive: File,
+        val model: InstalledModel,
+        val observedTime: Long,
+    )
 
     private data class VerifiedArchive(
         val archive: File,
@@ -102,7 +178,8 @@ internal class PrivateTestApprovalStore(
         root: File,
         now: Long,
         isCancelled: () -> Boolean = { false },
-    ): File? {
+        needsExpansionSpace: Boolean = true,
+    ): VerifiedGeneration? {
         return try {
             if (!root.isDirectory || Files.isSymbolicLink(root.toPath())) return null
             val archive = File(root, ARCHIVE_NAME)
@@ -119,18 +196,25 @@ internal class PrivateTestApprovalStore(
             val payload = readBounded(payloadFile, MAX_DESCRIPTOR_BYTES)
             val signature = readBounded(signatureFile, MAX_SIGNATURE_BYTES)
             val details = inspectArchive(archive, isCancelled) ?: return null
-            ensureStorage(Math.addExact(details.expandedBytes, MIN_FREE_SPACE_RESERVE_BYTES))
+            ensureStorage(Math.addExact(
+                if (needsExpansionSpace) details.expandedBytes else 0L,
+                MIN_FREE_SPACE_RESERVE_BYTES,
+            ))
+            val model = File(root, MODEL_DIRECTORY)
+            if (model.canonicalFile.parentFile != root.canonicalFile) return null
+            val installed = ModelBundleImporter(directory, usableSpaceBytes).verifyApprovedSnapshot(
+                model, details.manifestSha256, isCancelled,
+            )
+            // Sample the clock after bounded hashing, immediately before accepting the descriptor.
+            val observed = nowEpochSeconds() ?: return null
+            if (observed < now || readLastTime(root, observed) == null) return null
+            checkNotCancelled(isCancelled)
             if (!PrivateTestApprovalVerifier.verify(
-                    payload,
-                    signature,
-                    trustedKey,
-                    applicationId,
-                    details.archiveSha256,
-                    details.manifestSha256,
-                    now,
+                    payload, signature, trustedKey, applicationId,
+                    details.archiveSha256, details.manifestSha256, observed,
                 )
             ) return null
-            details.archive
+            VerifiedGeneration(details.archive, installed, observed)
         } catch (_: Exception) {
             null
         }
@@ -197,19 +281,21 @@ internal class PrivateTestApprovalStore(
         if (Files.isSymbolicLink(clock.toPath()) || !clock.isFile ||
             clock.canonicalFile.parentFile != root.canonicalFile
         ) return null
-        val stored = clock.readText(Charsets.US_ASCII).removeSuffix("\n")
+        val stored = readBounded(clock, 11).toString(Charsets.US_ASCII).removeSuffix("\n")
         if (!stored.matches(CLOCK_PATTERN)) return null
         val lastObserved = stored.toLong()
         return lastObserved.takeIf { now >= it }
     }
 
-    private fun replaceActive(staging: File): Boolean {
+    private fun replaceActive(staging: File, isCancelled: () -> Boolean): Boolean {
+        checkNotCancelled(isCancelled)
         val previous = activeDirectory()
         val generation = File(directory, "$GENERATION_PREFIX${java.util.UUID.randomUUID()}")
         if (!staging.renameTo(generation)) return false
         val temporary = File(directory, ".$ACTIVE_POINTER-${System.nanoTime()}")
         return try {
             writeSynced(temporary, "${generation.name}\n".toByteArray(Charsets.US_ASCII))
+            checkNotCancelled(isCancelled)
             Files.move(
                 temporary.toPath(),
                 File(directory, ACTIVE_POINTER).toPath(),
@@ -229,7 +315,7 @@ internal class PrivateTestApprovalStore(
         val pointer = File(directory, ACTIVE_POINTER)
         if (!pointer.exists()) return null
         if (Files.isSymbolicLink(pointer.toPath()) || !pointer.isFile) return null
-        val name = pointer.readText(Charsets.US_ASCII).removeSuffix("\n")
+        val name = readBounded(pointer, 128).toString(Charsets.US_ASCII).removeSuffix("\n")
         if (!name.matches(GENERATION_PATTERN)) return null
         val active = File(directory, name)
         if (Files.isSymbolicLink(active.toPath()) || !active.isDirectory ||
@@ -275,19 +361,32 @@ internal class PrivateTestApprovalStore(
 
     private fun readBounded(file: File, max: Int): ByteArray {
         if (file.length() !in 1..max.toLong()) throw IOException("Invalid approval file size")
-        return file.inputStream().use { input ->
-            val output = ByteArrayOutputStream()
-            val buffer = ByteArray(4096)
-            var total = 0
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                total = Math.addExact(total, count)
-                if (total > max) throw IOException("Approval file exceeds size limit")
-                output.write(buffer, 0, count)
-            }
-            output.toByteArray()
+        return readInputBounded(file.inputStream(), 1, max) { false }
+    }
+
+    private fun readInputBounded(
+        input: InputStream,
+        min: Int,
+        max: Int,
+        isCancelled: () -> Boolean,
+    ): ByteArray = input.use {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(4096)
+        var total = 0
+        while (true) {
+            checkNotCancelled(isCancelled)
+            // Read no more than one byte past the declared limit to detect oversize inputs.
+            val requested = minOf(buffer.size, max - total + 1)
+            val count = it.read(buffer, 0, requested)
+            if (count < 0) break
+            if (count == 0 || count > requested) throw IOException("Invalid approval stream read")
+            total += count
+            if (total > max) throw IOException("Approval file exceeds size limit")
+            output.write(buffer, 0, count)
         }
+        if (total < min) throw IOException("Invalid approval file size")
+        checkNotCancelled(isCancelled)
+        output.toByteArray()
     }
 
     private fun writeSynced(file: File, bytes: ByteArray) {
@@ -330,11 +429,13 @@ internal class PrivateTestApprovalStore(
         joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     companion object {
-        private const val APPROVED_APPLICATION_ID = "org.peppey.fotoatlas.privatetest"
+        internal const val APPROVED_APPLICATION_ID = "org.peppey.fotoatlas.privatetest"
         private const val ARCHIVE_NAME = "model.zip"
         private const val PAYLOAD_NAME = "approval.payload"
         private const val SIGNATURE_NAME = "approval.signature"
         private const val CLOCK_NAME = "last-observed-time"
+        private const val MODEL_DIRECTORY = "model"
+        private val GENERATION_LOCK = Any()
         private const val ACTIVE_POINTER = "active-approval"
         private const val GENERATION_PREFIX = "approval-data-"
         private const val MANIFEST_NAME = "manifest.json"
@@ -352,7 +453,7 @@ internal class PrivateTestApprovalStore(
             MANIFEST_NAME, "image.onnx", "text.onnx", "vocab.json", "merges.txt",
         )
         private val STORED_FILES =
-            setOf(ARCHIVE_NAME, PAYLOAD_NAME, SIGNATURE_NAME, CLOCK_NAME)
+            setOf(ARCHIVE_NAME, PAYLOAD_NAME, SIGNATURE_NAME, CLOCK_NAME, MODEL_DIRECTORY)
 
     }
 

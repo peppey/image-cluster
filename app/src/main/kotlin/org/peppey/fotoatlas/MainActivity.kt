@@ -25,7 +25,6 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityManager
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.ImageView
@@ -44,6 +43,8 @@ class MainActivity : Activity() {
         val size: Long?,
         val mimeType: String?,
     )
+
+    private data class PendingSignedModelInputs(val archive: Uri? = null, val descriptor: Uri? = null)
 
     private lateinit var catalog: LocalCatalog
     private lateinit var smbCredentials: SmbCredentialStore
@@ -68,7 +69,7 @@ class MainActivity : Activity() {
     @Volatile private var scanCancellation: CancellationSignal? = null
     @Volatile private var modelImportCancellation: AtomicBoolean? = null
     @Volatile private var modelImportDialog: AlertDialog? = null
-    @Volatile private var pendingModelPreview: ModelBundlePreview? = null
+    private var pendingSignedModelInputs: PendingSignedModelInputs? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,7 +119,7 @@ class MainActivity : Activity() {
         requestStop()
         modelImportCancellation?.set(true)
         modelImportDialog?.dismiss()
-        pendingModelPreview?.close()
+        pendingSignedModelInputs = null
         worker.shutdownNow()
         thumbnailWorker.shutdownNow()
         catalog.close()
@@ -128,6 +129,10 @@ class MainActivity : Activity() {
     @Deprecated("Uses platform activity result APIs to avoid a runtime permission dependency.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode in setOf(PICK_MODEL, PICK_MODEL_DESCRIPTOR, PICK_MODEL_SIGNATURE)) {
+            handleSignedModelSelection(requestCode, if (resultCode == RESULT_OK) data?.data else null)
+            return
+        }
         if (resultCode != RESULT_OK || data == null) return
         when (requestCode) {
             PICK_FOLDER -> data.data?.let {
@@ -149,7 +154,6 @@ class MainActivity : Activity() {
                     indexSources()
                 }
             }
-            PICK_MODEL -> data.data?.let(::promptModelImport)
         }
     }
 
@@ -381,22 +385,103 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun modelImporter(): ModelBundleImporter = ModelBundleImporter(File(filesDir, "models"))
+
     private fun showModelSetup() {
-        AlertDialog.Builder(this)
+        if (modelImportCancellation != null || pendingSignedModelInputs != null) return
+        val available = modelImporter().isApplicationModelSetupAvailable(packageName)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Modell für Suche und Cluster")
-            .setMessage("${modelStatus.text}\n\nIn dieser App-Version ist kein freigegebenes reales Modell verfügbar. Deine Galerie bleibt uneingeschränkt nutzbar. Keine automatische Einrichtung oder ein Download findet statt.")
             .setNegativeButton("Später", null)
-            .setNeutralButton("Erweiterter Import") { _, _ ->
-                startActivityForResult(
-                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "application/zip"
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    },
-                    PICK_MODEL,
-                )
-            }
+        if (!available) {
+            dialog.setMessage("${modelStatus.text}\n\nIn dieser App-Version ist die signierte Modellfreigabe noch nicht eingerichtet. Deine Galerie bleibt nutzbar. Es werden keine Modelldateien geladen oder ausgewählt.")
+        } else {
+            dialog.setMessage("Wähle nacheinander das ZIP-Modellpaket, die zugehörige Freigabedatei und deren separate Signatur aus einer vertrauenswürdigen Quelle. Die App prüft die Freigabe mit einem unabhängig hinterlegten öffentlichen Schlüssel.")
+                .setPositiveButton("Dateien auswählen") { _, _ ->
+                    pendingSignedModelInputs = PendingSignedModelInputs()
+                    openSignedModelPicker(PICK_MODEL, "Modellpaket (ZIP) auswählen", "application/zip")
+                }
+        }
+        dialog.show()
+    }
+
+    private fun openSignedModelPicker(requestCode: Int, title: String, mimeType: String = "*/*") {
+        if (!modelImporter().isApplicationModelSetupAvailable(packageName)) {
+            cancelSignedModelSelection("Die signierte Modellfreigabe ist nicht eingerichtet.")
+            return
+        }
+        try {
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mimeType
+                    putExtra(Intent.EXTRA_TITLE, title)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+                requestCode,
+            )
+        } catch (_: Exception) {
+            cancelSignedModelSelection("Die Dateiauswahl ist nicht verfügbar.")
+        }
+    }
+
+    private fun showNextSignedModelPicker(requestCode: Int, title: String, message: String) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setNegativeButton("Abbrechen") { _, _ -> cancelSignedModelSelection() }
+            .setOnCancelListener { cancelSignedModelSelection() }
+            .setPositiveButton("Datei auswählen") { _, _ -> openSignedModelPicker(requestCode, title) }
             .show()
+    }
+
+    private fun cancelSignedModelSelection(reason: String = "Modellauswahl abgebrochen; kein Modell wurde geändert.") {
+        pendingSignedModelInputs = null
+        if (!isFinishing && !isDestroyed) {
+            status.text = reason
+            status.contentDescription = status.text
+        }
+    }
+
+    private fun handleSignedModelSelection(requestCode: Int, uri: Uri?) {
+        val pending = pendingSignedModelInputs
+        if (!modelImporter().isApplicationModelSetupAvailable(packageName)) {
+            cancelSignedModelSelection("Die signierte Modellfreigabe ist nicht eingerichtet.")
+            return
+        }
+        if (pending == null || uri == null) {
+            cancelSignedModelSelection()
+            return
+        }
+        // A fresh selection must progress in order; one URI cannot stand in for multiple inputs.
+        when {
+            requestCode == PICK_MODEL && pending.archive == null && pending.descriptor == null -> {
+                pendingSignedModelInputs = pending.copy(archive = uri)
+                showNextSignedModelPicker(PICK_MODEL_DESCRIPTOR, "Freigabedatei auswählen",
+                    "Wähle die separat erhaltene Freigabedatei des Modellpakets (approval.payload).")
+            }
+            requestCode == PICK_MODEL_DESCRIPTOR && pending.archive != null && pending.descriptor == null && uri != pending.archive -> {
+                pendingSignedModelInputs = pending.copy(descriptor = uri)
+                showNextSignedModelPicker(PICK_MODEL_SIGNATURE, "Signatur auswählen",
+                    "Wähle die separate binäre Signatur der Freigabedatei (approval.signature).")
+            }
+            requestCode == PICK_MODEL_SIGNATURE && pending.archive != null && pending.descriptor != null &&
+                uri != pending.archive && uri != pending.descriptor -> {
+                val archive = pending.archive
+                val descriptor = pending.descriptor
+                AlertDialog.Builder(this)
+                    .setTitle("Signiertes Modell prüfen und importieren?")
+                    .setMessage("Drei Dateien wurden ausgewählt. Die App prüft Modellpaket, Freigabe, Signatur und Gültigkeit lokal. Erst nach gültiger Signatur werden die ONNX-Graphen geprüft und ausgeführt. Bei Fehler oder Abbruch bleibt das bisherige Modell erhalten. Der ausgewählte Dokumentanbieter kann Netzwerkzugriff nutzen.")
+                    .setNegativeButton("Abbrechen") { _, _ -> cancelSignedModelSelection() }
+                    .setOnCancelListener { cancelSignedModelSelection() }
+                    .setPositiveButton("Prüfen und importieren") { _, _ ->
+                        pendingSignedModelInputs = null
+                        installSignedModel(archive, descriptor, uri)
+                    }
+                    .show()
+            }
+            else -> cancelSignedModelSelection("Ungültige Dateiauswahl. Bitte wähle ZIP, Freigabe und Signatur getrennt aus.")
+        }
     }
 
     private fun reconcilePersistedGrants() {
@@ -613,7 +698,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun promptModelImport(uri: Uri) {
+    private fun installSignedModel(archive: Uri, descriptor: Uri, signature: Uri) {
+        if (!modelImporter().isApplicationModelSetupAvailable(packageName)) {
+            cancelSignedModelSelection("Die signierte Modellfreigabe ist nicht eingerichtet; kein Modell wurde geändert.")
+            return
+        }
+        if (modelImportCancellation != null) return
         val cancelled = AtomicBoolean(false)
         modelImportCancellation = cancelled
         val progressContent = LinearLayout(this).apply {
@@ -621,12 +711,12 @@ class MainActivity : Activity() {
             setPadding(dp(24), dp(16), dp(24), dp(8))
             addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
             addView(TextView(this@MainActivity).apply {
-                text = "Paketgröße, ZIP-SHA-256 und Manifest werden lokal geprüft. Der Dokumentanbieter kann Netzwerkzugriff nutzen."
+                text = "Freigabe und Paket werden geprüft. Die ONNX-Graphen werden erst nach erfolgreicher Signaturprüfung validiert."
                 setPadding(0, dp(12), 0, 0)
             })
         }
         val progress = AlertDialog.Builder(this)
-            .setTitle("Modellpaket prüfen")
+            .setTitle("Signierter Modellimport")
             .setView(progressContent)
             .setNegativeButton("Abbrechen", null)
             .create()
@@ -635,202 +725,49 @@ class MainActivity : Activity() {
             progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
                 cancelled.set(true)
                 progress.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
-                status.text = "Modellpaket-Prüfung wird abgebrochen …"
+                status.text = "Abbruch angefordert … Ein laufender nativer ONNX-Aufruf kann noch kurz fortgesetzt werden."
                 status.contentDescription = status.text
             }
         }
         modelImportDialog = progress
         progress.show()
-        status.text = "Modellpaket wird begrenzt zwischengespeichert und geprüft …"
+        status.text = "Signierte Freigabe und Modellpaket werden lokal geprüft …"
         status.contentDescription = status.text
         worker.execute {
-            val preview = runCatching {
-                val directory = File(filesDir, "models")
-                check(directory.exists() || directory.mkdirs())
-                val modelStream = contentResolver.openInputStream(uri)
-                    ?: error("Ausgewähltes Modellpaket kann nicht gelesen werden")
-                ModelBundleImporter(directory).inspect(modelStream) { cancelled.get() }
-            }
-            runOnUiThread {
-                progress.dismiss()
-                modelImportDialog = null
-                if (cancelled.get() || isFinishing || isDestroyed) {
-                    preview.getOrNull()?.close()
-                    modelImportCancellation = null
-                    if (!isFinishing && !isDestroyed) {
-                        status.text = "Modellpaket-Prüfung abgebrochen; kein Modell wurde geändert."
-                        status.contentDescription = status.text
-                    }
-                    return@runOnUiThread
-                }
-                modelImportCancellation = null
-                preview.fold(
-                    ::showModelImportConfirmation,
-                    { error ->
-                        status.text = "Modellpaket-Prüfung fehlgeschlagen: ${error.message ?: "Paket ungültig"}"
-                        status.contentDescription = status.text
-                    },
-                )
-            }
-        }
-    }
-
-    private fun showModelImportConfirmation(preview: ModelBundlePreview) {
-        pendingModelPreview = preview
-        val manifest = preview.manifest
-        if (!BuildConfig.REAL_MODEL_PROVISIONING_ENABLED) {
-            pendingModelPreview = null
-            preview.close()
-            status.text = "Modell nicht freigegeben: Diese Build-Version hat keine reale Modellfreigabe."
-            status.contentDescription = status.text
-            return
-        }
-        val approvedIdentity = runCatching { StandardOpenClipIdentity.requireApproved(manifest) }
-        if (approvedIdentity.isFailure) {
-            pendingModelPreview = null
-            preview.close()
-            status.text = "Modell nicht freigegeben: Nur das konkrete freigegebene Standardprofil kann aktiviert werden. Dieses Paket wurde nicht geändert."
-            status.contentDescription = status.text
-            return
-        }
-        val details = TextView(this).apply {
-            text = """
-                ZIP-Größe: ${preview.archiveBytes} Bytes
-                Berechneter ZIP-SHA-256: ${preview.archiveSha256}
-
-                Nicht verifizierte Angaben aus dem Paketmanifest:
-                Modell: ${manifest.name}
-                Version: ${manifest.version}
-                Modell-ID: ${manifest.modelId}
-                Checkpoint-SHA-256: ${manifest.checkpointSha256}
-                Provenienz-URL: ${manifest.sourceUrl}
-                Lizenzangabe: ${manifest.licenseExpression}
-                Exporter: ${manifest.exporter}
-                Android-Profil: fotoatlas.android-onnx.v1
-
-                Diese Angaben beweisen weder Herkunft noch Lizenzrechte oder Sicherheit. Die App lädt keine Modelle selbst herunter. Beim Import werden beide ONNX-Graphen ausgeführt; ein passender SHA-256 allein beweist keine Sicherheit.
-            """.trimIndent()
-            textSize = 13f
-            setTextIsSelectable(true)
-            contentDescription = text
-            setPadding(dp(20), dp(12), dp(20), dp(8))
-        }
-        val fingerprint = EditText(this).apply {
-            hint = "ZIP-SHA-256 aus unabhängigem Vertrauenskanal"
-            setSingleLine(true)
-            contentDescription = "Unabhängig verifizierter SHA-256 des übertragenen ZIP-Modellpakets, nicht des Checkpoints"
-        }
-        val trust = CheckBox(this).apply {
-            text = "Ich habe den ZIP-SHA-256 unabhängig verifiziert und vertraue diesem Modellpaket."
-            contentDescription = text
-            setPadding(dp(20), dp(8), dp(20), dp(8))
-        }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(ScrollView(this@MainActivity).apply {
-                addView(details)
-                layoutParams = LinearLayout.LayoutParams(-1, dp(260))
-            })
-            addView(fingerprint)
-            addView(trust)
-        }
-        val confirmation = AlertDialog.Builder(this)
-            .setTitle("Modell vertrauen und ausführen?")
-            .setView(content)
-            .setNegativeButton("Abbrechen", null)
-            .setPositiveButton("Prüfen und importieren", null)
-            .create()
-        confirmation.setOnDismissListener {
-            if (pendingModelPreview === preview) {
-                pendingModelPreview = null
-                preview.close()
-            }
-        }
-        confirmation.setOnShowListener {
-            confirmation.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val expectedHash = fingerprint.text.toString().trim().lowercase()
-                when {
-                    !trust.isChecked -> {
-                        trust.error = "Unabhängige Verifikation und Vertrauen sind erforderlich"
-                    }
-                    !expectedHash.matches(Regex("[0-9a-f]{64}")) -> {
-                        fingerprint.error = "Geben Sie den 64-stelligen ZIP-SHA-256 ein"
-                    }
-                    expectedHash != preview.archiveSha256 -> {
-                        fingerprint.error = "Der erwartete Hash stimmt nicht mit dem ausgewählten ZIP überein"
-                    }
-                    else -> {
-                        pendingModelPreview = null
-                        confirmation.dismiss()
-                        importModelPreview(preview, expectedHash)
-                    }
-                }
-            }
-        }
-        confirmation.show()
-    }
-
-    private fun importModelPreview(preview: ModelBundlePreview, expectedHash: String) {
-        if (!BuildConfig.REAL_MODEL_PROVISIONING_ENABLED) {
-            preview.close()
-            status.text = "Modell nicht freigegeben; kein aktives Modell wurde geändert."
-            status.contentDescription = status.text
-            return
-        }
-        if (runCatching { StandardOpenClipIdentity.requireApproved(preview.manifest) }.isFailure) {
-            preview.close()
-            status.text = "Modell nicht freigegeben; kein aktives Modell wurde geändert."
-            status.contentDescription = status.text
-            return
-        }
-        val cancelled = AtomicBoolean(false)
-        modelImportCancellation = cancelled
-        val progressContent = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(16), dp(24), dp(8))
-            addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true })
-            addView(TextView(this@MainActivity).apply {
-                text = "ONNX-Modelle werden validiert und ausgeführt; bei Erfolg wird das Modell aktiviert."
-                setPadding(0, dp(12), 0, 0)
-            })
-        }
-        val progress = AlertDialog.Builder(this)
-            .setTitle("Modellimport")
-            .setView(progressContent)
-            .setNegativeButton("Abbrechen", null)
-            .create()
-        progress.setCancelable(false)
-        progress.setOnShowListener {
-            progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-                cancelled.set(true)
-                progress.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
-                status.text = "Modellimport wird abgebrochen … Ein laufender nativer ONNX-Aufruf kann noch kurz fortgesetzt werden."
-                status.contentDescription = status.text
-            }
-        }
-        modelImportDialog = progress
-        progress.show()
-        status.text = "Modellpaket wird lokal importiert und ausgeführt …"
-        status.contentDescription = status.text
-        worker.execute {
+            fun open(uri: Uri) = contentResolver.openInputStream(uri)
+                ?: error("Ausgewählte Datei kann nicht gelesen werden")
             val imported = runCatching {
-                val directory = File(filesDir, "models")
-                ModelBundleImporter(directory).import(preview, expectedHash, isCancelled = { cancelled.get() })
-            }
+                modelImporter().installApplicationModel(
+                    packageName,
+                    openArchive = { open(archive) },
+                    openDescriptor = { open(descriptor) },
+                    openSignature = { open(signature) },
+                    isCancelled = { cancelled.get() },
+                )
+            }.getOrDefault(false)
             runOnUiThread {
                 progress.dismiss()
                 modelImportDialog = null
                 modelImportCancellation = null
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                status.text = imported.fold(
-                    { "Modell ${it.manifest.name} geprüft und aktiviert. Indexieren Sie Bilder, um fehlende Bildvektoren zu berechnen." },
-                    { error -> "Modellimport fehlgeschlagen: ${error.message ?: "Paket ungültig"}" },
-                )
+                status.text = when {
+                    imported -> "Signiertes Modell geprüft und gespeichert. Du kannst nun Bilder aktualisieren."
+                    cancelled.get() -> "Modellimport abgebrochen; kein Modell wurde geändert."
+                    else -> "Modellimport nicht möglich. Prüfe, ob ZIP, Freigabe und Signatur zusammengehören, noch gültig sind und genug Speicher vorhanden ist. Das bisherige Modell wurde nicht geändert."
+                }
                 status.contentDescription = status.text
-                if (imported.isSuccess) refreshModelStatus()
+                if (imported) refreshModelStatus()
             }
         }
     }
+
+    /** All app model consumers select the same signed generation, never a legacy pointer. */
+    private fun <T> useApplicationModel(
+        isCancelled: () -> Boolean = { false },
+        useModel: (InstalledModel) -> T,
+    ): T? = modelImporter().useApplicationModel(
+        packageName, isCancelled, useModel,
+    )
 
     private fun semanticSearch() {
         val query = semanticInput.text.toString().trim()
@@ -850,27 +787,26 @@ class MainActivity : Activity() {
         status.text = "Semantische Suche läuft lokal …"
         worker.execute {
             val search = runCatching {
-                val directory = File(filesDir, "models")
-                val model = ModelBundleImporter(directory).loadActiveModel()
-                    ?: error("Kein Modell importiert")
-                OnnxClipEncoder(model).use { encoder ->
-                    val queryVector = encoder.encodeText(query)
-                    val visible = catalog.photos(
-                        filenameFilter,
-                        yearFilter,
-                        MAX_SEARCH_CANDIDATES,
-                    ).associateBy { it.uri }
-                    val vectors = catalog.vectors(model.manifest.profileHash)
-                        .filter { it.photo.uri in visible }
-                    require(vectors.isNotEmpty()) { "Für diese Filter sind keine passenden Bildvektoren vorhanden. Indexieren Sie die Bilder erneut." }
-                    val ranked = VectorMath.search(
-                        queryVector,
-                        vectors.map { PhotoVector(it.photo.uri, it.vector) },
-                        visible.keys,
-                        MAX_GRID_PHOTOS,
-                    )
-                    ranked.mapNotNull { visible[it.id] }
-                }
+                useApplicationModel { model ->
+                    OnnxClipEncoder(model).use { encoder ->
+                        val queryVector = encoder.encodeText(query)
+                        val visible = catalog.photos(
+                            filenameFilter,
+                            yearFilter,
+                            MAX_SEARCH_CANDIDATES,
+                        ).associateBy { it.uri }
+                        val vectors = catalog.vectors(model.manifest.profileHash)
+                            .filter { it.photo.uri in visible }
+                        require(vectors.isNotEmpty()) { "Für diese Filter sind keine passenden Bildvektoren vorhanden. Indexieren Sie die Bilder erneut." }
+                        val ranked = VectorMath.search(
+                            queryVector,
+                            vectors.map { PhotoVector(it.photo.uri, it.vector) },
+                            visible.keys,
+                            MAX_GRID_PHOTOS,
+                        )
+                        ranked.mapNotNull { visible[it.id] }
+                    }
+                } ?: error("Kein Modell importiert")
             }
             runOnUiThread {
                 search.fold(
@@ -900,18 +836,17 @@ class MainActivity : Activity() {
         status.text = "Cluster werden lokal berechnet …"
         worker.execute {
             val result = runCatching {
-                val directory = File(filesDir, "models")
-                val model = ModelBundleImporter(directory).loadActiveModel()
-                    ?: error("Kein Modell importiert")
-                val visibleUris = catalog.photos(filenameFilter, yearFilter, MAX_CLUSTER_PHOTOS)
-                    .map { it.uri }
-                    .toSet()
-                val vectors = catalog.vectors(model.manifest.profileHash, MAX_SEARCH_CANDIDATES)
-                    .filter { it.photo.uri in visibleUris }
-                val clusters = VectorMath.cluster(vectors.map { PhotoVector(it.photo.uri, it.vector) })
-                val clusteredUris = clusters.flatMap { it.members.map(PhotoVector::id) }.toSet()
-                val outliers = vectors.filter { it.photo.uri !in clusteredUris }.map { it.photo }
-                Triple(clusters, vectors.associate { it.photo.uri to it.photo }, outliers)
+                useApplicationModel { model ->
+                    val visibleUris = catalog.photos(filenameFilter, yearFilter, MAX_CLUSTER_PHOTOS)
+                        .map { it.uri }
+                        .toSet()
+                    val vectors = catalog.vectors(model.manifest.profileHash, MAX_SEARCH_CANDIDATES)
+                        .filter { it.photo.uri in visibleUris }
+                    val clusters = VectorMath.cluster(vectors.map { PhotoVector(it.photo.uri, it.vector) })
+                    val clusteredUris = clusters.flatMap { it.members.map(PhotoVector::id) }.toSet()
+                    val outliers = vectors.filter { it.photo.uri !in clusteredUris }.map { it.photo }
+                    Triple(clusters, vectors.associate { it.photo.uri to it.photo }, outliers)
+                } ?: error("Kein Modell importiert")
             }
             runOnUiThread {
                 result.fold(
@@ -1318,14 +1253,14 @@ class MainActivity : Activity() {
             var failed = 0
             var embeddingFailed = 0
             var cancelled = false
-            val modelDirectory = File(filesDir, "models")
-            val activeModel = if (modelDirectory.exists()) {
-                runCatching { ModelBundleImporter(modelDirectory).loadActiveModel() }
-                    .getOrNull()
-            } else {
-                null
-            }
-            val encoder = activeModel?.let { runCatching { OnnxClipEncoder(it) }.getOrNull() }
+            // Open both ONNX sessions and the tokenizer inside the verified-generation lock.
+            val selected = runCatching {
+                useApplicationModel(isCancelled = { stopped.get() }) { model ->
+                    model to runCatching { OnnxClipEncoder(model) }.getOrNull()
+                }
+            }.getOrNull()
+            val activeModel = selected?.first
+            val encoder = selected?.second
             fun embedIfNeeded(uri: Uri, photo: PhotoRecord) {
                 val model = activeModel ?: return
                 val inference = encoder ?: run { embeddingFailed++; return }
@@ -1571,7 +1506,7 @@ class MainActivity : Activity() {
     }
 
     private fun queryName(uri: Uri, cancellation: CancellationSignal): String? =
-        queryMetadata(uri, cancellation)?.name
+        queryMetadata(sourceMetadataUri(uri), cancellation)?.name
 
     private fun queryMetadata(
         uri: Uri,
@@ -1643,20 +1578,22 @@ class MainActivity : Activity() {
 
     private fun refreshModelStatus() {
         if (!::modelStatus.isInitialized) return
-        val pointer = File(filesDir, "models/active-model")
-        val state = runCatching {
-            val profileHash = pointer.readText(Charsets.US_ASCII)
-            val root = File(pointer.parentFile, profileHash)
-            val manifest = ModelManifest.parse(File(root, "manifest.json").readBytes())
-            require(manifest.profileHash == profileHash)
-            val (embedded, total) = catalog.embeddingProgress(profileHash)
-            "Aktiv markiert: ${manifest.name} ${manifest.version} · Bildvektoren $embedded/$total"
-        }.getOrElse {
-            if (pointer.exists()) "Aktives Modell ist beschädigt oder nicht verfügbar."
-            else "Kein ONNX-Modell aktiviert"
+        // The signed archive/artifact checks and graph probe may be expensive.
+        worker.execute {
+            val state = runCatching {
+                useApplicationModel { model ->
+                    val manifest = model.manifest
+                    val (embedded, total) = catalog.embeddingProgress(manifest.profileHash)
+                    "Aktiv markiert: ${manifest.name} ${manifest.version} · Bildvektoren $embedded/$total"
+                } ?: "Kein ONNX-Modell aktiviert"
+            }.getOrElse { "Aktives Modell ist beschädigt oder nicht verfügbar." }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    modelStatus.text = state
+                    modelStatus.contentDescription = state
+                }
+            }
         }
-        modelStatus.text = state
-        modelStatus.contentDescription = state
     }
 
     private fun renderPhotos(photos: List<PhotoRecord>) {
@@ -1819,6 +1756,8 @@ class MainActivity : Activity() {
         private const val PICK_PHOTOS = 2
         private const val PICK_MODEL = 3
         private const val PICK_PROVIDER_TREE = 4
+        private const val PICK_MODEL_DESCRIPTOR = 5
+        private const val PICK_MODEL_SIGNATURE = 6
         private const val MAX_IMAGE_BYTES = 256L * 1024 * 1024
         private const val MAX_THUMBNAIL_BYTES = 32L * 1024 * 1024
         private const val MAX_DOCUMENTS = 50_000
@@ -1839,3 +1778,11 @@ internal fun shouldIndexFirstPhotoSelection(
 
 internal fun photoGridColumns(availableWidth: Int, minimumCellWidth: Int): Int =
     (availableWidth / minimumCellWidth).coerceIn(1, 3)
+
+/** A SAF tree grants access, but its selected directory has a separate document URI. */
+internal fun sourceMetadataUri(uri: Uri): Uri =
+    if (DocumentsContract.isTreeUri(uri)) {
+        DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+    } else {
+        uri
+    }
