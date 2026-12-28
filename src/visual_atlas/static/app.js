@@ -33,7 +33,7 @@ const faceDownloadIsActive = job =>
 const faceNotice = `<p class="small muted face-notice">Gesichtserkennung ist freiwillig und standardmäßig aus.
   Gesichtsdaten sind sensibel und werden ausschließlich lokal verarbeitet. Vorschläge sind unsicher,
   keine festgestellten Identitäten; bitte prüfen und bestätigen oder unbekannt lassen.
-  Originalbilder bleiben unverändert. Es werden keine Rohvektoren angezeigt.</p>`;
+  Originalbilder bleiben unverändert.</p>`;
 function personOptions(persons, selected = "") {
   return persons.map(p => `<option value="${esc(p.id)}" ${String(p.id) === String(selected) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("");
 }
@@ -116,6 +116,23 @@ function stopPolling() { clearInterval(poller); poller = null; }
 
 // ---------- Sync-Fortschritt ----------
 const PHASES = { scanning: "Suche Bilder", importing: "Importiere Bilder", embedding: "Erzeuge Embeddings", faces: "Indexiere Gesichter" };
+function dashboardModelLabel(model) {
+  const resolved = String(model.resolved || "");
+  const currentName = String(model.current?.name || "");
+  if (/synthetic|demo-fixture/i.test(resolved) || /synthetische demo/i.test(currentName))
+    return `Modell: ${currentName || "Synthetische Demo (kein echtes Modell)"}`;
+  if (model.current?.backend === "open_clip" || resolved.startsWith("open_clip:"))
+    return "Modell: Open CLIP";
+  if (resolved === "builtin-color") return "Modell: Farb-Fallback";
+  return `Modell: ${currentName || resolved || "unbekannt"}`;
+}
+const LAST_SYNC_STATES = {
+  running: "Läuft",
+  completed: "Abgeschlossen",
+  cancelled: "Abgebrochen",
+  failed: "Fehlgeschlagen",
+  interrupted: "Unterbrochen",
+};
 function progressHtml(j) {
   if (!j || j.state === "idle") return "";
   const s = j.stats, phase = PHASES[j.phase] || "Schrittfortschritt";
@@ -288,14 +305,15 @@ views.dashboard = async (el) => {
       <div class="cards">
         <div class="card"><div class="label">Bilder</div><div class="value">${c.available}</div><div class="sub">${c.missing} nicht verfügbar · ${c.error} fehlerhaft</div></div>
         <div class="card"><div class="label">Bildquellen</div><div class="value">${c.sources}</div></div>
-        <div class="card"><div class="label">Embeddings</div><div class="value">${esc(embStatus)}</div>
-          <div class="sub">${cur ? cur.embedding_count + " Bilder · " : ""}${esc(m.resolved)}</div></div>
+        <div class="card"><div class="label">Embeddings*</div><div class="value">${esc(embStatus)}</div>
+          <div class="sub">${cur ? cur.embedding_count + " Bilder · " : ""}${esc(dashboardModelLabel(m))}</div></div>
         <div class="card"><div class="label">Letzte Synchronisation</div><div class="value" style="font-size:16px">${esc(lr ? fmtTime(lr.finished_at || lr.started_at) : "noch nie")}</div>
-          <div class="sub">${lr ? esc(lr.state) : ""}</div></div></div>
+          <div class="sub">${lr ? esc(LAST_SYNC_STATES[lr.state] || lr.state) : ""}</div></div></div>
       ${m.semantic ? "" : `<p class="small" style="color:var(--warn)">⚠ Es ist kein semantisches Modell installiert – es wird der einfache Farb-Fallback genutzt. Siehe README (<code>pip install 'visual-atlas[clip]'</code>).</p>`}
       ${sessionInfo.admin ? `<div class="row" style="margin:18px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Jetzt synchronisieren</button>
         ${c.sources ? "" : `<span class="muted">Füge zuerst eine <a href="#sources">Bildquelle</a> hinzu.</span>`}</div>` : ""}
-      <div id="prog">${progressHtml(d.sync)}</div>`;
+      <div id="prog">${progressHtml(d.sync)}</div>
+      <p class="small muted">*Embeddings sind komprimierte numerische Darstellungen von Bildern und Texten, mit denen die KI Ähnlichkeiten erkennen kann.</p>`;
     bindSyncControls($("#prog"));
     if (sessionInfo.admin) {
       $("#sync").onclick = guard(() => startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw()));
@@ -379,8 +397,8 @@ views.images = async (el) => {
       <option value="added_desc" ${F.sort === "added_desc" ? "selected" : ""}>Zuletzt hinzugefügt</option>
       <option value="added_asc" ${F.sort === "added_asc" ? "selected" : ""}>Zuerst hinzugefügt</option></select></label>
     <span class="small muted">${sessionInfo.local
-      ? "Erstellungsdatum: EXIF-Aufnahmedatum, sonst Dateiänderungsdatum."
-      : "Erstellungsdatum: EXIF-Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
+      ? "Erstellungsdatum: Aufnahmedatum, sonst Dateiänderungsdatum."
+      : "Erstellungsdatum: Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
     ${personFilterHtml(faces.people, F, "image")}</div>
     ${faces.error ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
     <div id="search-people"></div>
