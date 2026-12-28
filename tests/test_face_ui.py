@@ -63,7 +63,8 @@ sessionInfo = {local: false, admin: true}; assert.equal(canManageFaces(), false)
 sessionInfo = {local: true, admin: false}; assert.equal(canManageFaces(), false);
 assert(faceNotice.includes("standardmäßig aus"));
 assert(faceNotice.includes("unsicher"));
-assert(faceNotice.includes("keine Rohvektoren"));
+assert(faceNotice.includes("Originalbilder bleiben unverändert"));
+assert(!faceNotice.includes("Rohvektoren"));
 """)
 
     def test_multiple_person_selection_and_clear(self):
