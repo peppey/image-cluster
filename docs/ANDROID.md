@@ -317,6 +317,23 @@ application never reads a synthetic bundle as a real model, does not bundle
 or download real weights, and does not enable shared-cache reuse. Synthetic
 packages are test fixtures only.
 
+An isolated, currently unused private-test approval verifier defines version 1
+as exactly eleven ordered ASCII `key=value` lines ending in LF:
+`version`, `purpose`, `application_id`, `model_id`, `profile`,
+`checkpoint_sha256`, `source_url`, `manifest_sha256`, `archive_sha256`,
+`not_before`, `expires`. Version is `fotoatlas.private-test-approval.v1`,
+purpose is `private-test`, timestamps are canonical Unix seconds, and expiry
+is exclusive. Validity is limited to 366 days and dates from 2025 through
+2099. The signature is raw RSA PKCS#1 v1.5 with SHA-256 over the exact bytes;
+the separately supplied trusted public key is DER SubjectPublicKeyInfo (RSA
+2048–4096 bits), never a key taken from the payload or package. Both hashes
+must be calculated independently from the actual manifest and archive by any
+future caller. The verifier is not connected to builds, import, reload or
+inference, and no authority is configured. A future integration must anchor
+the public key independently, obtain its own application ID, verify bytes at
+use and handle clock rollback;
+offline device time is not a production trust guarantee.
+
 The `privateDebug` build type is a separately installable **Fotoatlas Test**
 app (`org.peppey.fotoatlas.privatetest`). Android gives it a separate private
 app-data sandbox; it does not migrate or access the regular app's data or
