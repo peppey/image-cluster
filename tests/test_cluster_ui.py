@@ -16,7 +16,9 @@ const elements = new Map(), listeners = {};
 function element(selector) {
   if (!elements.has(selector)) elements.set(selector, {
     innerHTML:"", value:"", checked:false, open:false, hidden:false, textContent:"", isConnected:true,
-    classList:{add(){},remove(){},toggle(){}}, insertAdjacentHTML(){}, contains(){return true;},
+    classList:{add(){},remove(){},toggle(){}},
+    insertAdjacentHTML(where, html){ this.appended = (this.appended || "") + html; },
+    contains(){return true;},
     setAttribute(){}, querySelector:element, querySelectorAll:()=>[],
   });
   return elements.get(selector);
@@ -25,7 +27,7 @@ global.document = {querySelector:element,querySelectorAll:()=>[],addEventListene
 global.window = {addEventListener(name,fn){listeners[name]=fn;}};
 global.location = {hash:""};
 const calls = [];
-let pending, delay = false;
+let pending, delay = false, releaseFaces;
 const response = data => ({ok:true,json:async()=>data});
 global.fetch = async path => {
   calls.push(path);
@@ -35,6 +37,7 @@ global.fetch = async path => {
     model_status:{resolved:"test",models:[],semantic:true},model:"auto",device:"cpu",batch_size:1,workers:1,
   });
   if (path === "/api/lan") return response({password_configured:false,enabled:false,hosts:[]});
+  if (path === "/api/faces/settings") return await new Promise(resolve => { releaseFaces = resolve; });
   if (path.startsWith("/api/clusters?")) {
     if (delay) return await new Promise(resolve => { pending = resolve; });
     return response({semantic:true,assignment_mode:"adaptive",manual_assignment_threshold:.92});
@@ -63,6 +66,16 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   await route();
   pending(response({semantic:true,assignment_mode:"manual"})); await tick();
   assert.equal(content.innerHTML, "new view");
+
+  sessionInfo = {local:true,admin:true};
+  const pendingSettings = views.settings(element("#view")); await tick();
+  assert(releaseFaces);
+  views.dashboard = async root => { root.innerHTML = "dashboard"; root.appended = ""; };
+  await route();
+  releaseFaces(response({enabled:false}));
+  await pendingSettings;
+  assert.equal(element("#view").innerHTML, "dashboard");
+  assert.equal(element("#view").appended, "");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(
@@ -123,6 +136,7 @@ const data = {
 let overview = data;
 const requests = [];
 let delayPage = false, releasePage, delayMember = false, releaseMember, delayYears = false, releaseYears;
+let delayOverview = false, releaseOverview, failOverview = false;
 const response = data => ({ok:true,json:async()=>data});
 global.fetch = async path => {
   requests.push(path);
@@ -132,8 +146,18 @@ global.fetch = async path => {
   }
   if (path.startsWith("/api/clusters?")) {
     const q = new URL(path, "http://example.test").searchParams;
-    if (!q.has("metacluster_id")) return response(q.has("year") || q.has("unknown_year")
-      ? {...overview, metaclusters:[overview.metaclusters[0]]} : overview);
+    if (!q.has("metacluster_id")) {
+      if (delayOverview) {
+        delayOverview = false;
+        return await new Promise(resolve => { releaseOverview = resolve; });
+      }
+      if (failOverview) {
+        failOverview = false;
+        return {ok:false,json:async()=>({error:{message:"Filter fehlgeschlagen"}})};
+      }
+      return response(q.has("year") || q.has("unknown_year")
+        ? {...overview, metaclusters:[overview.metaclusters[0]]} : overview);
+    }
     if (delayPage && q.get("metacluster_id") === "large") {
       delayPage = false;
       return await new Promise(resolve => { releasePage = resolve; });
@@ -205,7 +229,26 @@ const activate = (kind, id) => svg.onclick({target:target(kind, id)});
   assert.equal(groups.get("large").querySelector(".cluster-leaves").innerHTML, "");
   assert.equal(element("#cluster-level").textContent, "Alle Themen");
 
+  delayOverview = true;
+  element("#cluster-year").onchange({target:{value:"2020"}});
+  assert(element("#view").innerHTML.includes("Themenkarte wird geladen"));
+  assert(!element("#view").innerHTML.includes('id="cluster-map"'));
+  element("#cluster-year").onchange({target:{value:"unknown"}}); await tick();
+  assert(svg.innerHTML.includes('data-theme="large"'));
+  releaseOverview({ok:false,json:async()=>({error:{message:"stale failure"}})}); await tick();
+  assert(!element("#view").innerHTML.includes("stale failure"));
+  delayOverview = true;
+  element("#cluster-year").onchange({target:{value:"2020"}});
+  element("#cluster-year").onchange({target:{value:"unknown"}}); await tick();
+  releaseOverview(response({...data,metaclusters:[],outlier_count:0})); await tick();
+  assert(svg.innerHTML.includes('data-theme="large"'));
+
+  failOverview = true;
   element("#cluster-year").onchange({target:{value:"2020"}}); await tick();
+  assert(element("#view").innerHTML.includes("Filter fehlgeschlagen"));
+  assert(!element("#view").innerHTML.includes('id="cluster-map"'));
+  assert(element("#view").innerHTML.includes("Erneut versuchen"));
+  element("#cluster-retry").onclick(); await tick();
   assert(!svg.innerHTML.includes('data-src="/api/images/'));
   assert.deepEqual(svg.innerHTML.match(/data-theme-group="large"[\s\S]*?<circle class="cluster-theme-background" cx="([^"]+)" cy="([^"]+)"/).slice(1), position);
   activate("theme", "large"); await tick();

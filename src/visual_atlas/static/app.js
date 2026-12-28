@@ -519,28 +519,51 @@ views.clusters = async (el) => {
     memberLoading = false;
     if (detail) detail.innerHTML = "";
   };
+  const yearSelect = () => `<label>Aufnahmejahr <select id="cluster-year"><option value="">Alle</option>
+    ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
+    <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
+    </select></label>`;
+  const bindYear = focus => {
+    const select = $("#cluster-year", el);
+    select.onchange = e => { filter.year = e.target.value; loadMap(); };
+    if (focus) select.focus();
+  };
+  const renderMapStatus = (message, failed = false) => {
+    const focused = document.activeElement === $("#cluster-year", el);
+    el.innerHTML = `<h1>Semantische Cluster</h1><div class="filters">${yearSelect()}</div>
+      <div class="panel" role="status"><p class="${failed ? "err" : "muted"}">${esc(message)}</p>
+        ${failed ? `<button class="secondary" id="cluster-retry">Erneut versuchen</button>` : ""}</div>`;
+    bindYear(focused);
+    if (failed) $("#cluster-retry", el).onclick = () => loadMap();
+  };
   const loadMap = async (offset = 0) => {
     const requestId = ++mapRequest;
     clearMembers();
+    selectedMeta = null;
     const year = filter.year;
+    renderMapStatus("Themenkarte wird geladen …");
     const params = new URLSearchParams({ offset, limit: 1 });
     const query = yearsQuery();
     if (query) new URLSearchParams(query).forEach((value, key) => params.set(key, value));
-    const data = await api("/clusters?" + params);
+    let data;
+    try {
+      data = await api("/clusters?" + params);
+    } catch (error) {
+      if (isActive() && requestId === mapRequest && year === filter.year)
+        renderMapStatus(`Themenkarte konnte nicht geladen werden: ${error.message}`, true);
+      return;
+    }
     if (!isActive() || requestId !== mapRequest || year !== filter.year) return;
-    selectedMeta = null;
     if (!data.semantic) {
       el.innerHTML = `<h1>Semantische Cluster</h1><div class="panel"><p class="err">${esc(data.reason)}</p>
         <p class="small muted">Das aktive Modell ist ein Farb-Fallback. Es werden keine semantischen Inseln angezeigt.</p>
         <a href="#settings">Auf dem Host ein lokales CLIP/SigLIP-Modell wählen</a></div>`;
       return;
     }
+    const yearFocused = document.activeElement === $("#cluster-year", el);
     el.innerHTML = `<div class="row"><h1 class="grow">Semantische Cluster</h1>
         ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
-      <div class="filters"><label>Aufnahmejahr <select id="cluster-year"><option value="">Alle</option>
-        ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
-        <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
-        </select></label>
+      <div class="filters">${yearSelect()}
         <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
           ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span>
         ${sessionInfo.admin ? `<a href="#settings">Cluster-Einstellungen</a>` : ""}</div>
@@ -562,9 +585,9 @@ views.clusters = async (el) => {
         ${!data.metaclusters.length && !data.outlier_count ? `<p class="empty">Keine Themeninseln für diesen Filter vorhanden.</p>` : ""}
       </section>
       <section id="cluster-detail" aria-live="polite"></section>
-      <p class="small muted">Themen fassen ähnliche Cluster zusammen. Ausreißer bleiben außerhalb dieser Gruppen; die Karte zeigt bis zu 300 Ausreißerpunkte.</p>
+      <p class="small muted">Themen fassen ähnliche Cluster zusammen. Die Positionen sind eine deterministische visuelle Anordnung, keine Darstellung semantischer Nähe. Ausreißer bleiben außerhalb dieser Gruppen; die Karte zeigt bis zu 300 Ausreißerpunkte.</p>
       `;
-    $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
+    bindYear(yearFocused);
     const rebuild = $("#cluster-rebuild");
     if (rebuild) rebuild.onclick = guard(async () => {
       await api("/clusters/recalculate", { method: "POST" });
@@ -1093,6 +1116,7 @@ views.settings = async (el) => {
   });
   if (canManageFaces()) {
     const faces = await faceContext();
+    if (generation !== routeGeneration) return;
     el.insertAdjacentHTML("beforeend", `<section class="panel face-settings"><h2>Lokale Gesichtserkennung (Opt-in)</h2>${faceNotice}
       ${faces.error ? `<p class="err">Gesichtsfunktion nicht verfügbar: ${esc(faces.error)}</p>` : ""}
       <form id="face-settings-form">
