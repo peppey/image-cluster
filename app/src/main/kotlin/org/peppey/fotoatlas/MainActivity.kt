@@ -815,7 +815,7 @@ class MainActivity : Activity() {
         worker.execute {
             val imported = runCatching {
                 val directory = File(filesDir, "models")
-                ModelBundleImporter(directory).import(preview, expectedHash) { cancelled.get() }
+                ModelBundleImporter(directory).import(preview, expectedHash, isCancelled = { cancelled.get() })
             }
             runOnUiThread {
                 progress.dismiss()

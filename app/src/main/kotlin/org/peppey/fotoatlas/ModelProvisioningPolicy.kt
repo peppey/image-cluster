@@ -53,12 +53,14 @@ internal object ModelProvisioningPolicy {
 
     fun verifyStorageAndCancellation(
         bundleBytes: Long,
+        unpackedBytes: Long,
         availableBytes: Long,
         cancellationRequested: Boolean,
         limits: ModelProvisioningLimits = ModelProvisioningLimits(),
     ): Boolean =
         !cancellationRequested &&
             bundleBytes in 1..limits.maxBundleBytes &&
+            unpackedBytes in 1..limits.maxUnpackedBytes &&
             availableBytes >= bundleBytes &&
-            availableBytes <= limits.maxUnpackedBytes
+            unpackedBytes <= availableBytes - bundleBytes
 }

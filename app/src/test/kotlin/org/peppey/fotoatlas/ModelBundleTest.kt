@@ -135,9 +135,9 @@ class ModelBundleTest {
         try {
             val archive = bundle()
             val result = runCatching {
-                ModelBundleImporter(modelDirectory).import(ByteArrayInputStream(archive), sha256(archive)) {
-                    true
-                }
+                ModelBundleImporter(modelDirectory).import(
+                    ByteArrayInputStream(archive), sha256(archive), isCancelled = { true },
+                )
             }
 
             assertTrue(result.isFailure)
@@ -164,7 +164,7 @@ class ModelBundleTest {
 
     private fun bundle(): ByteArray {
         val artifacts = linkedMapOf(
-            "image.onnx" to IMAGE_MODEL.decodeBase64(),
+            "image.onnx" to SYNTHETIC_IMAGE_MODEL.decodeBase64(),
             "text.onnx" to TEXT_MODEL.decodeBase64(),
             "vocab.json" to """{"a</w>":7}""".toByteArray(),
             "merges.txt" to "#version: 0.2\n".toByteArray(),
@@ -239,8 +239,6 @@ class ModelBundleTest {
         java.util.Base64.getDecoder().decode(this)
 
     companion object {
-        private const val IMAGE_MODEL =
-            "CAkSDmZvdG9hdGxhcy10ZXN0OqwBCiMKBnBpeGVscxIGcG9vbGVkIhFHbG9iYWxBdmVyYWdlUG9vbAovCgZwb29sZWQSD2ltYWdlX2VtYmVkZGluZyIHRmxhdHRlbioLCgRheGlzGAGgAQISD3N5bnRoZXRpYy1pbWFnZVogCgZwaXhlbHMSFgoUCAESEAoCCAEKAggDCgIIIAoCCCBiIQoPaW1hZ2VfZW1iZWRkaW5nEg4KDAgBEggKAggBCgIIA0IECgAQDQ=="
         private const val TEXT_MODEL =
             "CAkSDmZvdG9hdGxhcy10ZXN0Ou4BCjQKBnRva2VucwoGc3RhcnRzCgRlbmRzCgRheGVzCgVzdGVwcxIIc2VsZWN0ZWQiBVNsaWNlCisKCHNlbGVjdGVkEg50ZXh0X2VtYmVkZGluZyIEQ2FzdCoJCgJ0bxgBoAECEg5zeW50aGV0aWMtdGV4dCoPCAEQBzoBAEIGc3RhcnRzKg0IARAHOgEDQgRlbmRzKg0IARAHOgEBQgRheGVzKg4IARAHOgEBQgVzdGVwc1oYCgZ0b2tlbnMSDgoMCAcSCAoCCAEKAggIYiAKDnRleHRfZW1iZWRkaW5nEg4KDAgBEggKAggBCgIIA0IECgAQDQ=="
     }

@@ -4,9 +4,26 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.MessageDigest
+import java.util.Base64
 
 class ModelProvisioningPolicyTest {
-    private val syntheticDigest = "7c6d6f4f6c3d82f0".repeat(4)
+    private val syntheticDigest = "03b199ebb9cf529c093ea13b94e39db822518e44bbc5c6db32d17fd26f925d87"
+    private val fixtureBytes = Base64.getDecoder().decode(SYNTHETIC_IMAGE_MODEL)
+
+    @Test
+    fun pinnedSyntheticFixtureDigestRejectsChangedBytes() {
+        fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256")
+            .digest(bytes).joinToString("") { "%02x".format(it) }
+        val actualDigest = digest(fixtureBytes)
+        assertEquals(syntheticDigest, actualDigest)
+        fun evaluateFixture(hash: String) = ModelProvisioningPolicy.evaluate(
+            testApproval(), hash, "fotoatlas.synthetic.test.v1", "b".repeat(64), true, true,
+        )
+        assertEquals(ModelProvisioningDecision.APPROVED_SYNTHETIC_TEST_ONLY, evaluateFixture(actualDigest))
+        val changed = fixtureBytes.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
+        assertEquals(ModelProvisioningDecision.REJECTED, evaluateFixture(digest(changed)))
+    }
 
     @Test
     fun realProvisioningIsDisabledByDefaultAndSyntheticCannotBecomeReal() {
@@ -80,37 +97,22 @@ class ModelProvisioningPolicyTest {
             maxUnpackedBytes = 2048L,
         )
         assertFalse(
-            ModelProvisioningPolicy.verifyStorageAndCancellation(
-                512L,
-                256L,
-                cancellationRequested = false,
-                limits,
-            ),
+            ModelProvisioningPolicy.verifyStorageAndCancellation(512L, 1024L, 1535L, false, limits),
         )
         assertFalse(
-            ModelProvisioningPolicy.verifyStorageAndCancellation(
-                512L,
-                4096L,
-                cancellationRequested = false,
-                limits,
-            ),
+            ModelProvisioningPolicy.verifyStorageAndCancellation(512L, 2049L, 4096L, false, limits),
         )
         assertFalse(
-            ModelProvisioningPolicy.verifyStorageAndCancellation(
-                512L,
-                1024L,
-                cancellationRequested = true,
-                limits,
-            ),
+            ModelProvisioningPolicy.verifyStorageAndCancellation(512L, 1024L, 4096L, true, limits),
         )
         assertTrue(
-            ModelProvisioningPolicy.verifyStorageAndCancellation(
-                512L,
-                1024L,
-                cancellationRequested = false,
-                limits,
-            ),
+            ModelProvisioningPolicy.verifyStorageAndCancellation(512L, 1024L, 4096L, false, limits),
         )
+        assertTrue(ModelProvisioningPolicy.verifyStorageAndCancellation(512L, 1024L, 1536L, false, limits))
+        assertFalse(ModelProvisioningPolicy.verifyStorageAndCancellation(1025L, 1L, 4096L, false, limits))
+        assertFalse(ModelProvisioningPolicy.verifyStorageAndCancellation(1L, 0L, 4096L, false, limits))
+        val extreme = ModelProvisioningLimits(Long.MAX_VALUE, Long.MAX_VALUE)
+        assertFalse(ModelProvisioningPolicy.verifyStorageAndCancellation(Long.MAX_VALUE, 1L, Long.MAX_VALUE, false, extreme))
     }
 
     @Test
