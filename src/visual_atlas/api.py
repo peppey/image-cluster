@@ -1027,7 +1027,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                       year_from: int | None = None, year_to: int | None = None,
                       unknown_year: bool | None = None, offset: int = 0, limit: int = 500,
                       person_ids: dict[int, set[str]] | None = None,
-                      person_weight: float = 0.0):
+                      person_weight: float = 0.0,
+                      metacluster_id: str | None = None):
         from .embeddings import resolve_model_key
 
         model_id = resolve_model_key(ctx.config.model)
@@ -1095,6 +1096,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             cluster["assigned_count"] = assigned_counts.get(cluster["id"], 0)
             cluster["core_count"] = cluster["count"] - cluster["assigned_count"]
         visible = [cluster for cluster in clusters if cluster["count"]]
+        assigned_count = sum(cluster["assigned_count"] for cluster in visible)
+        core_count = sum(cluster["core_count"] for cluster in visible)
         image_positions = {int(image_id): index for index, image_id in enumerate(ids)}
         core_vectors: dict[str, list[np.ndarray]] = {}
         for cluster_id, image_id in repo.cluster_core_members(model_id):
@@ -1108,6 +1111,36 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             if np.isfinite(centroid).all() and norm > 1e-12:
                 centroids[cluster_id] = centroid / norm
         metaclusters = build_cluster_hierarchy(clusters, centroids)
+        filtered = any(value is not None for value in (year_from, year_to, unknown_year))
+        if filtered:
+            all_time_counts = repo.cluster_image_counts(model_id)
+            all_time_clusters = [
+                {**cluster, "count": all_time_counts.get(cluster["id"], 0)}
+                for cluster in clusters
+            ]
+            layout_themes = build_cluster_hierarchy(all_time_clusters, centroids)
+        else:
+            layout_themes = metaclusters
+        theme_positions = {
+            theme["id"]: index for index, theme in enumerate(layout_themes)
+        }
+        layout_total = len(layout_themes)
+        for theme in metaclusters:
+            theme["layout_index"] = theme_positions[theme["id"]]
+            theme["layout_total"] = layout_total
+        if filtered:
+            # Cached representatives are unfiltered image IDs; only paged leaf
+            # geometry below receives representatives queried under this filter.
+            for theme in metaclusters:
+                for child in theme["children"]:
+                    child["representative"] = None
+        if metacluster_id is not None:
+            selected_theme = next(
+                (theme for theme in metaclusters if theme["id"] == metacluster_id), None)
+            if selected_theme is None:
+                raise NotFoundError("Themeninsel nicht gefunden.")
+            child_ids = {child["id"] for child in selected_theme["children"]}
+            visible = [cluster for cluster in visible if cluster["id"] in child_ids]
         cluster_total = len(visible)
         selected_clusters = visible[offset:offset + limit]
         map_points = repo.cluster_preview_points(
@@ -1125,11 +1158,13 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             model_id, year_from=year_from, year_to=year_to, unknown_year=unknown_year)
         outliers = [dict(row) for row in repo.cluster_outliers(
             model_id, limit=300, year_from=year_from, year_to=year_to, unknown_year=unknown_year)]
-        assigned_count = sum(cluster["assigned_count"] for cluster in visible)
-        core_count = sum(cluster["core_count"] for cluster in visible)
         next_offset = offset + len(selected_clusters) if offset + len(selected_clusters) < cluster_total else None
-        response = {"semantic": True, "model_id": model_id, "clusters": selected_clusters,
-                    "metaclusters": metaclusters,
+        public_clusters = [
+            {key: value for key, value in cluster.items() if key != "member_ids"}
+            for cluster in selected_clusters
+        ]
+        response = {"semantic": True, "model_id": model_id, "clusters": public_clusters,
+                    "metaclusters": [] if metacluster_id is not None else metaclusters,
                     "cluster_total": cluster_total, "next_offset": next_offset,
                     "outliers": outliers, "outlier_count": outlier_count,
                     "initial_outlier_count": outlier_count + assigned_count,
@@ -1157,7 +1192,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     def clusters(request: Request, year: int | None = None, year_from: int | None = None,
                  year_to: int | None = None, unknown_year: bool | None = None,
                  diagnostics: bool = False, offset: int = Query(0, ge=0),
-                 limit: int = Query(500, ge=1, le=500)):
+                 limit: int = Query(500, ge=1, le=500),
+                 metacluster_id: str | None = None):
         with ctx._lock:
             mode = ctx.config.cluster_assignment_mode
             threshold = ctx.config.cluster_assignment_threshold
@@ -1167,7 +1203,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             return cluster_result(assignment_threshold=threshold, assignment_mode=mode,
                                   diagnostics=diagnostics and request.state.is_local,
                                   year=year, year_from=year_from, year_to=year_to,
-                                  unknown_year=unknown_year, offset=offset, limit=limit)
+                                  unknown_year=unknown_year, offset=offset, limit=limit,
+                                  metacluster_id=metacluster_id)
 
     @app.post("/api/clusters/recalculate")
     def recalculate_clusters(body: ClusterRecalculateBody | None = None):

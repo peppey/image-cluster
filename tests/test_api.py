@@ -160,6 +160,7 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert first.status_code == 200
     data = first.json()
     assert data["semantic"] is True and len(data["clusters"]) == 3
+    assert all("member_ids" not in cluster for cluster in data["clusters"])
     theme_children = [child for theme in data["metaclusters"] for child in theme["children"]]
     assert len(theme_children) == data["cluster_total"]
     assert len({child["id"] for child in theme_children}) == len(theme_children)
@@ -172,6 +173,7 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
     assert data["initial_outlier_count"] == data["outlier_count"] == 2
     assert "diagnostics" not in data
     diagnostic_data = client.get("/api/clusters?diagnostics=true").json()
+    assert all("member_ids" not in cluster for cluster in diagnostic_data["clusters"])
     assert diagnostic_data["diagnostics"]["cluster_count"] == 3
     assert diagnostic_data["diagnostics"]["initial_outlier_count"] == 2
     assert diagnostic_data["computed_at"] == data["computed_at"]
@@ -187,6 +189,8 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
         "SELECT fingerprint FROM cluster_layouts WHERE model_id=?", (model_id,)
     ).fetchone()["fingerprint"]
     assert client.get("/api/clusters?unknown_year=true").json()["clusters"][0]["count"] > 0
+    filtered_data = client.get("/api/clusters?unknown_year=true").json()
+    assert all("member_ids" not in cluster for cluster in filtered_data["clusters"])
     cluster_id = data["clusters"][0]["id"]
     assert client.get(f"/api/clusters/{cluster_id}/images?limit=3").json()["total"] == 6
 
@@ -303,6 +307,93 @@ def test_api_metaclusters_keep_leaf_memberships_and_filtered_counts_stable(
     assert filtered_theme["id"] == theme["id"]
     assert filtered_theme["count"] == 3 and filtered_theme["cluster_count"] == 1
     assert [child["id"] for child in filtered_theme["children"]] == ["leaf-a"]
+    assert all(child["representative"] is None for child in filtered_theme["children"])
+
+    child_page = client.get(
+        f"/api/clusters?metacluster_id={theme['id']}&limit=1").json()
+    assert child_page["metaclusters"] == []
+    assert child_page["cluster_total"] == 2
+    assert len(child_page["clusters"]) == 1
+    assert child_page["clusters"][0]["id"] in {"leaf-a", "leaf-b"}
+    assert child_page["clusters"][0]["map_points"]
+    assert "member_ids" not in child_page["clusters"][0]
+    assert child_page["core_count"] == all_data["core_count"]
+    assert client.get("/api/clusters?metacluster_id=not-a-theme").status_code == 404
+    filtered_child_page = client.get(
+        f"/api/clusters?metacluster_id={theme['id']}&year=2020").json()
+    assert filtered_child_page["metaclusters"] == []
+    assert filtered_child_page["cluster_total"] == 1
+    assert filtered_child_page["clusters"][0]["id"] == "leaf-a"
+    assert "member_ids" not in filtered_child_page["clusters"][0]
+    assert filtered_child_page["core_count"] == filtered["core_count"]
+
+
+def test_cluster_geometry_paginates_beyond_500_and_can_be_loaded_by_theme(
+        client, ctx, monkeypatch):
+    model_id = "open_clip:test:large-layout"
+    ctx.config.model = model_id
+    ctx.s.repo.upsert_model(model_id, "Fixture CLIP", "test-v1", "open_clip", 2)
+    cluster_count = 501
+    clusters = [
+        {"id": f"leaf-{index:03}", "name": f"Cluster {index}",
+         "x": float(index), "y": 0.0, "radius": 0.5, "representatives": []}
+        for index in range(cluster_count)
+    ]
+    monkeypatch.setattr(
+        ctx.s.repo, "load_matrix",
+        lambda requested_model: (np.array([1], dtype=np.int64), np.ones((1, 2), dtype=np.float32)))
+    monkeypatch.setattr(
+        "visual_atlas.api.layout_embeddings",
+        lambda *args, **kwargs: {"clusters": clusters, "points": {}, "diagnostics": {}})
+
+    def label(groups, *args, **kwargs):
+        for group in groups:
+            group["label_status"] = "unavailable"
+        return True
+
+    monkeypatch.setattr("visual_atlas.api.label_clusters", label)
+
+    def image_counts(*args, **kwargs):
+        counts = {cluster["id"]: 1 for cluster in clusters}
+        if kwargs.get("year_from") == 2020 or kwargs.get("unknown_year") is True:
+            counts.pop("leaf-000", None)
+        return counts
+
+    monkeypatch.setattr(ctx.s.repo, "cluster_image_counts", image_counts)
+    monkeypatch.setattr(ctx.s.repo, "cluster_assignment_counts", lambda *args, **kwargs: {})
+    monkeypatch.setattr(ctx.s.repo, "cluster_core_members", lambda *args, **kwargs: [])
+    monkeypatch.setattr(ctx.s.repo, "cluster_preview_points", lambda *args, **kwargs: {})
+    monkeypatch.setattr(ctx.s.repo, "count_cluster_outliers", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(ctx.s.repo, "cluster_outliers", lambda *args, **kwargs: [])
+
+    first = client.get("/api/clusters?limit=500").json()
+    last = client.get("/api/clusters?limit=500&offset=500").json()
+    assert first["cluster_total"] == cluster_count
+    assert first["next_offset"] == 500 and len(first["clusters"]) == 500
+    assert last["next_offset"] is None and len(last["clusters"]) == 1
+    assert len(first["metaclusters"]) == cluster_count
+    assert [theme["layout_index"] for theme in first["metaclusters"]] == list(range(cluster_count))
+    assert all(theme["layout_total"] == cluster_count for theme in first["metaclusters"])
+
+    filtered = client.get("/api/clusters?year=2020").json()
+    assert len(filtered["metaclusters"]) == cluster_count - 1
+    assert filtered["metaclusters"][0]["layout_index"] == 1
+    assert filtered["metaclusters"][0]["layout_total"] == cluster_count
+    unknown = client.get("/api/clusters?unknown_year=true").json()
+    assert unknown["metaclusters"][0]["layout_index"] == 1
+    assert unknown["metaclusters"][0]["layout_total"] == cluster_count
+
+    theme_id = next(
+        theme["id"] for theme in first["metaclusters"]
+        if theme["children"][0]["id"] == "leaf-500")
+    child = client.get(f"/api/clusters?metacluster_id={theme_id}&limit=1").json()
+    assert child["cluster_total"] == 1
+    assert child["core_count"] == cluster_count
+    assert child["metaclusters"] == []
+    assert len(child["clusters"]) == 1
+    assert "member_ids" not in child["clusters"][0]
+    assert child["clusters"][0]["id"] == "leaf-500"
+    assert child["clusters"][0]["x"] == 500.0
 
 
 def test_manual_slider_exposes_expanded_range_and_three_modes():

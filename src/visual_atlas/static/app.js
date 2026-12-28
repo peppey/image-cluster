@@ -115,19 +115,24 @@ let poller = null;
 function stopPolling() { clearInterval(poller); poller = null; }
 
 // ---------- Sync-Fortschritt ----------
-const PHASES = { scanning: "Suche Bilder", importing: "Importiere Bilder", embedding: "Erzeuge Embeddings" };
+const PHASES = { scanning: "Suche Bilder", importing: "Importiere Bilder", embedding: "Erzeuge Embeddings", faces: "Indexiere Gesichter" };
 function progressHtml(j) {
   if (!j || j.state === "idle") return "";
-  const s = j.stats, pct = j.total ? Math.round(100 * j.done / j.total) : (j.running ? 0 : 100);
-  const sourcePct = j.source_total ? Math.round(100 * j.sources_completed / j.source_total) : 100;
+  const s = j.stats, phase = PHASES[j.phase] || "Schrittfortschritt";
+  const knownTotal = Number.isFinite(j.total) && j.total > 0;
+  const done = knownTotal ? Math.max(0, Math.min(j.done, j.total)) : 0;
+  const sourceDone = Math.max(0, Math.min(j.sources_completed, j.source_total));
+  const currentSource = j.running && ["scanning", "importing"].includes(j.phase) && j.source_index > 0;
   const stateTxt = { running: PHASES[j.phase] || "Läuft", cancelling: "Wird abgebrochen …", completed: "Abgeschlossen", cancelled: "Abgebrochen", failed: "Fehlgeschlagen" }[j.state];
   return `<div class="panel"><div class="row"><b class="grow">${esc(stateTxt)}</b>
     ${j.running ? `<button class="secondary" data-act="cancel" ${j.state === "cancelling" ? "disabled" : ""}>Abbrechen</button>` : ""}</div>
-    ${j.source_total ? `<div class="small muted">Gesamt: ${j.sources_completed}/${j.source_total} Quellen
-      · Aktuell ${j.source_index}/${j.source_total}</div>
-    <div class="progress"><div style="width:${sourcePct}%"></div></div>` : ""}
-    <div class="progress"><div style="width:${pct}%"></div></div>
-    <div class="small muted">${esc(j.message)} ${j.total ? `(${j.done}/${j.total})` : ""}</div>
+    ${j.source_total > 1 ? `<div class="small muted">Quellen abgearbeitet: ${sourceDone}/${j.source_total}</div>
+    <progress class="progress" style="width:100%" aria-label="Quellen abgearbeitet" value="${sourceDone}" max="${j.source_total}"></progress>
+    ${currentSource ? `<div class="small muted">Aktuelle Quelle: ${j.source_index}/${j.source_total}</div>` : ""}` :
+    j.source_total === 1 ? `<div class="small muted">Eine Quelle ausgewählt</div>` : ""}
+    <div class="small muted">${esc(phase)}${knownTotal ? `: ${done}/${j.total}${["importing", "embedding", "faces"].includes(j.phase) ? " Bilder" : ""}` : ": Gesamtzahl nicht angegeben"}</div>
+    ${knownTotal || j.running ? `<progress class="progress" style="width:100%" aria-label="${esc(phase)}" ${knownTotal ? `value="${done}" max="${j.total}"` : ""}></progress>` : ""}
+    <div class="small muted">${esc(j.message)}</div>
     <div class="stats">
       <div><b>${s.found}</b><span>gefunden</span></div><div><b>${s.new}</b><span>neu</span></div>
       <div><b>${s.updated}</b><span>aktualisiert</span></div><div><b>${s.skipped}</b><span>übersprungen</span></div>
@@ -495,14 +500,17 @@ views.images = async (el) => {
 };
 
 views.clusters = async (el) => {
+  let active = true;
+  const generation = routeGeneration;
+  const isActive = () => active && generation === routeGeneration;
+  window.addEventListener("hashchange", () => { active = false; }, { once: true });
   const yrs = await api("/years");
+  if (!isActive()) return;
   const filter = { year: "" };
-  const PAGE_CLUSTERS = 100;
   const yearsQuery = () => filter.year === "unknown" ? "unknown_year=true"
     : filter.year ? `year=${encodeURIComponent(filter.year)}` : "";
-  let diagnosticsEnabled = false;
   let mapRequest = 0, memberRequest = 0;
-  let selected = null, selectedMeta = null, themeOffset = 0;
+  let selected = null, selectedMeta = null;
   let memberItems = [], memberOffset = 0, memberTotal = 0, memberLoading = false;
   let detail = null;
   const clearMembers = () => {
@@ -515,14 +523,12 @@ views.clusters = async (el) => {
     const requestId = ++mapRequest;
     clearMembers();
     const year = filter.year;
-    const params = new URLSearchParams({ offset, limit: PAGE_CLUSTERS });
+    const params = new URLSearchParams({ offset, limit: 1 });
     const query = yearsQuery();
     if (query) new URLSearchParams(query).forEach((value, key) => params.set(key, value));
-    if (diagnosticsEnabled && sessionInfo.local) params.set("diagnostics", "true");
     const data = await api("/clusters?" + params);
-    if (requestId !== mapRequest || year !== filter.year) return;
+    if (!isActive() || requestId !== mapRequest || year !== filter.year) return;
     selectedMeta = null;
-    themeOffset = 0;
     if (!data.semantic) {
       el.innerHTML = `<h1>Semantische Cluster</h1><div class="panel"><p class="err">${esc(data.reason)}</p>
         <p class="small muted">Das aktive Modell ist ein Farb-Fallback. Es werden keine semantischen Inseln angezeigt.</p>
@@ -535,267 +541,168 @@ views.clusters = async (el) => {
         ${yrs.years.map(y => `<option value="${y.year}" ${filter.year === String(y.year) ? "selected" : ""}>${y.year} (${y.count})</option>`).join("")}
         <option value="unknown" ${filter.year === "unknown" ? "selected" : ""}>Unbekannt (${yrs.unknown})</option>
         </select></label>
-        ${sessionInfo.admin ? `<div class="cluster-threshold">
-          <label>Ausreißer-Zuordnung
-            <select id="cluster-assignment-mode">
-              <option value="adaptive" ${data.assignment_mode === "adaptive" ? "selected" : ""}>Adaptiv (empfohlen)</option>
-              <option value="manual" ${data.assignment_mode === "manual" ? "selected" : ""}>Manueller Grenzwert</option>
-              <option value="dbscan" ${data.assignment_mode === "dbscan" ? "selected" : ""}>Nur DBSCAN</option>
-            </select>
-          </label>
-          <div id="cluster-manual-threshold" ${data.assignment_mode === "manual" ? "" : "hidden"}>
-            <span class="small muted">großzügiger</span>
-            <input id="cluster-threshold" type="range" min="0.50" max="0.98" step="0.01"
-              value="${Number(data.manual_assignment_threshold ?? 0.92).toFixed(2)}">
-            <span class="small muted">strenger</span>
-            <output id="cluster-threshold-value">${Number(data.manual_assignment_threshold ?? 0.92).toFixed(2)}</output>
-            <button class="secondary" id="cluster-threshold-reset">Manuellen Standardwert (0,92)</button>
-          </div>
-          <label class="small"><input id="cluster-diagnostics" type="checkbox" ${diagnosticsEnabled ? "checked" : ""}>
-            Erweiterte lokale Diagnose</label>
-        </div>` : ""}
-        ${canManageFaces() ? `<div class="clustering-weights"><label for="cluster-person-weight">Themen ↔ bestätigte Personen
-          <input id="cluster-person-weight" type="range" min="0" max="1" step="0.05" value="${Number(data.person_weight || 0)}">
-          <output id="cluster-weight-value">${Math.round((1 - Number(data.person_weight || 0)) * 100)}% Themen · ${Math.round(Number(data.person_weight || 0) * 100)}% Personen</output>
-          </label><button class="secondary" id="cluster-weight-save">Gewichtung anwenden</button>
-          <span class="small muted">Personenanteil nur nach Opt-in und Indexierung; nur bestätigte Zuordnungen.
-          Fehlende Gesichter sind keine negative Evidenz. Ein Regler mit komplementären Anteilen.</span>
-          <a href="#images">Personenfilter über alle Cluster in „Bilder“</a></div>` : ""}
         <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
-          ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span></div>
-      ${sessionInfo.admin ? `<section id="cluster-diagnostic-results"></section>` : ""}
-      <section id="cluster-hierarchy" class="panel" aria-label="Themenübersicht"></section>
+          ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span>
+        ${sessionInfo.admin ? `<a href="#settings">Cluster-Einstellungen</a>` : ""}</div>
+      <section id="cluster-hierarchy" class="panel" aria-label="Themenübersicht">
+        <div class="row"><h2 class="grow">Themenkarte</h2>
+          <span class="small muted">${data.cluster_total} Cluster · ${data.core_count + data.assigned_count} Bilder · ${data.outlier_count} Ausreißer</span></div>
+        <p class="small muted">Thema auswählen, um seine Untercluster zu vergrößern. Ein Untercluster öffnet seine Bilder.</p>
+        <svg id="cluster-map" class="cluster-map" role="group"
+          aria-label="Interaktive Themenkarte" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="row cluster-map-controls">
+          <button class="secondary" id="cluster-zoom-in" aria-label="Vergrößern">+</button>
+          <button class="secondary" id="cluster-zoom-out" aria-label="Verkleinern">−</button>
+          <button class="secondary" id="cluster-reset">Alle Themen</button>
+          <span id="cluster-level" class="small muted" aria-live="polite">Alle Themen</span>
+          <button class="secondary" id="cluster-page-prev" hidden>Vorherige Untercluster</button>
+          <button class="secondary" id="cluster-page-next" hidden>Weitere Untercluster</button>
+          <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span>
+        </div>
+        ${!data.metaclusters.length && !data.outlier_count ? `<p class="empty">Keine Themeninseln für diesen Filter vorhanden.</p>` : ""}
+      </section>
       <section id="cluster-detail" aria-live="polite"></section>
-      ${data.clusters.length || data.outlier_count ? `<details class="panel"><summary>Einzelclusterkarte und Ausreißer</summary>
-        <div class="panel"><svg id="cluster-map" class="cluster-map" role="img"
-        aria-label="Interaktive Karte semantischer Cluster" viewBox="0 0 10 7" preserveAspectRatio="xMidYMid meet"></svg>
-        <div class="cluster-selectors">${data.clusters.map(c => `<button class="secondary"
-          data-select-cluster="${c.id}" title="${esc(c.name)}"
-          aria-label="${esc(c.name)}, ${c.count} Bilder">${esc(c.name)} · ${c.count}</button>`).join("")}
-          ${data.next_offset !== null ? `<button class="secondary" id="cluster-next">Weitere Inseln</button>` : ""}</div>
-        <div class="row" style="margin-top:10px"><button class="secondary" id="cluster-zoom-in" aria-label="Vergrößern">+</button>
-        <button class="secondary" id="cluster-zoom-out" aria-label="Verkleinern">−</button>
-        <button class="secondary" id="cluster-reset">Ansicht zurücksetzen</button>
-        <span class="small muted">Mit Maus oder Finger schwenken; Mausrad oder Pinch zoomt.</span></div></div></details>`
-        : `<div class="empty">Noch keine gruppierbaren semantischen Embeddings vorhanden.</div>`}
-      <p class="small muted">Die Anordnung basiert auf lokalen Bild-Embeddings. Nicht zugeordnete Ausreißer bleiben außerhalb der Inseln; das Layout bleibt bei Jahresfiltern stabil.</p>
+      <p class="small muted">Themen fassen ähnliche Cluster zusammen. Ausreißer bleiben außerhalb dieser Gruppen; die Karte zeigt bis zu 300 Ausreißerpunkte.</p>
       `;
     $("#cluster-year").onchange = e => { filter.year = e.target.value; loadMap(0); };
-    const personWeight = $("#cluster-person-weight");
-    if (personWeight) {
-      personWeight.oninput = () => {
-        const pct = Math.round(Number(personWeight.value) * 100);
-        $("#cluster-weight-value").textContent = `${100 - pct}% Themen · ${pct}% Personen`;
-      };
-      $("#cluster-weight-save").onclick = guard(async () => {
-        await api("/clusters/recalculate", { method: "POST", body: { person_weight: Number(personWeight.value) } });
-        toast("Themen-/Personengewichtung aktualisiert."); await loadMap(0);
-      });
-    }
-    const threshold = $("#cluster-threshold"), assignmentMode = $("#cluster-assignment-mode");
-    const manualThreshold = $("#cluster-manual-threshold");
-    if (threshold && assignmentMode) {
-      const applyAssignment = guard(async (mode, value) => {
-        const body = mode === "dbscan" ? { assignment_mode: mode }
-          : { assignment_mode: mode, assignment_threshold: value };
-        await api("/clusters/recalculate", { method: "POST", body });
-        toast("Cluster-Zuordnung aktualisiert."); loadMap(0);
-      });
-      let thresholdTimer;
-      const scheduleThreshold = value => {
-        clearTimeout(thresholdTimer);
-        thresholdTimer = setTimeout(() => applyAssignment("manual", value), 600);
-      };
-      threshold.oninput = () => {
-        $("#cluster-threshold-value").textContent = Number(threshold.value).toFixed(2);
-        scheduleThreshold(Number(threshold.value));
-      };
-      assignmentMode.onchange = () => {
-        manualThreshold.hidden = assignmentMode.value !== "manual";
-        applyAssignment(assignmentMode.value, Number(threshold.value));
-      };
-      $("#cluster-threshold-reset").onclick = () => {
-        assignmentMode.value = "manual";
-        manualThreshold.hidden = false;
-        threshold.value = "0.92";
-        $("#cluster-threshold-value").textContent = "0.92";
-        applyAssignment("manual", 0.92);
-      };
-    }
-    const diagnostics = $("#cluster-diagnostics");
-    if (diagnostics) diagnostics.onchange = () => {
-      diagnosticsEnabled = diagnostics.checked;
-      loadMap(0);
-    };
-    const diagnosticData = data.diagnostics;
-    if (diagnosticsEnabled && diagnosticData) {
-      const distText = (label, distribution) => {
-        const qs = distribution.quantiles;
-        const summary = Object.keys(qs).length
-          ? `p10 ${qs.p10.toFixed(2)} · p50 ${qs.p50.toFixed(2)} · p90 ${qs.p90.toFixed(2)}`
-          : "keine Kandidaten";
-        const histogram = distribution.histogram.counts.map((count, index) =>
-          `${distribution.histogram.edges[index].toFixed(1)}–${distribution.histogram.edges[index + 1].toFixed(1)}: ${count}`).join(" · ");
-        return `<p><b>${label}:</b> ${summary}<br><span class="small muted">Histogramm: ${histogram || "keine Kandidaten"}</span></p>`;
-      };
-      const reasons = diagnosticData.rejections;
-      let explanation = "";
-      if (data.assignment_mode === "dbscan" && diagnosticData.initial_outlier_count) {
-        explanation = "Nur DBSCAN ist aktiv; die zweite Zuordnungsstufe ist ausgeschaltet.";
-      } else if (diagnosticData.initial_outlier_count && !diagnosticData.assigned_count) {
-        if (reasons.no_candidates === diagnosticData.initial_outlier_count) {
-          explanation = "Es gab keine Kerncluster als Zuordnungsziel.";
-        } else if (reasons.threshold) {
-          explanation = "Alle geprüften Kandidaten lagen unter dem erforderlichen Ähnlichkeitsgrenzwert.";
-        } else if (reasons.margin) {
-          explanation = "Die besten Kandidaten waren nicht eindeutig genug (zu kleiner Abstand).";
-        }
-      }
-      $("#cluster-diagnostic-results").innerHTML = `<div class="panel small">
-        <b>Lokale Diagnose · ${diagnosticData.cluster_count} Cluster · ${diagnosticData.core_count} Kernbilder</b>
-        <p>${diagnosticData.assigned_count} zugeordnet · ${diagnosticData.outlier_count} Ausreißer ·
-          Ablehnungen: Grenzwert ${reasons.threshold}, Mehrdeutigkeit ${reasons.margin},
-          keine Kandidaten ${reasons.no_candidates}</p>
-        ${distText("Top-1-Ähnlichkeit", diagnosticData.top1)}
-        ${distText("Top-2-Ähnlichkeit", diagnosticData.top2)}
-        ${distText("Top-1/Top-2-Margin", diagnosticData.margins)}
-        ${explanation ? `<p>${explanation}</p>` : ""}
-        <p class="muted">Aggregierte lokale Statistik; keine Pfade, Bilder oder Rohvektoren.</p>
-      </div>`;
-    }
-    const hierarchy = $("#cluster-hierarchy");
-    const renderHierarchy = () => {
-      const children = selectedMeta?.children || [];
-      hierarchy.innerHTML = `<div class="row"><h2 class="grow">${selectedMeta
-          ? esc(selectedMeta.name) : "Themeninseln"}</h2>
-        ${selectedMeta ? `<button class="secondary" id="theme-back">Alle Themen</button>` : ""}
-        <span class="small muted">${selectedMeta
-          ? `${selectedMeta.cluster_count} Untercluster · ${selectedMeta.count} Bilder`
-          : `${data.cluster_total} Cluster · ${data.core_count + data.assigned_count} Bilder`}</span></div>
-        ${selectedMeta ? `<div class="theme-cards">${children.map(child => `<button class="theme-card"
-          data-theme-leaf="${esc(child.id)}" aria-label="${esc(child.name)}, ${child.count} Bilder">
-          ${child.representative ? `<img loading="lazy" decoding="async" alt=""
-            src="/api/images/${child.representative}/thumbnail">` : ""}
-          <span><b>${esc(child.name)}</b><br><span class="small muted">${child.count} Bilder</span></span></button>`).join("")}</div>`
-          : `<div class="theme-cards">${data.metaclusters.slice(themeOffset, themeOffset + 100).map(theme => `<button class="theme-card"
-            data-theme="${esc(theme.id)}" aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
-            ${theme.children[0]?.representative ? `<img loading="lazy" decoding="async" alt=""
-              src="/api/images/${theme.children[0].representative}/thumbnail">` : ""}
-            <span><b>${esc(theme.name)}</b><br><span class="small muted">${theme.cluster_count} Untercluster ·
-              ${theme.count} Bilder</span></span></button>`).join("")}</div>
-          ${data.metaclusters.length > 100 ? `<div class="row">
-            ${themeOffset > 0 ? `<button class="secondary" data-theme-page="-1">Vorherige Themen</button>` : ""}
-            <span class="small muted">Themen ${themeOffset + 1}–${Math.min(themeOffset + 100, data.metaclusters.length)}
-              von ${data.metaclusters.length}</span>
-            ${themeOffset + 100 < data.metaclusters.length
-              ? `<button class="secondary" data-theme-page="1">Weitere Themen</button>` : ""}</div>` : ""}
-          ${data.outlier_count ? `<p class="small muted">${data.outlier_count} Ausreißer bleiben außerhalb thematischer Gruppen
-            und sind in der Einzelclusterkarte markiert.</p>` : ""}
-          ${!data.metaclusters.length && !data.outlier_count
-            ? `<p class="empty">Keine Themeninseln für diesen Filter vorhanden.</p>` : ""}`}`;
-    };
-    renderHierarchy();
-    hierarchy.onclick = async e => {
-      if (e.target.closest("#theme-back")) {
-        clearMembers();
-        selectedMeta = null;
-        renderHierarchy();
-        return;
-      }
-      const page = e.target.closest("[data-theme-page]");
-      if (page) {
-        clearMembers();
-        themeOffset = Math.max(0, themeOffset + Number(page.dataset.themePage) * 100);
-        renderHierarchy();
-        hierarchy.scrollIntoView({ block: "start", behavior: "smooth" });
-        return;
-      }
-      const theme = e.target.closest("[data-theme]");
-      if (theme) {
-        clearMembers();
-        selectedMeta = data.metaclusters.find(item => item.id === theme.dataset.theme) || null;
-        renderHierarchy();
-        hierarchy.scrollIntoView({ block: "start", behavior: "smooth" });
-        return;
-      }
-      const leaf = e.target.closest("[data-theme-leaf]");
-      if (leaf) await selectCluster(leaf.dataset.themeLeaf);
-    };
     const rebuild = $("#cluster-rebuild");
     if (rebuild) rebuild.onclick = guard(async () => {
-        await api("/clusters/recalculate", { method: "POST" });
-        toast("Cluster-Layout wurde neu berechnet."); loadMap(0);
-      });
-    const nextPage = $("#cluster-next");
-    if (nextPage) nextPage.onclick = () => loadMap(data.next_offset);
-    if (!data.clusters.length && !data.outlier_count) return;
+      await api("/clusters/recalculate", { method: "POST" });
+      toast("Cluster-Layout wurde neu berechnet."); loadMap();
+    });
     const svg = $("#cluster-map");
-    const margin = 0.35;
-    const minX = Math.min(...data.clusters.map(c => c.x - c.radius),
-      ...data.outliers.map(p => p.x ?? 0), 0) - margin;
-    const maxX = Math.max(...data.clusters.map(c => c.x + c.radius),
-      ...data.outliers.map(p => p.x ?? 0), 1) + margin;
-    const minY = Math.min(...data.clusters.map(c => c.y - c.radius),
-      ...data.outliers.map(p => p.y ?? 0), 0) - margin;
-    const maxY = Math.max(...data.clusters.map(c => c.y + c.radius),
-      ...data.outliers.map(p => p.y ?? 0), 1) + margin;
-    let box = { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
-    const home = { ...box };
     const palette = ["#5798ff", "#ab7cff", "#39b99a", "#f0a45e", "#e278a6", "#58b8ca"];
-    const islandPath = cluster => {
-      const points = Array.from({ length: 12 }, (_, i) => {
-        const angle = 2 * Math.PI * i / 12;
-        const variation = (parseInt(cluster.id[i % cluster.id.length], 16) || 0) / 16;
-        const radius = cluster.radius * (.82 + variation * .12);
-        return [cluster.x + Math.cos(angle) * radius, cluster.y + Math.sin(angle) * radius];
+    // The overview contains only parent islands. Leaf geometry is fetched one page at a time.
+    const layoutTotal = data.metaclusters.reduce((total, theme) =>
+      Math.max(total, Number.isInteger(theme.layout_total) ? theme.layout_total : 0), data.metaclusters.length);
+    const columns = Math.max(1, Math.ceil(Math.sqrt(layoutTotal * 1.5)));
+    const radius = 5, gap = 11;
+    const layouts = data.metaclusters.map((theme, fallbackIndex) => {
+      const index = Number.isInteger(theme.layout_index) ? theme.layout_index : fallbackIndex;
+      return { theme, index, x: (index % columns) * gap + radius,
+        y: Math.floor(index / columns) * gap + radius };
+    });
+    const layoutById = new Map(layouts.map(item => [item.theme.id, item]));
+    const width = Math.max(10, Math.min(columns, layoutTotal) * gap);
+    const outlierY = Math.ceil(layoutTotal / columns) * gap;
+    const outlierColumns = Math.max(1, Math.ceil(Math.sqrt(data.outliers.length)));
+    const outlierHeight = data.outlier_count ? Math.max(2, Math.ceil(data.outliers.length / outlierColumns) * .18 + 1) : 0;
+    const home = { x: -0.5, y: -0.5, w: width + 1, h: Math.max(10, outlierY + outlierHeight) + 1 };
+    let box = { ...home }, themeRequest = 0, pageOffset = 0, nextOffset = null;
+    const pageSize = 30;
+    const shorten = (name, length = 20) => name.length > length ? name.slice(0, length - 1) + "…" : name;
+    svg.innerHTML = `<defs>${layouts.map(({ index, x, y }) => `<clipPath id="theme-cover-${index}"><circle cx="${x}" cy="${y - .45}" r="1.8"/></clipPath>`).join("")}</defs>` +
+      layouts.map(({ theme, index, x, y }) => {
+        const color = palette[index % palette.length];
+        const representative = !filter.year && theme.children.find(child => child.representative)?.representative;
+        return `<g class="cluster-theme" data-theme-group="${esc(theme.id)}">
+          <g data-theme="${esc(theme.id)}" role="button" tabindex="0"
+            aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
+            <title>${esc(theme.name)} · ${theme.cluster_count} Untercluster · ${theme.count} Bilder</title>
+            <circle class="cluster-theme-background" cx="${x}" cy="${y}" r="${radius}" fill="${color}" fill-opacity=".16" stroke="${color}" stroke-width=".1"/>
+            ${representative ? `<image class="cluster-theme-cover" data-src="/api/images/${encodeURIComponent(representative)}/thumbnail"
+              x="${x - 1.8}" y="${y - 2.25}" width="3.6" height="3.6" preserveAspectRatio="xMidYMid slice" clip-path="url(#theme-cover-${index})"/>` : ""}
+            <text class="cluster-theme-label" x="${x}" y="${y + 2.25}" style="font-size:.52px">${esc(shorten(theme.name))}</text>
+            <text class="cluster-theme-label" x="${x}" y="${y + 2.95}" style="font-size:.35px">${theme.cluster_count} Untercluster · ${theme.count} Bilder</text>
+          </g><g class="cluster-leaves"></g></g>`;
+      }).join("") + (data.outlier_count ? `<g aria-label="${data.outlier_count} Ausreißer">
+        <text class="cluster-outlier-label" x=".3" y="${outlierY + .55}" style="font-size:.45px">${data.outlier_count} Ausreißer</text>
+        ${data.outliers.map((point, i) => `<circle class="cluster-point" cx="${.4 + (i % outlierColumns) * .18}" cy="${outlierY + .9 + Math.floor(i / outlierColumns) * .18}" r=".05"/>`).join("")}</g>` : "");
+    const groupFor = id => [...svg.querySelectorAll("[data-theme-group]")].find(group => group.dataset.themeGroup === id);
+    const setBox = next => {
+      box = next; svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
+      const rect = svg.getBoundingClientRect();
+      svg.querySelectorAll("[data-theme-group]").forEach(group => {
+        const item = layoutById.get(group.dataset.themeGroup), image = group.querySelector(".cluster-theme-cover");
+        if (image && item.x + radius >= box.x && item.x - radius <= box.x + box.w &&
+            item.y + radius >= box.y && item.y - radius <= box.y + box.h &&
+            radius * 2 * rect.width / box.w >= 35 && !image.getAttribute("href"))
+          image.setAttribute("href", image.dataset.src);
       });
-      const midpoint = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-      let path = `M ${midpoint(points.at(-1), points[0]).join(" ")}`;
-      points.forEach((point, i) => { path += ` Q ${point.join(" ")} ${midpoint(point, points[(i + 1) % points.length]).join(" ")}`; });
-      return path + " Z";
     };
-    svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
-    svg.innerHTML = `<defs>${data.clusters.slice(0, 80).map(c => `<clipPath id="clip-${c.id}">
-      <circle cx="${c.x}" cy="${c.y - c.radius * .12}" r="${c.radius * .39}"/></clipPath>`).join("")}</defs>
-      <g id="cluster-layer">${data.clusters.map((c, i) => {
-        const color = palette[i % palette.length], r = c.radius, representative = c.representatives[0];
-        const shortName = c.name.length > 16 ? `${c.name.slice(0, 15)}…` : c.name;
-        const labelFontSize = Math.min(.12, r * .18);
-        const nameY = c.y + r * .48;
-        const countY = nameY + Math.max(labelFontSize * 1.75, r * .25);
-        return `<g class="cluster-island" tabindex="0" role="button" data-cluster="${c.id}"
-          aria-label="${esc(c.name)}, ${c.count} Bilder">
-          <title>${esc(c.name)} · ${c.count} Bilder</title>
-          <path d="${islandPath(c)}" fill="${color}" fill-opacity=".17" stroke="${color}" stroke-width=".035"/>
-          <circle cx="${c.x}" cy="${c.y}" r="${r * .72}" fill="${color}" fill-opacity=".08"/>
-          ${c.map_points.map(p => `<circle class="cluster-member-point" cx="${p[0]}" cy="${p[1]}" r=".018"/>`).join("")}
-          ${representative && i < 80 ? `<image loading="lazy" href="/api/images/${representative}/thumbnail"
-          x="${c.x - r * .39}" y="${c.y - r * .51}" width="${r * .78}" height="${r * .78}"
-          preserveAspectRatio="xMidYMid slice" clip-path="url(#clip-${c.id})"/>` : ""}
-          <text class="cluster-svg-label" x="${c.x}" y="${nameY}" style="font-size:${labelFontSize}px">${esc(shortName)}</text>
-          <text class="cluster-svg-label" x="${c.x}" y="${countY}" style="font-size:${labelFontSize}px">${c.count} Bilder</text></g>`;
-      }).join("")}${data.outliers.slice(0, 300).map(p => `<circle class="cluster-point" cx="${p.x}" cy="${p.y}" r=".025"/>`).join("")}
-      </g>`;
-
-    const setBox = next => { box = next; svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`); };
     const zoomAt = (factor, px = .5, py = .5) => {
       const w = box.w * factor, h = box.h * factor;
+      if (w < .6 || h < .6 || w > home.w * 4 || h > home.h * 4) return;
       setBox({ x: box.x + box.w * px * (1 - factor), y: box.y + box.h * py * (1 - factor), w, h });
     };
+    const pointerPosition = (clientX, clientY, reference = box) => {
+      const rect = svg.getBoundingClientRect();
+      const scale = Math.min(rect.width / reference.w, rect.height / reference.h);
+      return { x: (clientX - rect.left - (rect.width - reference.w * scale) / 2) / scale,
+        y: (clientY - rect.top - (rect.height - reference.h * scale) / 2) / scale, scale };
+    };
+    const updatePageControls = (status = "") => {
+      $("#cluster-level").textContent = selectedMeta ? `${selectedMeta.name} · ${status}` : "Alle Themen";
+      const prev = $("#cluster-page-prev"), next = $("#cluster-page-next");
+      prev.hidden = !selectedMeta || pageOffset === 0;
+      next.hidden = !selectedMeta || nextOffset === null;
+    };
+    const clearTheme = () => {
+      themeRequest++;
+      if (selectedMeta) {
+        const group = groupFor(selectedMeta.id);
+        if (group) { group.querySelector(".cluster-leaves").innerHTML = ""; group.classList.remove("expanded"); }
+      }
+      selectedMeta = null; pageOffset = 0; nextOffset = null;
+    };
+    const showAll = () => { clearMembers(); clearTheme(); updatePageControls(); setBox({ ...home }); };
+    const loadThemePage = async (offset, keyboard = false) => {
+      const theme = selectedMeta, year = filter.year, request = ++themeRequest;
+      clearMembers(); pageOffset = offset; nextOffset = null; updatePageControls("Untercluster werden geladen …");
+      const group = groupFor(theme.id);
+      group.querySelector(".cluster-leaves").innerHTML = "";
+      const params = new URLSearchParams({ metacluster_id: theme.id, offset, limit: pageSize });
+      const query = yearsQuery();
+      if (query) new URLSearchParams(query).forEach((value, key) => params.set(key, value));
+      try {
+        const result = await api("/clusters?" + params);
+        if (!isActive() || request !== themeRequest || theme !== selectedMeta || year !== filter.year) return;
+        nextOffset = result.next_offset;
+        const item = layoutById.get(theme.id), count = result.clusters.length;
+        const r = Math.min(1.05, 2.5 / Math.sqrt(Math.max(1, count)));
+        group.querySelector(".cluster-leaves").innerHTML = result.clusters.map((child, i) => {
+          const angle = i * 2.399963, distance = count === 1 ? 0 : 3.65 * Math.sqrt((i + .5) / count);
+          const x = item.x + Math.cos(angle) * distance, y = item.y + Math.sin(angle) * distance;
+          const image = child.representatives?.[0], color = palette[item.index % palette.length];
+          return `<g class="cluster-leaf" tabindex="0" role="button" data-cluster="${esc(child.id)}"
+            aria-label="${esc(child.name)}, ${child.count} Bilder"><title>${esc(child.name)} · ${child.count} Bilder</title>
+            <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" stroke="#fff" stroke-width="${r * .05}"/>
+            ${image ? `<image href="/api/images/${encodeURIComponent(image)}/thumbnail" x="${x - r * .5}" y="${y - r * .8}" width="${r}" height="${r}" preserveAspectRatio="xMidYMid slice"/>` : ""}
+            <text class="cluster-svg-label" x="${x}" y="${y + r * .48}" style="font-size:${r * .25}px">${esc(shorten(child.name, 12))}</text>
+            <text class="cluster-svg-label" x="${x}" y="${y + r * .78}" style="font-size:${r * .23}px">${child.count} Bilder</text></g>`;
+        }).join("");
+        updatePageControls(count ? `Untercluster ${offset + 1}–${offset + count} von ${result.cluster_total}` : "Keine Untercluster");
+        if (keyboard) group.querySelector("[data-cluster]")?.focus();
+      } catch (error) {
+        if (!isActive() || request !== themeRequest || theme !== selectedMeta) return;
+        updatePageControls("Untercluster konnten nicht geladen werden");
+        toast(error.message, true);
+      }
+    };
+    const showTheme = (id, keyboard = false) => {
+      const item = layoutById.get(id);
+      if (!item) return;
+      clearMembers(); clearTheme(); selectedMeta = item.theme;
+      groupFor(id).classList.add("expanded");
+      setBox({ x: item.x - radius - .5, y: item.y - radius - .5, w: 11, h: 11 });
+      loadThemePage(0, keyboard);
+    };
+    setBox(box); updatePageControls();
     $("#cluster-zoom-in").onclick = () => zoomAt(.8);
     $("#cluster-zoom-out").onclick = () => zoomAt(1.25);
-    $("#cluster-reset").onclick = () => setBox({ ...home });
+    $("#cluster-reset").onclick = showAll;
+    $("#cluster-page-prev").onclick = () => loadThemePage(Math.max(0, pageOffset - pageSize), true);
+    $("#cluster-page-next").onclick = () => { if (nextOffset !== null) loadThemePage(nextOffset, true); };
     svg.onwheel = e => {
       e.preventDefault();
-      const rect = svg.getBoundingClientRect();
-      zoomAt(e.deltaY < 0 ? .85 : 1.18, (e.clientX - rect.left) / rect.width,
-        (e.clientY - rect.top) / rect.height);
+      const point = pointerPosition(e.clientX, e.clientY);
+      zoomAt(e.deltaY < 0 ? .85 : 1.18, point.x / box.w, point.y / box.h);
     };
     const pointers = new Map();
     let gesture = null, dragged = false, suppressClick = false;
     const pointerDistance = values => Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y);
     svg.onpointerdown = e => {
-      const captureTarget = e.target.closest("[data-cluster]") || svg;
+      const captureTarget = e.target.closest("[data-cluster], [data-theme]") || svg;
       captureTarget.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       dragged = false;
@@ -807,17 +714,19 @@ views.clusters = async (el) => {
     svg.onpointermove = e => {
       if (!pointers.has(e.pointerId) || !gesture) return;
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      const values = [...pointers.values()], rect = svg.getBoundingClientRect();
+      const values = [...pointers.values()];
       if (values.length > 1 && gesture.distance > 0) {
         const distance = pointerDistance(values), factor = gesture.distance / distance;
         const cx = gesture.midpoint.x, cy = gesture.midpoint.y;
-        const px = (cx - rect.left) / rect.width, py = (cy - rect.top) / rect.height;
+        const point = pointerPosition(cx, cy, gesture.box);
+        const px = point.x / gesture.box.w, py = point.y / gesture.box.h;
         const w = gesture.box.w * factor, h = gesture.box.h * factor;
         setBox({ x: gesture.box.x + gesture.box.w * px - w * px, y: gesture.box.y + gesture.box.h * py - h * py, w, h });
         dragged = true;
       } else if (values.length === 1) {
-        const dx = (e.clientX - gesture.x) * gesture.box.w / rect.width;
-        const dy = (e.clientY - gesture.y) * gesture.box.h / rect.height;
+        const scale = pointerPosition(gesture.x, gesture.y, gesture.box).scale;
+        const dx = (e.clientX - gesture.x) / scale;
+        const dy = (e.clientY - gesture.y) / scale;
         setBox({ ...gesture.box, x: gesture.box.x - dx, y: gesture.box.y - dy });
         if (Math.abs(dx) + Math.abs(dy) > .02) dragged = true;
       }
@@ -835,7 +744,7 @@ views.clusters = async (el) => {
         .find(cluster => cluster.id === selected);
       detail.innerHTML = `<div class="row"><button class="secondary" id="cluster-back-themes">Alle Themen</button>
         ${selectedMeta ? `<span class="muted" aria-current="location">${esc(selectedMeta.name)}</span>` : ""}
-        <h2 class="grow">${esc(selectedCluster?.name || "Cluster")} · ${memberTotal} Bilder</h2>
+        <h2 class="grow" id="cluster-detail-title" tabindex="-1">${esc(selectedCluster?.name || "Cluster")} · ${memberTotal} Bilder</h2>
         <button class="secondary" id="cluster-close">Zurück zu Unterclustern</button></div>
         <div class="grid" id="cluster-grid">${memberItems.map((item, i) => `<div class="tile" tabindex="0" data-member="${i}">
           <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${item.id}/thumbnail"></div>
@@ -844,11 +753,10 @@ views.clusters = async (el) => {
         <span class="small muted">${selectedCluster ? `${selectedCluster.count} Bilder im gewählten Filter` : ""}</span>`;
       $("#cluster-close").onclick = () => {
         clearMembers();
-        renderHierarchy();
+        if (lastLeaf) lastLeaf.focus();
       };
       $("#cluster-back-themes").onclick = () => {
-        clearMembers(); selectedMeta = null;
-        renderHierarchy();
+        showAll(); $("#cluster-reset").focus();
       };
       const more = $("#cluster-more");
       if (more) more.onclick = guard(loadMembers);
@@ -870,34 +778,35 @@ views.clusters = async (el) => {
         const yearQuery = yearsQuery();
         if (yearQuery) new URLSearchParams(yearQuery).forEach((value, key) => query.set(key, value));
         const result = await api(`/clusters/${clusterId}/images?${query}`);
-        if (requestId !== memberRequest || clusterId !== selected || year !== filter.year) return;
+        if (!isActive() || requestId !== memberRequest || clusterId !== selected || year !== filter.year) return;
         memberItems.push(...result.items); memberOffset += result.items.length; memberTotal = result.total;
         renderMembers();
       } finally {
         if (requestId === memberRequest) memberLoading = false;
       }
     }
-    const selectCluster = guard(async clusterId => {
+    let lastLeaf = null;
+    const selectCluster = guard(async (clusterId, target, keyboard) => {
+      clearMembers();
       selected = clusterId;
+      lastLeaf = target;
       selectedMeta = data.metaclusters.find(theme =>
         theme.children.some(child => child.id === clusterId)) || null;
-      renderHierarchy();
       await loadMembers(true);
+      if (isActive() && keyboard && selected === clusterId) $("#cluster-detail-title")?.focus();
     });
-    svg.onclick = async e => {
-      if (suppressClick) return;
-      const island = e.target.closest("[data-cluster]");
-      if (island) await selectCluster(island.dataset.cluster);
+    const activate = async (target, keyboard = false) => {
+      const leaf = target.closest("[data-cluster]");
+      if (leaf) { await selectCluster(leaf.dataset.cluster, leaf, keyboard); return; }
+      const theme = target.closest("[data-theme]");
+      if (theme) showTheme(theme.dataset.theme, keyboard);
     };
+    svg.onclick = e => { if (!suppressClick) return activate(e.target); };
     svg.onkeydown = e => {
       if (e.key !== "Enter" && e.key !== " ") return;
-      const island = e.target.closest("[data-cluster]");
-      if (island) { e.preventDefault(); selectCluster(island.dataset.cluster); }
+      e.preventDefault(); activate(e.target, true);
     };
-    svg.closest(".panel").onclick = e => {
-      const button = e.target.closest("[data-select-cluster]");
-      if (button) selectCluster(button.dataset.selectCluster);
-    };
+
   };
   await loadMap();
 };
@@ -1019,7 +928,9 @@ document.addEventListener("keydown", e => {
 });
 
 views.settings = async (el) => {
+  const generation = routeGeneration;
   const [s, lan] = await Promise.all([api("/settings"), api("/lan")]), u = s.usage, ms = s.model_status;
+  if (generation !== routeGeneration) return;
   const usedPct = u.total_bytes ? Math.round(100 * (u.total_bytes - u.free_bytes) / u.total_bytes) : 0;
   el.innerHTML = `<h1>Einstellungen</h1>
     <div class="panel"><h2 style="margin-top:0">Speicherort</h2>
@@ -1054,6 +965,90 @@ views.settings = async (el) => {
       <label><input type="checkbox" id="shared-cache-writer" ${s.shared_cache_writer ? "checked" : ""}> Dieses Gerät darf schreiben</label>
       <button id="shared-cache-save" class="secondary">NAS-Cache speichern</button></div>
     <p class="small">Format: <code>fotoatlas.shared-cache</code>, Version 1 · Nur kompatible Datei-/Modell-/Preprocessing-/Dimensions-Hashes werden wiederverwendet.</p></div>`);
+  el.insertAdjacentHTML("beforeend", `<details class="panel" id="cluster-settings"><summary>Cluster-Einstellungen und Diagnose</summary>
+    ${sessionInfo.local ? `<label class="small"><input id="cluster-diagnostics" type="checkbox"> Erweiterte lokale Diagnose laden</label>` : ""}
+    <div id="cluster-settings-content"></div></details>`);
+  const clusterSettingsContent = $("#cluster-settings-content");
+  let clusterSettingsRequest = 0;
+  let clusterSettingsActive = true;
+  window.addEventListener("hashchange", () => { clusterSettingsActive = false; clusterSettingsRequest++; }, { once: true });
+  const loadClusterSettings = guard(async () => {
+    const request = ++clusterSettingsRequest;
+    const enabled = sessionInfo.local && $("#cluster-diagnostics")?.checked;
+    const data = await api(`/clusters?limit=1${enabled ? "&diagnostics=true" : ""}`);
+    if (!clusterSettingsActive || generation !== routeGeneration || request !== clusterSettingsRequest) return;
+    const content = clusterSettingsContent;
+    if (!content?.isConnected || !el.contains(content)) return;
+    if (!data.semantic) { content.innerHTML = `<p>${esc(data.reason)}</p>`; return; }
+    const diagnostics = data.diagnostics;
+    const distribution = (label, values) => {
+      const q = values.quantiles, h = values.histogram;
+      const summary = Object.keys(q).length ? `p10 ${q.p10.toFixed(2)} · p50 ${q.p50.toFixed(2)} · p90 ${q.p90.toFixed(2)}` : "keine Kandidaten";
+      const histogram = h.counts.map((count, i) => `${h.edges[i].toFixed(1)}–${h.edges[i + 1].toFixed(1)}: ${count}`).join(" · ");
+      return `<p><b>${label}:</b> ${summary}<br><span class="muted">Histogramm: ${histogram || "keine Kandidaten"}</span></p>`;
+    };
+    const reasons = diagnostics?.rejections;
+    let explanation = "";
+    if (diagnostics?.initial_outlier_count && data.assignment_mode === "dbscan")
+      explanation = "Nur DBSCAN ist aktiv; die zweite Zuordnungsstufe ist ausgeschaltet.";
+    else if (diagnostics?.initial_outlier_count && !diagnostics.assigned_count) {
+      if (reasons.no_candidates === diagnostics.initial_outlier_count) explanation = "Es gab keine Kerncluster als Zuordnungsziel.";
+      else if (reasons.threshold) explanation = "Alle geprüften Kandidaten lagen unter dem erforderlichen Ähnlichkeitsgrenzwert.";
+      else if (reasons.margin) explanation = "Die besten Kandidaten waren nicht eindeutig genug (zu kleiner Abstand).";
+    }
+    content.innerHTML = `<p class="muted small">Änderungen berechnen die Cluster neu.</p>
+      <div class="cluster-threshold"><label>Ausreißer-Zuordnung
+        <select id="cluster-assignment-mode">
+          <option value="adaptive" ${data.assignment_mode === "adaptive" ? "selected" : ""}>Adaptiv (empfohlen)</option>
+          <option value="manual" ${data.assignment_mode === "manual" ? "selected" : ""}>Manueller Grenzwert</option>
+          <option value="dbscan" ${data.assignment_mode === "dbscan" ? "selected" : ""}>Nur DBSCAN</option>
+        </select></label>
+        <div id="cluster-manual-threshold" ${data.assignment_mode === "manual" ? "" : "hidden"}>
+          <span class="small muted">großzügiger</span>
+          <input id="cluster-threshold" type="range" min="0.50" max="0.98" step="0.01" value="${Number(data.manual_assignment_threshold ?? .92).toFixed(2)}">
+          <span class="small muted">strenger</span> <output id="cluster-threshold-value">${Number(data.manual_assignment_threshold ?? .92).toFixed(2)}</output>
+          <button class="secondary" id="cluster-threshold-reset">Manuellen Standardwert (0,92)</button>
+        </div><button id="cluster-assignment-save" class="secondary">Zuordnung anwenden</button></div>
+      ${canManageFaces() ? `<div class="clustering-weights"><label for="cluster-person-weight">Themen ↔ bestätigte Personen
+        <input id="cluster-person-weight" type="range" min="0" max="1" step="0.05" value="${Number(data.person_weight || 0)}">
+        <output id="cluster-weight-value"></output></label><button class="secondary" id="cluster-weight-save">Gewichtung anwenden</button>
+        <span class="small muted">Personenanteil nur nach Opt-in und Indexierung; nur bestätigte Zuordnungen. Fehlende Gesichter sind keine negative Evidenz.</span>
+        <a href="#images">Personenfilter über alle Cluster in „Bilder“</a></div>` : ""}
+      ${diagnostics ? `<div class="small"><h3>Lokale Diagnose</h3>
+        <p>${diagnostics.cluster_count} Cluster · ${diagnostics.core_count} Kernbilder · ${diagnostics.assigned_count} zugeordnet · ${diagnostics.outlier_count} Ausreißer</p>
+        <p>Ablehnungen: Grenzwert ${reasons.threshold}, Mehrdeutigkeit ${reasons.margin}, keine Kandidaten ${reasons.no_candidates}</p>
+        ${distribution("Top-1-Ähnlichkeit", diagnostics.top1)}${distribution("Top-2-Ähnlichkeit", diagnostics.top2)}${distribution("Top-1/Top-2-Margin", diagnostics.margins)}
+        ${explanation ? `<p>${explanation}</p>` : ""}<p class="muted">Aggregierte lokale Statistik; keine Pfade, Bilder oder Rohvektoren.</p></div>` : ""}`;
+    const mode = $("#cluster-assignment-mode"), threshold = $("#cluster-threshold");
+    mode.onchange = () => { $("#cluster-manual-threshold").hidden = mode.value !== "manual"; };
+    threshold.oninput = () => { $("#cluster-threshold-value").textContent = Number(threshold.value).toFixed(2); };
+    $("#cluster-threshold-reset").onclick = () => {
+      mode.value = "manual"; mode.onchange(); threshold.value = ".92"; threshold.oninput();
+    };
+    $("#cluster-assignment-save").onclick = guard(async () => {
+      const body = mode.value === "dbscan" ? { assignment_mode: mode.value }
+        : { assignment_mode: mode.value, assignment_threshold: Number(threshold.value) };
+      await api("/clusters/recalculate", { method: "POST", body });
+      toast("Cluster-Zuordnung aktualisiert."); await loadClusterSettings();
+    });
+    const weight = $("#cluster-person-weight");
+    if (weight) {
+      weight.oninput = () => {
+        const pct = Math.round(Number(weight.value) * 100);
+        $("#cluster-weight-value").textContent = `${100 - pct}% Themen · ${pct}% Personen`;
+      };
+      weight.oninput();
+      $("#cluster-weight-save").onclick = guard(async () => {
+        await api("/clusters/recalculate", { method: "POST", body: { person_weight: Number(weight.value) } });
+        toast("Themen-/Personengewichtung aktualisiert."); await loadClusterSettings();
+      });
+    }
+  });
+  $("#cluster-settings").ontoggle = () => {
+    if ($("#cluster-settings").open) loadClusterSettings();
+    else clusterSettingsRequest++;
+  };
+  if (sessionInfo.local) $("#cluster-diagnostics").onchange = loadClusterSettings;
   $("#shared-cache-save").onclick = guard(async () => {
     await api("/settings", { method:"PUT", body:{
       shared_cache_path: $("#shared-cache-path").value.trim(),
@@ -1324,7 +1319,9 @@ Daten übertragen. Der Anbieter sieht die Download-Anfrage. Gesichtserkennung wi
 // ---------- Router ----------
 let state = null;
 let sessionInfo = { local: true, admin: true, lan_enabled: false };
+let routeGeneration = 0;
 async function route() {
+  const generation = ++routeGeneration;
   stopFaceDownloadPolling();
   stopPolling(); views.images.cleanup?.();
   closeLightbox();
@@ -1343,7 +1340,9 @@ async function route() {
   $("#nav").classList.remove("expanded"); $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("#nav-toggle").setAttribute("aria-label", "Navigation öffnen");
   el.onclick = null;
-  try { await views[name](el); } catch (e) { el.innerHTML = `<div class="panel err">${esc(e.message)}</div>`; }
+  try { await views[name](el); } catch (e) {
+    if (generation === routeGeneration) el.innerHTML = `<div class="panel err">${esc(e.message)}</div>`;
+  }
 }
 function showLogin() {
   const el = $("#view");
