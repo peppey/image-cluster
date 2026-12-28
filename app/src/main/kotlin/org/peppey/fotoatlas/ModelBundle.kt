@@ -439,11 +439,13 @@ internal object StandardOpenClipIdentity {
         "ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6"
     const val SOURCE_URL =
         "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K"
+    const val CHECKPOINT_SOURCE_URL =
+        "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K/blob/main/open_clip_model.safetensors"
 
     fun requireApproved(manifest: ModelManifest) {
         require(manifest.modelId == MODEL_ID &&
             manifest.checkpointSha256 == CHECKPOINT_SHA256 &&
-            manifest.sourceUrl == SOURCE_URL &&
+            (manifest.sourceUrl == SOURCE_URL || manifest.sourceUrl == CHECKPOINT_SOURCE_URL) &&
             manifest.embeddingDimensions == 512 &&
             manifest.imageShape.contentEquals(longArrayOf(1, 3, 224, 224)) &&
             manifest.textShape.contentEquals(longArrayOf(1, 77)) &&

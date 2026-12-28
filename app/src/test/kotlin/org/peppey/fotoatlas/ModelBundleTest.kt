@@ -14,6 +14,57 @@ import java.util.zip.ZipOutputStream
 
 class ModelBundleTest {
     @Test
+    fun standardIdentityAcceptsOnlyExactOfficialProvenanceAndPinnedCheckpoint() {
+        val directory = newTempDirectory()
+        try {
+            val preview = ModelBundleImporter(directory).inspect(ByteArrayInputStream(bundle()))
+            try {
+                val metadata = preview.manifest.copy(
+                    checkpointSha256 = StandardOpenClipIdentity.CHECKPOINT_SHA256,
+                    sourceUrl = "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
+                    embeddingDimensions = 512,
+                    imageShape = longArrayOf(1, 3, 224, 224),
+                    textShape = longArrayOf(1, 77),
+                    contextLength = 77,
+                    inputSize = 224,
+                    startToken = 49406L,
+                    endToken = 49407L,
+                    padToken = 0L,
+                    mean = floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f),
+                    std = floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f),
+                )
+                val checkpointUrl =
+                    "https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K/blob/main/open_clip_model.safetensors"
+                listOf(metadata.sourceUrl, checkpointUrl).forEach { url ->
+                    StandardOpenClipIdentity.requireApproved(metadata.copy(sourceUrl = url))
+                    assertTrue(runCatching {
+                        StandardOpenClipIdentity.requireApproved(
+                            metadata.copy(sourceUrl = url, checkpointSha256 = "0".repeat(64)),
+                        )
+                    }.isFailure)
+                }
+                listOf(
+                    "https://example.invalid/checkpoint",
+                    metadata.sourceUrl + "/",
+                    checkpointUrl + "?download=true",
+                    checkpointUrl.replace("/blob/", "/resolve/"),
+                ).forEach { url ->
+                    assertTrue(runCatching {
+                        StandardOpenClipIdentity.requireApproved(metadata.copy(sourceUrl = url))
+                    }.isFailure)
+                }
+                assertTrue(runCatching {
+                    StandardOpenClipIdentity.requireApproved(metadata.copy(embeddingDimensions = 3))
+                }.isFailure)
+            } finally {
+                preview.close()
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun syntheticFixtureIsRejectedByFixedRealModelIdentity() {
         val archive = bundle()
         val directory = newTempDirectory()
