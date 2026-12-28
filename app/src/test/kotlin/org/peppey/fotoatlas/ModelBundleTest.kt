@@ -213,6 +213,105 @@ class ModelBundleTest {
         }
     }
 
+    @Test
+    fun insufficientStorageBeforePreviewCreatesNoSnapshot() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val result = runCatching {
+                ModelBundleImporter(modelDirectory) { 0L }
+                    .inspect(ByteArrayInputStream(bundle()))
+            }
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull()?.message?.contains("Not enough private storage") == true)
+            assertTrue(modelDirectory.listFiles().orEmpty().isEmpty())
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun storageExhaustionDuringPreviewRemovesPartialSnapshot() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val archive = bundle()
+            var checks = 0
+            val input = object : ByteArrayInputStream(archive) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    super.read(buffer, offset, minOf(length, 64))
+            }
+            val result = runCatching {
+                ModelBundleImporter(modelDirectory) {
+                    checks++
+                    if (checks >= 4) 0L else Long.MAX_VALUE
+                }.inspect(input)
+            }
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull()?.message?.contains("Not enough private storage") == true)
+            assertTrue(modelDirectory.listFiles().orEmpty().isEmpty())
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun storageExhaustionBeforeAndDuringExtractionPreservesActiveModelAndCleansStaging() {
+        listOf(2, 4).forEach { failOnCheck ->
+            val modelDirectory = newTempDirectory()
+            try {
+                val activeModelId = "d".repeat(64)
+                File(modelDirectory, activeModelId).mkdir()
+                File(modelDirectory, "active-model").writeText(activeModelId)
+                val preview = ModelBundleImporter(modelDirectory)
+                    .inspect(ByteArrayInputStream(bundle()))
+                var checks = 0
+                val result = runCatching {
+                    ModelBundleImporter(modelDirectory) {
+                        checks++
+                        if (checks >= failOnCheck) 0L else Long.MAX_VALUE
+                    }.import(preview, preview.archiveSha256, allowSyntheticTestProfiles = true)
+                }
+                assertTrue(result.isFailure)
+                assertTrue(result.exceptionOrNull()?.message?.contains("Not enough private storage") == true)
+                assertEquals(activeModelId, File(modelDirectory, "active-model").readText())
+                assertTrue(File(modelDirectory, activeModelId).isDirectory)
+                assertTrue(modelDirectory.listFiles().orEmpty().none {
+                    it.name.startsWith(".import-") || it.name.startsWith(".preview-")
+                })
+            } finally {
+                modelDirectory.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun storageExhaustionDuringDirectImportRemovesArchiveAndPreservesActiveModel() {
+        val modelDirectory = newTempDirectory()
+        try {
+            val activeModelId = "e".repeat(64)
+            File(modelDirectory, activeModelId).mkdir()
+            File(modelDirectory, "active-model").writeText(activeModelId)
+            val archive = bundle()
+            val input = object : ByteArrayInputStream(archive) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    super.read(buffer, offset, minOf(length, 64))
+            }
+            var checks = 0
+            val result = runCatching {
+                ModelBundleImporter(modelDirectory) {
+                    checks++
+                    if (checks >= 4) 0L else Long.MAX_VALUE
+                }.import(input, sha256(archive), allowSyntheticTestProfiles = true)
+            }
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull()?.message?.contains("Not enough private storage") == true)
+            assertEquals(activeModelId, File(modelDirectory, "active-model").readText())
+            assertTrue(File(modelDirectory, activeModelId).isDirectory)
+            assertTrue(modelDirectory.listFiles().orEmpty().none { it.name.startsWith(".import-") })
+        } finally {
+            modelDirectory.deleteRecursively()
+        }
+    }
+
     private fun bundle(): ByteArray {
         val artifacts = linkedMapOf(
             "image.onnx" to SYNTHETIC_IMAGE_MODEL.decodeBase64(),

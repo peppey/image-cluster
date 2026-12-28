@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.nio.file.AtomicMoveNotSupportedException
@@ -20,6 +21,12 @@ import java.net.URI
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipInputStream
 import java.util.Locale
+
+private fun privateStorageFailure(cause: IOException): IOException =
+    IOException(
+        "Could not write model files to app-private storage; check available space and retry",
+        cause,
+    )
 
 internal data class ModelManifest(
     val name: String,
@@ -463,6 +470,7 @@ internal object StandardOpenClipIdentity {
 
 internal class ModelBundleImporter(
     private val modelsDirectory: File,
+    private val usableSpaceBytes: (File) -> Long = { it.usableSpace },
 ) {
     fun inspect(
         input: InputStream,
@@ -470,11 +478,16 @@ internal class ModelBundleImporter(
     ): ModelBundlePreview = input.use { source ->
         checkNotCancelled(isCancelled)
         require(modelsDirectory.isDirectory || modelsDirectory.mkdirs())
-        val archive = File.createTempFile(".preview-", ".zip", modelsDirectory)
+        ensureStorage(MIN_FREE_SPACE_RESERVE_BYTES)
+        val archive = try {
+            File.createTempFile(".preview-", ".zip", modelsDirectory)
+        } catch (failure: IOException) {
+            throw privateStorageFailure(failure)
+        }
         try {
             copyBounded(source, archive, MAX_ARCHIVE_BYTES, isCancelled)
-            val manifest = inspectArchive(archive, isCancelled)
-            ModelBundlePreview(archive, archive.length(), sha256(archive, isCancelled), manifest)
+            val inspection = inspectArchive(archive, isCancelled)
+            ModelBundlePreview(archive, archive.length(), sha256(archive, isCancelled), inspection.manifest)
         } catch (failure: Exception) {
             archive.delete()
             throw failure
@@ -527,8 +540,9 @@ internal class ModelBundleImporter(
     ): InstalledModel = try {
         checkNotCancelled(isCancelled)
         require(preview.archive.parentFile?.canonicalFile == modelsDirectory.canonicalFile)
+        ensureStorage(MIN_FREE_SPACE_RESERVE_BYTES)
         val staging = File(modelsDirectory, ".import-${System.nanoTime()}")
-        require(staging.mkdir())
+        check(staging.mkdir()) { "Cannot create private model staging directory; check available storage" }
         try {
             val archive = File(staging, "bundle.zip")
             Files.move(preview.archive.toPath(), archive.toPath())
@@ -556,8 +570,9 @@ internal class ModelBundleImporter(
         require(expectedArchiveSha256.matches(Regex("[0-9a-fA-F]{64}"))) {
             "Enter the independently verified SHA-256 fingerprint"
         }
+        ensureStorage(MIN_FREE_SPACE_RESERVE_BYTES)
         val staging = File(modelsDirectory, ".import-${System.nanoTime()}")
-        require(staging.mkdir())
+        check(staging.mkdir()) { "Cannot create private model staging directory; check available storage" }
         try {
             val archive = File(staging, "bundle.zip")
             copyBounded(input, archive, MAX_ARCHIVE_BYTES, isCancelled)
@@ -587,9 +602,18 @@ internal class ModelBundleImporter(
         require(sha256(archive, isCancelled) == expectedArchiveSha256.lowercase()) {
             "Archive SHA-256 does not match the independently verified fingerprint"
         }
-        val entries = extract(archive, staging, isCancelled)
+        val inspection = inspectArchive(archive, isCancelled)
+        val requiredExtractionBytes = Math.addExact(
+            inspection.unpackedBytes,
+            MIN_FREE_SPACE_RESERVE_BYTES,
+        )
+        ensureStorage(requiredExtractionBytes)
+        val entries = extract(archive, staging, inspection.unpackedBytes, isCancelled)
         val manifestFile = entries["manifest.json"] ?: error("Bundle has no manifest")
         val manifest = ModelManifest.parse(manifestFile.readBytes())
+        require(manifest.profileHash == inspection.manifest.profileHash) {
+            "Model manifest changed during extraction"
+        }
         if (!allowSyntheticTestProfiles || !BuildConfig.DEBUG) {
             StandardOpenClipIdentity.requireApproved(manifest)
         }
@@ -624,7 +648,12 @@ internal class ModelBundleImporter(
         return InstalledModel(destination, manifest)
     }
 
-    private fun inspectArchive(archive: File, isCancelled: () -> Boolean): ModelManifest {
+    private data class ArchiveInspection(
+        val manifest: ModelManifest,
+        val unpackedBytes: Long,
+    )
+
+    private fun inspectArchive(archive: File, isCancelled: () -> Boolean): ArchiveInspection {
         val names = mutableSetOf<String>()
         var total = 0L
         var manifestBytes: ByteArray? = null
@@ -657,7 +686,10 @@ internal class ModelBundleImporter(
             }
         }
         require(names == ARTIFACT_NAMES) { "Bundle contents do not match the supported profile" }
-        return ModelManifest.parse(manifestBytes ?: error("Bundle has no manifest"))
+        return ArchiveInspection(
+            ModelManifest.parse(manifestBytes ?: error("Bundle has no manifest")),
+            total,
+        )
     }
 
     private fun writeActivePointer(modelId: String) {
@@ -688,6 +720,7 @@ internal class ModelBundleImporter(
     private fun extract(
         archive: File,
         destination: File,
+        expectedUnpackedBytes: Long,
         isCancelled: () -> Boolean,
     ): Map<String, File> {
         val files = mutableMapOf<String, File>()
@@ -702,7 +735,12 @@ internal class ModelBundleImporter(
                 }
                 val target = File(destination, name)
                 var count = 0L
-                FileOutputStream(target).buffered().use { output ->
+                val output = try {
+                    FileOutputStream(target)
+                } catch (failure: IOException) {
+                    throw privateStorageFailure(failure)
+                }
+                output.use {
                     val buffer = ByteArray(32 * 1024)
                     while (true) {
                         checkNotCancelled(isCancelled)
@@ -713,20 +751,41 @@ internal class ModelBundleImporter(
                         require(count <= MAX_ARTIFACT_BYTES && total <= MAX_UNPACKED_BYTES) {
                             "Model bundle exceeds size limits"
                         }
+                        val remainingAfterWrite = expectedUnpackedBytes - total
+                        require(remainingAfterWrite >= 0) { "Model bundle size changed during extraction" }
+                        ensureStorage(
+                            Math.addExact(
+                                Math.addExact(read.toLong(), remainingAfterWrite),
+                                MIN_FREE_SPACE_RESERVE_BYTES,
+                            ),
+                        )
                         if (name == "manifest.json") {
                             require(count <= ModelManifest.MAX_MANIFEST_BYTES) {
                                 "Model manifest exceeds the size limit"
                             }
                         }
-                        output.write(buffer, 0, read)
+                        try {
+                            output.write(buffer, 0, read)
+                        } catch (failure: IOException) {
+                            throw privateStorageFailure(failure)
+                        }
                     }
                 }
                 files[name] = target
                 zip.closeEntry()
             }
         }
+        require(total == expectedUnpackedBytes) { "Model bundle size changed during extraction" }
         require(files.keys == ARTIFACT_NAMES) { "Bundle contents do not match the supported profile" }
         return files
+    }
+
+    private fun ensureStorage(requiredBytes: Long) {
+        if (requiredBytes < 0 || usableSpaceBytes(modelsDirectory) < requiredBytes) {
+            throw IOException(
+                "Not enough private storage for model setup; free space the required amount and retry",
+            )
+        }
     }
 
     private fun validateSessions(
@@ -801,33 +860,44 @@ internal class ModelBundleImporter(
         }
     }
 
+    private fun copyBounded(
+        input: InputStream,
+        output: File,
+        max: Long,
+        isCancelled: () -> Boolean,
+    ) {
+        val sink = try {
+            output.outputStream()
+        } catch (failure: IOException) {
+            throw privateStorageFailure(failure)
+        }
+        sink.use {
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                if (isCancelled() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Modelimport abgebrochen")
+                }
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                require(total <= max) { "Model archive exceeds the size limit" }
+                ensureStorage(Math.addExact(read.toLong(), MIN_FREE_SPACE_RESERVE_BYTES))
+                try {
+                    sink.write(buffer, 0, read)
+                } catch (failure: IOException) {
+                    throw privateStorageFailure(failure)
+                }
+            }
+        }
+    }
+
     companion object {
         private const val MAX_ARCHIVE_BYTES = 1024L * 1024 * 1024
         private const val MAX_ARTIFACT_BYTES = 512L * 1024 * 1024
         private const val MAX_UNPACKED_BYTES = 1025L * 1024 * 1024
+        private const val MIN_FREE_SPACE_RESERVE_BYTES = 16L * 1024 * 1024
         private val ARTIFACT_NAMES = setOf("manifest.json", "image.onnx", "text.onnx", "vocab.json", "merges.txt")
-
-        private fun copyBounded(
-            input: InputStream,
-            output: File,
-            max: Long,
-            isCancelled: () -> Boolean,
-        ) {
-            output.outputStream().buffered().use { sink ->
-                val buffer = ByteArray(64 * 1024)
-                var total = 0L
-                while (true) {
-                    if (isCancelled() || Thread.currentThread().isInterrupted) {
-                        throw CancellationException("Modelimport abgebrochen")
-                    }
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    total += read
-                    require(total <= max) { "Model archive exceeds the size limit" }
-                    sink.write(buffer, 0, read)
-                }
-            }
-        }
 
         private fun sha256(
             file: File,

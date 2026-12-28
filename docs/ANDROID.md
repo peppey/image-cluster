@@ -341,6 +341,24 @@ persisted grants. Its permissions and model restrictions are unchanged. It is
 a debuggable test build, not a release or approval for real models. The
 regular app remains `org.peppey.fotoatlas`.
 
+Model archive snapshots and import staging check the destination filesystem's
+reported usable bytes before creating files and before each bounded write.
+They reserve 16 MiB for unrelated app/system activity, check the actual archive
+and measured expanded bytes, and recheck remaining expansion space while
+extracting. Import temporarily needs free space for the actual expanded
+archive contents plus that reserve; the archive itself is already consuming
+space in the same private filesystem. The existing archive and entry limits
+remain independent. I/O or capacity failure aborts staging and preserves the
+active-model pointer and previously installed models.
+
+Any future model reload/revalidation work must verify the exact signed archive
+and manifest descriptor again and re-hash installed artifacts; it must not
+trust a previously accepted descriptor alone. Since no source archive is
+retained with the installed model, a future re-import/recovery flow must
+account for the archive and a complete extracted staging copy coexisting, plus
+the safety reserve, before it starts. These checks do not add an approval
+integration or change the current real-model activation gates.
+
 The normal app keeps the gallery usable and shows an optional model setup
 action. When no approved real package is available, setup is reported as
 unavailable. The advanced document-provider import remains available, but it
