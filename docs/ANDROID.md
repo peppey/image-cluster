@@ -317,6 +317,13 @@ application never reads a synthetic bundle as a real model, does not bundle
 or download real weights, and does not enable shared-cache reuse. Synthetic
 packages are test fixtures only.
 
+The `privateDebug` build type is a separately installable **Fotoatlas Test**
+app (`org.peppey.fotoatlas.privatetest`). Android gives it a separate private
+app-data sandbox; it does not migrate or access the regular app's data or
+persisted grants. Its permissions and model restrictions are unchanged. It is
+a debuggable test build, not a release or approval for real models. The
+regular app remains `org.peppey.fotoatlas`.
+
 The normal app keeps the gallery usable and shows an optional model setup
 action. When no approved real package is available, setup is reported as
 unavailable. The advanced document-provider import remains available, but it
@@ -339,8 +346,21 @@ Requirements: JDK 17 and Android SDK Platform 35. The app supports Android 8.0
 
 ```bash
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+./gradlew :app:testPrivateDebugUnitTest :app:assemblePrivateDebug
 python -m pytest tests/test_android_clip_export.py tests/test_android_clip_parity.py
 ```
+
+The existing instrumentation test target is the regular debug build. The
+identity instrumentation check requires a device or emulator and can be run
+separately with
+`./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.peppey.fotoatlas.BuildIdentityInstrumentedTest`.
+Building either variant or running its JVM tests does not establish on-device
+installation, sandbox isolation, or UI behavior.
+
+For the `privateDebug` addition, local verification stopped before compilation
+because Android Gradle Plugin 8.9.2 could not be resolved. Neither variant's
+build or tests nor the new instrumentation check were run in that environment;
+the new variant still needs build and device/emulator verification.
 
 The Python command requires the repository's development dependencies
 (`python -m pip install -e '.[dev]'`).

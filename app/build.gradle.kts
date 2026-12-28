@@ -31,6 +31,14 @@ android {
         buildConfigField("boolean", "REAL_MODEL_PROVISIONING_ENABLED", "false")
     }
 
+    buildTypes {
+        create("privateDebug") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".privatetest"
+            matchingFallbacks += listOf("debug")
+        }
+    }
+
     buildFeatures {
         buildConfig = true
     }
