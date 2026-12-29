@@ -1,0 +1,47 @@
+{
+  "schema": "fotoatlas.android-clip-fixture.v1",
+  "android_profile": "fotoatlas.android-onnx.v1",
+  "desktop_profile": "open_clip:ViT-B-32:laion2b_s34b_b79k",
+  "preprocessing": {
+    "argb": 2164195328,
+    "mean": [0.5, 0.5, 0.5],
+    "std": [0.25, 0.25, 0.25],
+    "expected_chw": [2.0, -0.007843137, -0.007843137]
+  },
+  "tokenizer": {
+    "text": "A b",
+    "vocabulary": {"a</w>": 7, "b</w>": 8},
+    "merges": [],
+    "start_token": 1,
+    "end_token": 2,
+    "pad_token": 0,
+    "context_length": 8,
+    "expected_tokens": [1, 7, 8, 2, 0, 0, 0, 0]
+  },
+  "embedding_ranking": {
+    "synthetic_text_embedding": [1.0, 0.0],
+    "synthetic_image_embeddings": [
+      {"id": "alpha", "vector": [4.0, 3.0]},
+      {"id": "gamma", "vector": [3.0, 4.0]},
+      {"id": "beta", "vector": [0.0, 2.0]}
+    ],
+    "expected_ids": ["alpha", "gamma", "beta"]
+  },
+  "synthetic_onnx_plumbing": {
+    "tokens": [1, 7, 2, 0, 0, 0, 0, 0],
+    "text_embedding": [0.1360827635, 0.9525793444, 0.2721655270],
+    "images": [
+      {
+        "id": "photo-a",
+        "channels": [0.2, 0.4, 0.8],
+        "embedding": [0.2182178902, 0.4364357805, 0.8728715609]
+      },
+      {
+        "id": "photo-b",
+        "channels": [0.9, 0.1, 0.1],
+        "embedding": [0.9878783399, 0.1097642600, 0.1097642600]
+      }
+    ],
+    "expected_ids": ["photo-a", "photo-b"]
+  }
+}
