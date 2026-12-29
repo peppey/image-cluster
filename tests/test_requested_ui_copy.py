@@ -1,8 +1,13 @@
 """Regression tests for the requested desktop UI copy changes."""
 
 from pathlib import Path
+import http.server
+import html
+import json
+import re
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -24,7 +29,7 @@ const elements = new Map();
 function element(selector) {
   if (!elements.has(selector)) elements.set(selector, {
     innerHTML:"", textContent:"", value:"", hidden:false, dataset:{},
-    classList:{add(){},remove(){},toggle(){}}, setAttribute(){},
+    classList:{add(){},remove(){},toggle(){}}, setAttribute(){}, focus(){},
     insertAdjacentHTML(html){this.innerHTML += html;},
     querySelector:element, querySelectorAll:()=>[],
     getBoundingClientRect:()=>({top:5000}),
@@ -128,7 +133,7 @@ assert(element("#view").innerHTML.includes("Der Jahresfilter nutzt EXIF."));
 def test_primary_navigation_and_first_run_use_friendly_photo_language():
     nav = INDEX_HTML.read_text(encoding="utf-8")
     for label, route in [
-        ("Fotos", "images"), ("Suche", "search"), ("Themenkarte", "clusters"),
+        ("Fotos", "images"), ("Suche", "search"), ("Fotos nach Themen", "clusters"),
         ("Einstellungen", "settings"),
     ]:
         assert f'href="#{route}" data-view="{route}"' in nav
@@ -138,7 +143,7 @@ def test_primary_navigation_and_first_run_use_friendly_photo_language():
 const view = element("#view");
 let previewRequests = 0, photoCount = 0;
 fetch = async path => ({ok:true,json:async()=> {
-  if (path === "/api/images?offset=0&limit=6&sort=date_desc") {
+  if (path === "/api/images?offset=0&limit=6&sort=added_desc") {
     previewRequests++;
     return {items:photoCount ? [{id:1,filename:"foto.png"}] : []};
   }
@@ -154,9 +159,9 @@ fetch = async path => ({ok:true,json:async()=> {
 await views.dashboard(view);
 assert(view.innerHTML.includes("Deine Fotos, ganz einfach zu finden."));
 assert(view.innerHTML.includes("Ein Foto suchen"));
-assert(view.innerHTML.includes("Themen entdecken"));
+assert(view.innerHTML.includes("Fotos nach Themen"));
 assert(view.innerHTML.includes("Dein Fotoatlas ist noch leer."));
-assert(view.innerHTML.includes("Bilderordner hinzufügen"));
+assert(view.innerHTML.includes("Fotos hinzufügen"));
 assert(view.innerHTML.includes('<details class="technical-details">'));
 assert(view.innerHTML.includes("Embeddings*"));
 assert(!view.innerHTML.includes('<details class="technical-details" open'));
@@ -173,3 +178,161 @@ assert(view.innerHTML.includes("Wonach suchst du?"));
 assert(view.innerHTML.includes("Ähnliche Motive"));
 assert(view.innerHTML.includes("Zum Beispiel: Strand, Geburtstag"));
 """)
+
+
+def test_dashboard_preview_and_add_photos_behave_with_synthetic_data():
+    run_ui_script(r"""
+const view = element("#view"), requests = [];
+const photos = [
+  {id:41,filename:"neu.png",width:20,height:30,format:"PNG"},
+  {id:42,filename:"älter.png",width:40,height:50,format:"PNG"},
+];
+let items = [], sourceCount = 0;
+fetch = async (path, opts={}) => {
+  requests.push({path, method:opts.method});
+  if (path === "/api/images?offset=0&limit=6&sort=added_desc")
+    return {ok:true,json:async()=>({items})};
+  if (path === "/api/dashboard") return {ok:true,json:async()=>({
+    counts:{available:items.length,missing:0,error:0,sources:sourceCount},
+    model:{resolved:"builtin-color",pending:0,semantic:false,current:null},
+    last_run:null,sync:{state:"idle",running:false},
+  })};
+  throw Error("Unexpected request: " + path);
+};
+sessionInfo = {local:true,admin:true};
+await views.dashboard(view);
+assert(view.innerHTML.includes('href="#sources"'));
+assert(view.innerHTML.includes("Fotos hinzufügen"));
+assert(!requests.some(r => r.method === "POST"));
+items = photos; sourceCount = 1;
+await views.dashboard(view);
+assert.equal(requests.filter(r=>r.path.includes("sort=added_desc")).length, 2);
+assert(view.innerHTML.includes("Fotos hinzufügen"));
+assert(view.innerHTML.includes("Entdecke deine Fotos, automatisch nach ähnlichen Motiven gruppiert."));
+const trigger = {dataset:{preview:"1"},isConnected:true,focus(){this.focused=true;}};
+view.onclick({target:{closest: selector => selector === "[data-preview]" ? trigger : null}});
+assert.equal(element("#lightbox").hidden, false);
+assert.equal(element("#lb-img").src, "/api/images/42/preview");
+assert(element("#lb-info").innerHTML.includes("älter.png"));
+closeLightbox();
+assert.equal(trigger.focused, true);
+assert(!requests.some(r => r.method === "POST"));
+sessionInfo = {local:false,admin:false};
+await views.dashboard(view);
+assert(!view.innerHTML.includes("Fotos hinzufügen"));
+""")
+
+
+DASHBOARD_BROWSER = r"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/style.css">
+<div id="app"><nav id="nav" hidden><div id="nav-links"></div></nav><main id="view"></main></div>
+<button id="nav-toggle"></button><button id="logout"></button><div id="toast"></div>
+<div id="lightbox" hidden><button id="lb-close"></button><button id="lb-prev"></button>
+<img id="lb-img"><button id="lb-next"></button><div id="lb-info"></div><section id="lb-faces" hidden></section></div>
+<script>
+let calls = [], photos = [], sourceCount = 0;
+const fixture = [
+  {id:41,filename:"neu.png",width:20,height:30,format:"PNG"},
+  {id:42,filename:"älter.png",width:40,height:50,format:"PNG"},
+];
+window.fetch = async (path, opts={}) => {
+  calls.push({path,method:opts.method || "GET"});
+  let data;
+  if (path === "/api/dashboard") data = {
+    counts:{available:photos.length,missing:0,error:0,sources:sourceCount},
+    model:{resolved:"builtin-color",pending:0,semantic:false,current:null},
+    last_run:null,sync:{state:"idle",running:false},
+  };
+  else if (path === "/api/images?offset=0&limit=6&sort=added_desc") data = {items:photos};
+  else if (path === "/api/sources") data = [];
+  else if (path === "/api/sync/status") data = {state:"idle",running:false};
+  else throw Error("Unexpected request: " + path);
+  return {ok:true,json:async()=>data};
+};
+</script><script src="/app.js"></script><script>
+(async () => {
+  const q = s => document.querySelector(s), root = q("#view");
+  const check = (condition, message) => { if (!condition) throw Error(message); };
+  state = {configured:true}; sessionInfo = {local:true,admin:true,lan_enabled:false};
+  await views.dashboard(root);
+  check(q(".empty-gallery") && q(".add-photos"), "empty dashboard action");
+  photos = fixture; sourceCount = 1;
+  await views.dashboard(root);
+  check(q(".add-photos") && q(".photo-preview-grid").children.length === 2, "filled dashboard");
+  check(q(".topic-preview") && root.textContent.includes("Entdecke deine Fotos, automatisch nach ähnlichen Motiven gruppiert."), "topic preview");
+  const selected = root.querySelectorAll(".photo-preview")[1];
+  selected.focus(); selected.click();
+  check(!q("#lightbox").hidden && q("#lb-img").getAttribute("src") === "/api/images/42/preview", "selected preview");
+  q("#lb-close").click();
+  check(q("#lightbox").hidden && document.activeElement === selected, "focus restoration");
+  const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+  q(".add-photos").click();
+  for (let i=0; i<100 && !q("#source-kind"); i++) await new Promise(resolve => setTimeout(resolve,10));
+  check(location.hash === "#sources" && q("#source-kind") && q("#pick"), "existing source selection");
+  check(!calls.some(call => call.method !== "GET"), "unexpected write or folder dialog");
+  check(calls.filter(call => call.path.includes("sort=added_desc")).length === 2, "recent sort");
+  sessionInfo = {local:false,admin:false,lan_enabled:true};
+  await views.dashboard(root);
+  check(!q(".add-photos"), "remote add action");
+  parent.postMessage({width:innerWidth,overflow}, "*");
+})().catch(error => parent.postMessage({width:innerWidth,error:String(error)}, "*"));
+</script>"""
+
+DASHBOARD_PARENT = r"""<!doctype html><pre id="result">waiting</pre><script>
+const results = [];
+onmessage = event => {
+  results.push(event.data);
+  if (results.length === 3) document.querySelector("#result").textContent = JSON.stringify(results);
+};
+for (const width of [1280,390,320]) {
+  const frame = document.createElement("iframe");
+  frame.style.cssText = `width:${width}px;height:900px;border:0`;
+  frame.src = "/dashboard"; document.body.append(frame);
+}
+</script>"""
+
+
+class DashboardFixtureHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/dashboard":
+            content, content_type = DASHBOARD_BROWSER, "text/html"
+        elif self.path == "/app.js":
+            content, content_type = APP_JS.read_text(encoding="utf-8").removesuffix("boot();\n"), "application/javascript"
+        elif self.path == "/style.css":
+            content, content_type = (APP_JS.parent / "style.css").read_text(encoding="utf-8"), "text/css"
+        elif self.path.startswith("/api/images/"):
+            content, content_type = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#789"/></svg>', "image/svg+xml"
+        else:
+            content, content_type = DASHBOARD_PARENT, "text/html"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.wfile.write(content.encode())
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.mark.skipif(not shutil.which("chromium"), reason="Chromium not installed")
+def test_synthetic_dashboard_actions_in_browser(tmp_path):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DashboardFixtureHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = subprocess.run([
+            "chromium", "--headless", "--no-sandbox", "--disable-gpu",
+            "--disable-background-networking", "--no-proxy-server",
+            f"--user-data-dir={tmp_path / 'profile'}", "--window-size=1400,1000",
+            "--virtual-time-budget=8000", "--dump-dom",
+            f"http://127.0.0.1:{server.server_port}/",
+        ], capture_output=True, text=True, timeout=60, check=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    match = re.search(r'<pre id="result">(.*?)</pre>', result.stdout)
+    assert match, result.stdout
+    rows = json.loads(html.unescape(match.group(1)))
+    assert all("error" not in row for row in rows), rows
+    assert sorted(row["width"] for row in rows) == [320, 390, 1280], rows
+    assert all(not row["overflow"] for row in rows), rows

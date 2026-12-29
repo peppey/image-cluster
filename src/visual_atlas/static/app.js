@@ -300,7 +300,7 @@ views.dashboard = async (el) => {
   const draw = async (job) => {
     const [d, preview] = await Promise.all([
       api("/dashboard"),
-      api("/images?offset=0&limit=6&sort=date_desc").catch(() => ({ items: [] })),
+      api("/images?offset=0&limit=6&sort=added_desc").catch(() => ({ items: [] })),
     ]);
     const previewItems = preview.items || [];
     const c = d.counts, m = d.model, lr = d.last_run;
@@ -309,22 +309,28 @@ views.dashboard = async (el) => {
     el.innerHTML = `<section class="welcome">
         <p class="welcome-eyebrow">Willkommen bei Fotoatlas</p>
         <h1>Deine Fotos, ganz einfach zu finden.</h1>
-        <p class="welcome-copy">Stöbere durch deine Sammlung, suche nach einem Motiv oder entdecke ähnliche Fotos auf der Themenkarte.</p>
+        <p class="welcome-copy">Stöbere durch deine Sammlung, suche nach einem Motiv oder entdecke deine Fotos nach Themen.</p>
+        ${sessionInfo.admin && sessionInfo.local ? `<a class="btn add-photos" href="#sources">Fotos hinzufügen</a>` : ""}
       </section>
       <nav class="quick-links" aria-label="Schnellzugriff">
         <a class="quick-link" href="#images"><span class="quick-icon" aria-hidden="true">▧</span><strong>Fotos ansehen</strong><span>Deine Sammlung durchstöbern</span></a>
         <a class="quick-link" href="#search"><span class="quick-icon" aria-hidden="true">⌕</span><strong>Ein Foto suchen</strong><span>Finde Bilder nach Motiv oder Dateiname</span></a>
-        <a class="quick-link" href="#clusters"><span class="quick-icon" aria-hidden="true">◉</span><strong>Themen entdecken</strong><span>Ähnliche Fotos gemeinsam ansehen</span></a>
+        <a class="quick-link" href="#clusters"><strong>Fotos nach Themen</strong>
+          <span>Entdecke deine Fotos, automatisch nach ähnlichen Motiven gruppiert.</span>
+          <span class="topic-preview-label">Beispiel</span>
+          <svg class="topic-preview" viewBox="0 0 180 52" aria-hidden="true" focusable="false">
+            <g fill="#e2ece4"><rect x="2" y="7" width="52" height="38" rx="10"/><rect x="64" y="7" width="52" height="38" rx="10"/><rect x="126" y="7" width="52" height="38" rx="10"/></g>
+            <g fill="#6c947a"><circle cx="18" cy="21" r="6"/><circle cx="34" cy="29" r="7"/><circle cx="80" cy="29" r="7"/><circle cx="98" cy="20" r="6"/><circle cx="142" cy="20" r="6"/><circle cx="158" cy="29" r="7"/></g>
+          </svg></a>
       </nav>
       <p class="home-summary">${c.available} ${c.available === 1 ? "Foto" : "Fotos"} in deiner Sammlung${c.sources ? ` aus ${c.sources} ${c.sources === 1 ? "Bildquelle" : "Bildquellen"}` : ""}.</p>
       ${previewItems.length ? `<section aria-labelledby="recent-photos-title">
         <div class="row"><h2 class="grow" id="recent-photos-title">Zuletzt hinzugefügt</h2><a href="#images">Alle Fotos ansehen</a></div>
-        <div class="photo-preview-grid">${previewItems.map(photo => `<a class="photo-preview" href="#images" title="${esc(photo.filename)}">
-          <img src="/api/images/${encodeURIComponent(photo.id)}/thumbnail" alt="${esc(photo.filename)}" loading="lazy"></a>`).join("")}</div>
+        <div class="photo-preview-grid">${previewItems.map((photo, i) => `<button type="button" class="photo-preview" data-preview="${i}" aria-label="Foto ${esc(photo.filename)} öffnen">
+          <img src="/api/images/${encodeURIComponent(photo.id)}/thumbnail" alt="" loading="lazy"></button>`).join("")}</div>
       </section>` : `<section class="empty-gallery" aria-labelledby="empty-photos-title">
         <h2 id="empty-photos-title">${c.available ? "Deine Fotos werden gerade vorbereitet." : "Dein Fotoatlas ist noch leer."}</h2>
         <p>${c.available ? "Sobald die Vorschaubilder bereit sind, erscheinen sie hier." : "Füge einen Bilderordner hinzu und starte die erste Synchronisierung, um deine Fotos hier zu sehen."}</p>
-        ${sessionInfo.admin && !c.sources ? `<a class="btn" href="#sources">Bilderordner hinzufügen</a>` : ""}
       </section>`}
       ${sessionInfo.admin ? `<div class="row" style="margin:22px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Fotos aktualisieren</button>
         ${c.sources ? "" : `<span class="muted">Füge zuerst einen <a href="#sources">Bilderordner</a> hinzu.</span>`}</div>` : ""}
@@ -337,6 +343,10 @@ views.dashboard = async (el) => {
         <p class="small muted">Letzte Synchronisation: ${esc(lr ? `${fmtTime(lr.finished_at || lr.started_at)} · ${LAST_SYNC_STATES[lr.state] || lr.state}` : "noch nie")}</p>
       </details>`;
     bindSyncControls($("#prog"));
+    el.onclick = e => {
+      const preview = e.target.closest("[data-preview]");
+      if (preview) openLightbox(previewItems, Number(preview.dataset.preview), null, preview);
+    };
     if (sessionInfo.admin) {
       $("#sync").onclick = guard(() => startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw()));
     }
@@ -592,7 +602,7 @@ views.clusters = async (el) => {
   };
   const renderMapStatus = (message, failed = false) => {
     const focused = document.activeElement === $("#cluster-year", el);
-    el.innerHTML = `<h1>Themenkarte</h1><div class="filters">${yearSelect()}</div>
+    el.innerHTML = `<h1>Fotos nach Themen</h1><div class="filters">${yearSelect()}</div>
       <div class="panel" role="status"><p class="${failed ? "err" : "muted"}">${esc(message)}</p>
         ${failed ? `<button class="secondary" id="cluster-retry">Erneut versuchen</button>` : ""}</div>`;
     bindYear(focused);
@@ -603,7 +613,7 @@ views.clusters = async (el) => {
     clearMembers();
     selectedMeta = null;
     const year = filter.year;
-    renderMapStatus("Themenkarte wird geladen …");
+    renderMapStatus("Fotos nach Themen werden geladen …");
     const params = new URLSearchParams({ offset, limit: 1 });
     const query = yearsQuery();
     if (query) new URLSearchParams(query).forEach((value, key) => params.set(key, value));
@@ -612,27 +622,28 @@ views.clusters = async (el) => {
       data = await api("/clusters?" + params);
     } catch (error) {
       if (isActive() && requestId === mapRequest && year === filter.year)
-        renderMapStatus(`Themenkarte konnte nicht geladen werden: ${error.message}`, true);
+        renderMapStatus(`Fotos nach Themen konnten nicht geladen werden: ${error.message}`, true);
       return;
     }
     if (!isActive() || requestId !== mapRequest || year !== filter.year) return;
     if (!data.semantic) {
-      el.innerHTML = `<h1>Themenkarte</h1><div class="panel">
-        <p>Die Themenkarte ist gerade nicht verfügbar. Du kannst deine Fotos weiterhin ansehen und durchsuchen.</p>
+      el.innerHTML = `<h1>Fotos nach Themen</h1><div class="panel">
+        <p>Fotos nach Themen sind gerade nicht verfügbar. Du kannst deine Fotos weiterhin ansehen und durchsuchen.</p>
         <a href="#images">Fotos ansehen</a>
         <details class="technical-details"><summary>Weitere Informationen</summary><p class="small muted">${esc(data.reason)}</p></details></div>`;
       return;
     }
     const yearFocused = document.activeElement === $("#cluster-year", el);
-    el.innerHTML = `<div class="row"><h1 class="grow">Themenkarte</h1>
+    el.innerHTML = `<div class="row"><h1 class="grow">Fotos nach Themen</h1>
         ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
+      <p class="search-intro">Entdecke deine Fotos, automatisch nach ähnlichen Motiven gruppiert.</p>
       <div class="filters">${yearSelect()}
         <span class="muted">${data.core_count + data.assigned_count} Fotos in Themen · ${data.outlier_count} ohne Thema</span>
         ${sessionInfo.admin ? `<a href="#settings">Einstellungen der Themenkarte</a>` : ""}</div>
       <section id="cluster-hierarchy" class="panel" aria-label="Themenübersicht">
         <div class="row"><h2 class="grow">Themenkarte</h2>
-          <span class="small muted">${data.cluster_total} Themen · ${data.core_count + data.assigned_count} Fotos · ${data.outlier_count} ohne Thema</span></div>
-        <p class="small muted">Wähle ein Thema, um die zugehörigen Fotos zu öffnen. Fotos ohne passendes Thema bleiben am Rand der Karte.</p>
+          <span class="small muted">${data.cluster_total} Gruppen · ${data.core_count + data.assigned_count} Fotos · ${data.outlier_count} ohne Thema</span></div>
+        <p class="small muted">Wähle ein Thema und dann eine Gruppe, um Fotos anzusehen. Fotos ohne passendes Thema bleiben am Rand der Karte.</p>
         <svg id="cluster-map" class="cluster-map" role="group"
           aria-label="Interaktive Themenkarte" preserveAspectRatio="xMidYMid meet"></svg>
         <div class="row cluster-map-controls">
