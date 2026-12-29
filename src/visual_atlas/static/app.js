@@ -115,7 +115,7 @@ let poller = null;
 function stopPolling() { clearInterval(poller); poller = null; }
 
 // ---------- Sync-Fortschritt ----------
-const PHASES = { scanning: "Suche Bilder", importing: "Importiere Bilder", embedding: "Erzeuge Embeddings", faces: "Indexiere Gesichter" };
+const PHASES = { scanning: "Fotos suchen", importing: "Fotos übernehmen", embedding: "Suche vorbereiten", faces: "Gesichter indexieren" };
 function dashboardModelLabel(model) {
   const resolved = String(model.resolved || "");
   const currentName = String(model.current?.name || "");
@@ -149,6 +149,7 @@ function progressHtml(j) {
     j.source_total === 1 ? `<div class="small muted">Eine Quelle ausgewählt</div>` : ""}
     <div class="small muted">${esc(phase)}${knownTotal ? `: ${done}/${j.total}${["importing", "embedding", "faces"].includes(j.phase) ? " Bilder" : ""}` : ": Gesamtzahl nicht angegeben"}</div>
     ${knownTotal || j.running ? `<progress class="progress" style="width:100%" aria-label="${esc(phase)}" ${knownTotal ? `value="${done}" max="${j.total}"` : ""}></progress>` : ""}
+    <details class="sync-details"><summary>Weitere Details</summary>
     <div class="small muted">${esc(j.message)}</div>
     <div class="stats">
       <div><b>${s.found}</b><span>gefunden</span></div><div><b>${s.new}</b><span>neu</span></div>
@@ -157,7 +158,7 @@ function progressHtml(j) {
       <div><b>${s.moved}</b><span>verschoben</span></div><div><b>${s.missing}</b><span>nicht verfügbar</span></div>
       <div><b>${s.embedded}</b><span>eingebettet</span></div></div>
     ${s.unreachable.length ? `<p class="err small">Nicht erreichbar (nichts wurde als gelöscht markiert): ${s.unreachable.map(esc).join(", ")}</p>` : ""}
-    ${s.warnings.map(w => `<p class="small muted">⚠ ${esc(w)}</p>`).join("")}</div>`;
+    ${s.warnings.map(w => `<p class="small muted">⚠ ${esc(w)}</p>`).join("")}</details></div>`;
 }
 function bindSyncControls(root, afterChange) {
   root.onclick = guard(async e => {
@@ -266,7 +267,7 @@ views.persons = async (el) => {
     if (!button) return;
     const item = entries[Number(button.dataset.faceImage)];
     const image = await api(`/images/${encodeURIComponent(item.image_id)}`);
-    openLightbox([image], 0);
+    openLightbox([image], 0, null, button);
     await inspectFaces(image);
   });
   await load();
@@ -274,8 +275,7 @@ views.persons = async (el) => {
 
 views.setup = async (el) => {
   el.innerHTML = `<div class="setup panel"><h1>Willkommen bei Fotoatlas</h1>
-    <p class="muted">Wähle einen Ordner für Datenbank, Embeddings und Thumbnails. Deine Originalbilder werden dort <b>nicht</b> kopiert.
-    Verarbeitung und Embeddings laufen vollständig lokal.</p>
+    <p class="muted">Wähle, wo Fotoatlas seine Übersicht und Vorschaubilder speichert. Deine Originalfotos bleiben an ihrem bisherigen Ort und werden hier <b>nicht</b> kopiert.</p>
     <div class="row"><input class="grow" type="text" id="p" placeholder="/pfad/zum/datenordner"><button class="secondary" id="pick">Ordner wählen …</button></div>
     <div id="info" class="small" style="margin:12px 0"></div>
     <button id="go" disabled>Speicherort verwenden</button></div>`;
@@ -298,22 +298,44 @@ views.setup = async (el) => {
 
 views.dashboard = async (el) => {
   const draw = async (job) => {
-    const d = await api("/dashboard"), c = d.counts, m = d.model, lr = d.last_run;
+    const [d, preview] = await Promise.all([
+      api("/dashboard"),
+      api("/images?offset=0&limit=6&sort=date_desc").catch(() => ({ items: [] })),
+    ]);
+    const previewItems = preview.items || [];
+    const c = d.counts, m = d.model, lr = d.last_run;
     const cur = m.current;
     const embStatus = m.pending === 0 && cur ? "Aktuell" : `${m.pending} ausstehend`;
-    el.innerHTML = `<h1>Dashboard</h1>
-      <div class="cards">
-        <div class="card"><div class="label">Bilder</div><div class="value">${c.available}</div><div class="sub">${c.missing} nicht verfügbar · ${c.error} fehlerhaft</div></div>
-        <div class="card"><div class="label">Bildquellen</div><div class="value">${c.sources}</div></div>
-        <div class="card"><div class="label">Embeddings*</div><div class="value">${esc(embStatus)}</div>
-          <div class="sub">${cur ? cur.embedding_count + " Bilder · " : ""}${esc(dashboardModelLabel(m))}</div></div>
-        <div class="card"><div class="label">Letzte Synchronisation</div><div class="value" style="font-size:16px">${esc(lr ? fmtTime(lr.finished_at || lr.started_at) : "noch nie")}</div>
-          <div class="sub">${lr ? esc(LAST_SYNC_STATES[lr.state] || lr.state) : ""}</div></div></div>
-      ${m.semantic ? "" : `<p class="small" style="color:var(--warn)">⚠ Es ist kein semantisches Modell installiert – es wird der einfache Farb-Fallback genutzt. Siehe README (<code>pip install 'visual-atlas[clip]'</code>).</p>`}
-      ${sessionInfo.admin ? `<div class="row" style="margin:18px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Jetzt synchronisieren</button>
-        ${c.sources ? "" : `<span class="muted">Füge zuerst eine <a href="#sources">Bildquelle</a> hinzu.</span>`}</div>` : ""}
+    el.innerHTML = `<section class="welcome">
+        <p class="welcome-eyebrow">Willkommen bei Fotoatlas</p>
+        <h1>Deine Fotos, ganz einfach zu finden.</h1>
+        <p class="welcome-copy">Stöbere durch deine Sammlung, suche nach einem Motiv oder entdecke ähnliche Fotos auf der Themenkarte.</p>
+      </section>
+      <nav class="quick-links" aria-label="Schnellzugriff">
+        <a class="quick-link" href="#images"><span class="quick-icon" aria-hidden="true">▧</span><strong>Fotos ansehen</strong><span>Deine Sammlung durchstöbern</span></a>
+        <a class="quick-link" href="#search"><span class="quick-icon" aria-hidden="true">⌕</span><strong>Ein Foto suchen</strong><span>Finde Bilder nach Motiv oder Dateiname</span></a>
+        <a class="quick-link" href="#clusters"><span class="quick-icon" aria-hidden="true">◉</span><strong>Themen entdecken</strong><span>Ähnliche Fotos gemeinsam ansehen</span></a>
+      </nav>
+      <p class="home-summary">${c.available} ${c.available === 1 ? "Foto" : "Fotos"} in deiner Sammlung${c.sources ? ` aus ${c.sources} ${c.sources === 1 ? "Bildquelle" : "Bildquellen"}` : ""}.</p>
+      ${previewItems.length ? `<section aria-labelledby="recent-photos-title">
+        <div class="row"><h2 class="grow" id="recent-photos-title">Zuletzt hinzugefügt</h2><a href="#images">Alle Fotos ansehen</a></div>
+        <div class="photo-preview-grid">${previewItems.map(photo => `<a class="photo-preview" href="#images" title="${esc(photo.filename)}">
+          <img src="/api/images/${encodeURIComponent(photo.id)}/thumbnail" alt="${esc(photo.filename)}" loading="lazy"></a>`).join("")}</div>
+      </section>` : `<section class="empty-gallery" aria-labelledby="empty-photos-title">
+        <h2 id="empty-photos-title">${c.available ? "Deine Fotos werden gerade vorbereitet." : "Dein Fotoatlas ist noch leer."}</h2>
+        <p>${c.available ? "Sobald die Vorschaubilder bereit sind, erscheinen sie hier." : "Füge einen Bilderordner hinzu und starte die erste Synchronisierung, um deine Fotos hier zu sehen."}</p>
+        ${sessionInfo.admin && !c.sources ? `<a class="btn" href="#sources">Bilderordner hinzufügen</a>` : ""}
+      </section>`}
+      ${sessionInfo.admin ? `<div class="row" style="margin:22px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Fotos aktualisieren</button>
+        ${c.sources ? "" : `<span class="muted">Füge zuerst einen <a href="#sources">Bilderordner</a> hinzu.</span>`}</div>` : ""}
       <div id="prog">${progressHtml(d.sync)}</div>
-      <p class="small muted">*Embeddings sind komprimierte numerische Darstellungen von Bildern und Texten, mit denen die KI Ähnlichkeiten erkennen kann.</p>`;
+      <details class="technical-details">
+        <summary>Technische Informationen zur Suche</summary>
+        <p><b>Embeddings*:</b> ${esc(embStatus)} · ${cur ? cur.embedding_count + " Bilder · " : ""}${esc(dashboardModelLabel(m))}</p>
+        <p class="small muted">*Embeddings sind komprimierte numerische Darstellungen von Bildern und Texten, mit denen die KI Ähnlichkeiten erkennen kann.</p>
+        ${m.semantic ? "" : `<p class="small muted">Es wird der einfache Farb-Fallback genutzt. Für die semantische Suche siehe README (<code>pip install 'visual-atlas[clip]'</code>).</p>`}
+        <p class="small muted">Letzte Synchronisation: ${esc(lr ? `${fmtTime(lr.finished_at || lr.started_at)} · ${LAST_SYNC_STATES[lr.state] || lr.state}` : "noch nie")}</p>
+      </details>`;
     bindSyncControls($("#prog"));
     if (sessionInfo.admin) {
       $("#sync").onclick = guard(() => startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw()));
@@ -368,7 +390,7 @@ views.sources = async (el) => {
 };
 
 const imagePersonFilter = { personIds: [], personMode: "and" };
-views.images = async (el) => {
+views.images = async (el, searchView = false) => {
   const [yrs, faces] = await Promise.all([api("/years"), faceContext()]);
   if (!faces.enabled) imagePersonFilter.personIds = [];
   const sortOptions = ["date_desc", "date_asc", "added_desc", "added_asc"];
@@ -380,12 +402,14 @@ views.images = async (el) => {
   views.images.cleanup = () => { active = false; generation++; clearTimeout(timer); io?.disconnect(); };
   let offset = 0, total = 0, nextOffset = null, loading = null, items = [];
   const PAGE = 120;
-  el.innerHTML = `<h1>Bilder</h1><div class="filters search-filters">
-    <label class="search-query" for="q">Bilder durchsuchen
-      <input type="text" id="q" placeholder="Suchbegriff eingeben …" autocomplete="off"></label>
+  el.innerHTML = `<h1>${searchView ? "Suche in deinen Fotos" : "Deine Fotos"}</h1>
+    ${searchView ? `<p class="search-intro">Beschreibe ein Motiv oder suche nach einem Dateinamen.</p>` : ""}
+    <div class="filters search-filters">
+    <label class="search-query" for="q">${searchView ? "Wonach suchst du?" : "Fotos durchsuchen"}
+      <input type="text" id="q" placeholder="Zum Beispiel: Strand, Geburtstag …" autocomplete="off"></label>
     ${faces.enabled && canManageFaces() ? `<label class="search-query" for="person-names">Bestätigte Personen (optional)
       <input type="text" id="person-names" placeholder="Namen, durch Komma getrennt" autocomplete="off"></label>` : ""}
-    <label>Suchmodus <select id="search-mode"><option value="semantic">Semantisch</option><option value="filename">Dateiname</option></select></label>
+    <label>Ergebnisse <select id="search-mode"><option value="semantic">Ähnliche Motive</option><option value="filename">Dateiname</option></select></label>
     <label>Aufnahmejahr <select id="year"><option value="">Alle</option>
       ${yrs.years.map(y => `<option value="${esc(y.year)}">${esc(y.year)} (${esc(y.count)})</option>`).join("")}
       <option value="unknown">Unbekannt (${esc(yrs.unknown)})</option></select></label>
@@ -443,6 +467,14 @@ views.images = async (el) => {
         count.textContent = r.status === "ok" || !useSearch
           ? `${total ? `${total} ${total === 1 ? "Bild" : "Bilder"} gefunden.` : "Keine Bilder gefunden (0)."}${r.message ? " " + r.message : ""}`
           : (r.message || "Suche nicht verfügbar.");
+        if (!total && !r.items.length) {
+          const hasSearch = search || F.personIds.length > 0;
+          grid.innerHTML = `<div class="empty-gallery">
+            <h2>${hasSearch ? "Keine passenden Fotos gefunden." : "Noch keine Fotos in deiner Sammlung."}</h2>
+            <p>${hasSearch ? "Versuche einen anderen Suchbegriff oder passe die Filter an." : "Füge einen Bilderordner hinzu und starte die Synchronisierung."}</p>
+            ${!hasSearch && sessionInfo.admin ? `<a class="btn" href="#sources">Bilderordner hinzufügen</a>` : ""}
+          </div>`;
+        }
         if (r.status === "ambiguous" && Array.isArray(r.people)) {
           F.names = [...new Set([...F.names, ...r.people.map(group => group.name)])];
           $("#person-names", el).value = F.names.join(", ");
@@ -510,11 +542,23 @@ views.images = async (el) => {
     }
     reset();
   };
-  grid.onclick = grid.onkeydown = e => {
-    if (e.type === "keydown" && e.key !== "Enter") return;
-    const t = e.target.closest(".tile"); if (t) openLightbox(items, +t.dataset.i, () => nextOffset != null ? load() : null);
+  grid.onclick = e => {
+    const t = e.target.closest(".tile");
+    if (t) openLightbox(items, +t.dataset.i, () => nextOffset != null ? load() : null, t);
+  };
+  grid.onkeydown = e => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const t = e.target.closest(".tile");
+    if (!t) return;
+    e.preventDefault();
+    openLightbox(items, +t.dataset.i, () => nextOffset != null ? load() : null, t);
   };
   await load();
+};
+
+views.search = async (el) => {
+  await views.images(el, true);
+  $("#q", el)?.focus?.();
 };
 
 views.clusters = async (el) => {
@@ -548,7 +592,7 @@ views.clusters = async (el) => {
   };
   const renderMapStatus = (message, failed = false) => {
     const focused = document.activeElement === $("#cluster-year", el);
-    el.innerHTML = `<h1>Semantische Cluster</h1><div class="filters">${yearSelect()}</div>
+    el.innerHTML = `<h1>Themenkarte</h1><div class="filters">${yearSelect()}</div>
       <div class="panel" role="status"><p class="${failed ? "err" : "muted"}">${esc(message)}</p>
         ${failed ? `<button class="secondary" id="cluster-retry">Erneut versuchen</button>` : ""}</div>`;
     bindYear(focused);
@@ -573,22 +617,22 @@ views.clusters = async (el) => {
     }
     if (!isActive() || requestId !== mapRequest || year !== filter.year) return;
     if (!data.semantic) {
-      el.innerHTML = `<h1>Semantische Cluster</h1><div class="panel"><p class="err">${esc(data.reason)}</p>
-        <p class="small muted">Das aktive Modell ist ein Farb-Fallback. Es werden keine semantischen Inseln angezeigt.</p>
-        <a href="#settings">Auf dem Host ein lokales CLIP/SigLIP-Modell wählen</a></div>`;
+      el.innerHTML = `<h1>Themenkarte</h1><div class="panel">
+        <p>Die Themenkarte ist gerade nicht verfügbar. Du kannst deine Fotos weiterhin ansehen und durchsuchen.</p>
+        <a href="#images">Fotos ansehen</a>
+        <details class="technical-details"><summary>Weitere Informationen</summary><p class="small muted">${esc(data.reason)}</p></details></div>`;
       return;
     }
     const yearFocused = document.activeElement === $("#cluster-year", el);
-    el.innerHTML = `<div class="row"><h1 class="grow">Semantische Cluster</h1>
+    el.innerHTML = `<div class="row"><h1 class="grow">Themenkarte</h1>
         ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
       <div class="filters">${yearSelect()}
-        <span class="muted">${data.core_count} Kernbilder · ${data.assigned_count} nachträglich zugeordnet ·
-          ${data.outlier_count} Ausreißer (vorher ${data.initial_outlier_count})</span>
-        ${sessionInfo.admin ? `<a href="#settings">Cluster-Einstellungen</a>` : ""}</div>
+        <span class="muted">${data.core_count + data.assigned_count} Fotos in Themen · ${data.outlier_count} ohne Thema</span>
+        ${sessionInfo.admin ? `<a href="#settings">Einstellungen der Themenkarte</a>` : ""}</div>
       <section id="cluster-hierarchy" class="panel" aria-label="Themenübersicht">
         <div class="row"><h2 class="grow">Themenkarte</h2>
-          <span class="small muted">${data.cluster_total} Cluster · ${data.core_count + data.assigned_count} Bilder · ${data.outlier_count} Ausreißer</span></div>
-        <p class="small muted">Thema auswählen, um seine Untercluster zu vergrößern. Ein Untercluster öffnet seine Bilder.</p>
+          <span class="small muted">${data.cluster_total} Themen · ${data.core_count + data.assigned_count} Fotos · ${data.outlier_count} ohne Thema</span></div>
+        <p class="small muted">Wähle ein Thema, um die zugehörigen Fotos zu öffnen. Fotos ohne passendes Thema bleiben am Rand der Karte.</p>
         <svg id="cluster-map" class="cluster-map" role="group"
           aria-label="Interaktive Themenkarte" preserveAspectRatio="xMidYMid meet"></svg>
         <div class="row cluster-map-controls">
@@ -603,7 +647,9 @@ views.clusters = async (el) => {
         ${!data.metaclusters.length && !data.outlier_count ? `<p class="empty">Keine Themeninseln für diesen Filter vorhanden.</p>` : ""}
       </section>
       <section id="cluster-detail" aria-live="polite"></section>
-      <p class="small muted">Themen fassen ähnliche Cluster zusammen. Die Positionen sind eine deterministische visuelle Anordnung, keine Darstellung semantischer Nähe. Ausreißer bleiben außerhalb dieser Gruppen; die Karte zeigt bis zu 300 Ausreißerpunkte.</p>
+      <details class="technical-details"><summary>Mehr zur Themenkarte</summary>
+        <p class="small muted">Die Positionen zeigen eine visuelle Anordnung und keine exakte Nähe zwischen den Themen. Bis zu 300 Fotos ohne passendes Thema werden am Kartenrand angezeigt.</p>
+      </details>
       `;
     bindYear(yearFocused);
     const rebuild = $("#cluster-rebuild");
@@ -802,11 +848,19 @@ views.clusters = async (el) => {
       const more = $("#cluster-more");
       if (more) more.onclick = guard(loadMembers);
       const grid = $("#cluster-grid");
-      if (grid) grid.onclick = grid.onkeydown = e => {
-        if (e.type === "keydown" && e.key !== "Enter") return;
-        const tile = e.target.closest(".tile");
-        if (tile) openLightbox(memberItems, +tile.dataset.member, loadMembers);
-      };
+      if (grid) {
+        grid.onclick = e => {
+          const tile = e.target.closest(".tile");
+          if (tile) openLightbox(memberItems, +tile.dataset.member, loadMembers, tile);
+        };
+        grid.onkeydown = e => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          const tile = e.target.closest(".tile");
+          if (!tile) return;
+          e.preventDefault();
+          openLightbox(memberItems, +tile.dataset.member, loadMembers, tile);
+        };
+      }
     };
     async function loadMembers(reset = false) {
       if ((memberLoading && !reset) || !selected) return;
@@ -854,12 +908,17 @@ views.clusters = async (el) => {
 
 let lb = { items: [], i: 0 };
 let faceInspectionRequest = 0;
+let lbReturnFocus = null;
 function hideFaceInspector() {
   faceInspectionRequest++;
   $("#lb-faces").hidden = true; $("#lb-faces").innerHTML = "";
   $("#lightbox").classList.remove("inspecting");
 }
-function closeLightbox() { hideFaceInspector(); $("#lightbox").hidden = true; }
+function closeLightbox() {
+  hideFaceInspector(); $("#lightbox").hidden = true;
+  const target = lbReturnFocus; lbReturnFocus = null;
+  if (target?.isConnected) target.focus();
+}
 async function inspectFaces(image) {
   if (!canManageFaces()) return;
   const request = ++faceInspectionRequest, panel = $("#lb-faces");
@@ -940,7 +999,10 @@ function showLb() {
   const faceOpen = $("#lb-face-open");
   if (faceOpen) faceOpen.onclick = () => inspectFaces(it);
 }
-function openLightbox(items, i, more) { lb = { items, i, more }; $("#lightbox").hidden = false; showLb(); }
+function openLightbox(items, i, more, trigger = document.activeElement) {
+  lb = { items, i, more }; lbReturnFocus = trigger;
+  $("#lightbox").hidden = false; showLb(); $("#lb-close").focus();
+}
 const lbMove = async d => {
   if (d > 0 && lb.i >= lb.items.length - 1 && lb.more) await lb.more();
   lb.i = Math.min(Math.max(lb.i + d, 0), lb.items.length - 1);
@@ -964,6 +1026,16 @@ $("#lightbox").onpointercancel = () => { swipeStart = null; };
 document.addEventListener("keydown", e => {
   if ($("#lightbox").hidden) return;
   if (e.key === "Escape") closeLightbox();
+  if (e.key === "Tab") {
+    const dialog = $("#lightbox");
+    const focusable = [...dialog.querySelectorAll("button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex='-1'])")]
+      .filter(node => !node.closest("[hidden]"));
+    if (!focusable.length) { e.preventDefault(); return; }
+    const first = focusable[0], last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    return;
+  }
   if (e.target.closest("input,select,textarea,button")) return;
   if (e.key === "ArrowLeft") lbMove(-1); if (e.key === "ArrowRight") lbMove(1);
 });
@@ -1370,7 +1442,7 @@ async function route() {
   const el = $("#view");
   if (!state?.configured) { $("#nav").hidden = true; return views.setup(el); }
   $("#nav").hidden = false;
-  let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "clusters";
+  let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "dashboard";
   if (!sessionInfo.admin && ["sources", "settings"].includes(name)) {
     location.hash = "#clusters"; name = "clusters";
   }
@@ -1378,7 +1450,7 @@ async function route() {
   document.querySelectorAll("[data-admin-only]").forEach(a => { a.hidden = !sessionInfo.admin; });
   document.querySelectorAll("[data-local-admin-only]").forEach(a => { a.hidden = !canManageFaces(); });
   $("#logout").hidden = !sessionInfo.lan_enabled || sessionInfo.local;
-  document.querySelectorAll("nav a").forEach(a => a.classList.toggle("active", a.dataset.view === name));
+  document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("active", a.dataset.view === name));
   $("#nav").classList.remove("expanded"); $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("#nav-toggle").setAttribute("aria-label", "Navigation öffnen");
   el.onclick = null;
@@ -1419,6 +1491,19 @@ $("#nav-toggle").onclick = () => {
   $("#nav-toggle").setAttribute("aria-expanded", String(expanded));
   $("#nav-toggle").setAttribute("aria-label", expanded ? "Navigation schließen" : "Navigation öffnen");
 };
-$("#nav-links").onclick = e => { if (e.target.closest("a")) $("#nav").classList.remove("expanded"); };
+$("#nav-links").onclick = e => {
+  if (!e.target.closest("a")) return;
+  $("#nav").classList.remove("expanded");
+  $("#nav-toggle").setAttribute("aria-expanded", "false");
+  $("#nav-toggle").setAttribute("aria-label", "Navigation öffnen");
+};
+document.addEventListener("keydown", e => {
+  const nav = $("#nav");
+  if (e.key !== "Escape" || !nav.classList.contains("expanded")) return;
+  nav.classList.remove("expanded");
+  $("#nav-toggle").setAttribute("aria-expanded", "false");
+  $("#nav-toggle").setAttribute("aria-label", "Navigation öffnen");
+  $("#nav-toggle").focus();
+});
 $("#logout").onclick = guard(async () => { await api("/logout", { method: "POST", body: {} }); await boot(); });
 boot();

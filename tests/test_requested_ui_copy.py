@@ -123,3 +123,53 @@ assert(!element("#view").innerHTML.includes(
   "Erstellungsdatum: Aufnahmedatum, sonst Dateiänderungsdatum."));
 assert(element("#view").innerHTML.includes("Der Jahresfilter nutzt EXIF."));
 """)
+
+
+def test_primary_navigation_and_first_run_use_friendly_photo_language():
+    nav = INDEX_HTML.read_text(encoding="utf-8")
+    for label, route in [
+        ("Fotos", "images"), ("Suche", "search"), ("Themenkarte", "clusters"),
+        ("Einstellungen", "settings"),
+    ]:
+        assert f'href="#{route}" data-view="{route}"' in nav
+        assert f">{label}</a>" in nav
+    assert "data-view=\"search\"" in nav
+    run_ui_script(r"""
+const view = element("#view");
+let previewRequests = 0, photoCount = 0;
+fetch = async path => ({ok:true,json:async()=> {
+  if (path === "/api/images?offset=0&limit=6&sort=date_desc") {
+    previewRequests++;
+    return {items:photoCount ? [{id:1,filename:"foto.png"}] : []};
+  }
+  if (path === "/api/dashboard") return {
+    counts:{available:photoCount,missing:0,error:0,sources:photoCount},
+    model:{pending:0,semantic:false,resolved:"builtin-color",current:null},
+    last_run:null,sync:{state:"idle",running:false},
+  };
+  if (path === "/api/years") return {years:[],unknown:0};
+  if (path === "/api/images?offset=0&limit=120&sort=date_desc") return {total:0,items:[],status:"ok"};
+  return {};
+}});
+await views.dashboard(view);
+assert(view.innerHTML.includes("Deine Fotos, ganz einfach zu finden."));
+assert(view.innerHTML.includes("Ein Foto suchen"));
+assert(view.innerHTML.includes("Themen entdecken"));
+assert(view.innerHTML.includes("Dein Fotoatlas ist noch leer."));
+assert(view.innerHTML.includes("Bilderordner hinzufügen"));
+assert(view.innerHTML.includes('<details class="technical-details">'));
+assert(view.innerHTML.includes("Embeddings*"));
+assert(!view.innerHTML.includes('<details class="technical-details" open'));
+photoCount = 1;
+await views.dashboard(view);
+assert.equal(previewRequests, 2);
+assert(view.innerHTML.includes("Zuletzt hinzugefügt"));
+assert(view.innerHTML.includes("foto.png"));
+
+sessionInfo = {local:false,admin:false};
+await views.search(view);
+assert(view.innerHTML.includes("Suche in deinen Fotos"));
+assert(view.innerHTML.includes("Wonach suchst du?"));
+assert(view.innerHTML.includes("Ähnliche Motive"));
+assert(view.innerHTML.includes("Zum Beispiel: Strand, Geburtstag"));
+""")
