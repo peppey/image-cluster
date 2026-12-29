@@ -129,7 +129,7 @@ def test_multiple_sources_distinguish_completed_count_from_current_index(render)
     ("phase", "message", "label"),
     [
         ("importing", "Importiere /bilder", r"import"),
-        ("embedding", "Erzeuge Embeddings", r"embedding"),
+        ("embedding", "Suche vorbereiten", r"suche vorbereiten"),
         ("faces", "Indexiere Gesichter", r"gesicht"),
     ],
 )
@@ -162,7 +162,7 @@ def test_global_phases_do_not_present_lingering_source_index_as_current(render, 
         source_index=3, sources_completed=3,
     )
 
-    assert re.search(r"embedding" if phase == "embedding" else r"gesicht", panel.visible_text, re.I)
+    assert re.search(r"suche vorbereiten" if phase == "embedding" else r"gesicht", panel.visible_text, re.I)
     assert not re.search(
         r"(?:aktuell|derzeit)[^·\n]{0,40}(?:quelle|3\s*(?:/|von)\s*3)",
         panel.visible_text, re.I,

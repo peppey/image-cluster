@@ -404,11 +404,11 @@ def test_manual_slider_exposes_expanded_range_and_three_modes():
     assert 'value="dbscan"' in source
 
 
-def test_cluster_is_default_without_bypassing_onboarding_or_direct_navigation():
+def test_photo_dashboard_is_default_without_bypassing_onboarding_or_direct_navigation():
     app_js = Path(__file__).parents[1] / "src" / "visual_atlas" / "static" / "app.js"
     source = app_js.read_text(encoding="utf-8")
     assert 'if (!state?.configured) { $("#nav").hidden = true; return views.setup(el); }' in source
-    assert 'let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "clusters";' in source
+    assert 'let name = (location.hash.slice(1) in views) ? location.hash.slice(1) : "dashboard";' in source
     assert 'location.hash = "#clusters"; name = "clusters";' in source
 
 

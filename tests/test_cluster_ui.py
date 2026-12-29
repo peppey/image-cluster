@@ -231,7 +231,7 @@ const activate = (kind, id) => svg.onclick({target:target(kind, id)});
 
   delayOverview = true;
   element("#cluster-year").onchange({target:{value:"2020"}});
-  assert(element("#view").innerHTML.includes("Themenkarte wird geladen"));
+  assert(element("#view").innerHTML.includes("Fotos nach Themen werden geladen"));
   assert(!element("#view").innerHTML.includes('id="cluster-map"'));
   element("#cluster-year").onchange({target:{value:"unknown"}}); await tick();
   assert(svg.innerHTML.includes('data-theme="large"'));

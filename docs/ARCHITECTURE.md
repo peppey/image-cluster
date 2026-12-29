@@ -18,6 +18,16 @@ static UI (HTML/JS)  ──HTTP/JSON (localhost; optional HTTPS LAN)──►  a
 Schichten sind über schmale Schnittstellen getrennt: UI kennt nur die API; `sync` kennt `Repository`,
 `ThumbnailStore` und eine `ImageEmbedder`-Factory; Modelle kennen weder DB noch Dateisystem-Layout.
 
+## Getrennte Folgeaufträge aus dem Nutzertest
+
+- **„Im Ordner anzeigen“:** Die sichere Integration für Finder und Explorer separat prüfen. Nur die autorisierte
+  lokale Desktop-App darf bereits indexierte und weiterhin verfügbare Bilder anzeigen; LAN, Remote und die
+  synthetische Demo bleiben ausgeschlossen. Keine freien Pfade entgegennehmen oder Originaldateien verändern.
+- **Organische Themenkarte:** Bestehende Layout-Algorithmen und frühere Stände getrennt untersuchen; die
+  Reihen-Anordnung wurde auch in einer älteren Desktop-Version ohne Hauptcluster beobachtet, ihre Ursache ist
+  nicht verifiziert. Synthetische Demo, Fallback und reale semantische Geometrie unterscheiden. Hauptthemen,
+  Drilldown, Ausreißer, Filter und Tastaturbedienung erhalten; Bildpunkte und Skalierung separat prüfen.
+
 ## Entscheidungen
 
 | Thema | Entscheidung | Begründung |
