@@ -405,7 +405,8 @@ fetch = async path => {
     return {ok:true,json:async()=>result};
   }
   if (url.pathname === "/api/faces/possible-search") return {ok:true,json:async()=>({status:"ok",
-    items:[{id:12,filename:"candidate.jpg"}],examined:1,next_after:null})};
+    items:[{id:12,filename:"candidate.jpg",face_match_tier:"strong",face_similarity:0.93},
+      {id:13,filename:"possible.jpg",face_match_tier:"tentative",face_similarity:0.80}],examined:2,next_after:null})};
   throw Error(path);
 };
 const delay = () => new Promise(resolve=>setTimeout(resolve,330));
@@ -424,7 +425,11 @@ assert.equal(tentative.searchParams.get("q"),"");
 assert.equal(tentative.searchParams.get("person_name"),"Anna");
 assert(!tentative.searchParams.has("auto_person"));
 assert.equal(element("#confirmed-heading").hidden,false);
-assert(possibleGrid.innerHTML.includes("Unbestätigter Vorschlag"));
+assert.equal(tentative.searchParams.get("ranked"),"true");
+assert(possibleGrid.innerHTML.includes("Wahrscheinlicher Treffer"));
+assert(possibleGrid.innerHTML.includes("Möglicher Treffer"));
+assert(possibleGrid.innerHTML.indexOf("candidate.jpg")<possibleGrid.innerHTML.indexOf("possible.jpg"));
+assert(!possibleGrid.innerHTML.includes("93%"));
 assert(possibleGrid.innerHTML.includes("candidate.jpg"));
 assert(!possibleGrid.innerHTML.includes("confirmed.jpg"));
 element("#q").oninput({target:{value:"Wald mit Person Anna"}}); await delay();

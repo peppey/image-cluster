@@ -1033,7 +1033,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                         after: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=50),
                         sort: Literal["relevance", "filename", "date_asc", "date_desc", "added_asc", "added_desc"] = "relevance",
                         person_id: list[str] = Query(default=[]), person_name: list[str] = Query(default=[]),
-                        person_mode: Literal["and", "or"] = "and"):
+                        person_mode: Literal["and", "or"] = "and", ranked: bool = False):
         from .embeddings import resolve_model_key
 
         if (not person_id and not person_name or len(person_id) + len(person_name) > 50
@@ -1047,16 +1047,30 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 if len(matches) != 1:
                     raise AtlasError("Bitte Personen eindeutig auswählen.")
                 selected.append(matches[0].id)
-            page = store.possible_search_ids(selected, person_mode=person_mode, after=after, limit=limit)
+            page = (store.ranked_possible_search_ids(selected, person_mode=person_mode) if ranked else
+                    store.possible_search_ids(selected, person_mode=person_mode, after=after, limit=limit))
+            if page.get("status", "ok") != "ok":
+                return {"items": [], "status": page["status"], "message": page["message"],
+                        "examined": page["examined"], "next_after": None}
             model_id = resolve_model_key(ctx.config.model)
             result = search_images(ctx.s.repo, q=q, mode=mode, year=year, unknown_year=unknown_year,
-                offset=0, limit=limit, sort=sort, person_ids=[], person_names=[], person_adapter=None,
+                offset=0, limit=max(1, len(page["ids"])) if ranked else limit, sort=sort,
+                person_ids=[], person_names=[], person_adapter=None,
                 model_id=model_id, embedder=search_embedder(model_id, mode, q) if page["ids"] else None, local=True,
                 candidate_ids=page["ids"])
             for item in result["items"]:
                 item.pop("path", None)
+                if ranked:
+                    item.update(page["matches"][item["id"]])
+            if ranked:
+                result["items"].sort(key=lambda item: (-item["face_similarity"], item["id"]))
+                total = len(result["items"])
+                result["items"] = result["items"][after:after + limit]
+                next_after = after + limit if after + limit < total else None
+            else:
+                next_after = page["next_after"]
             return {"items": result["items"], "status": result["status"], "message": result["message"],
-                    "examined": page["examined"], "next_after": page["next_after"] if result["status"] == "ok" else None}
+                    "examined": page["examined"], "next_after": next_after if result["status"] == "ok" else None}
 
     @app.get("/api/search")
     def search(request: Request, q: str = Query("", max_length=2048),

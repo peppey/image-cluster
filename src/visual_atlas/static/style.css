@@ -227,7 +227,7 @@ details > summary { cursor:pointer; font-weight:600; }
 /* Search keeps confirmed and tentative photo results visually separate. */
 .search-confirmed-results { min-width:0; }
 @media (min-width: 1000px) {
-  .search-result-columns:has(#possible-results:not([hidden])) { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:18px; align-items:start; }
+  .search-result-columns:has(#possible-results:not([hidden]):not([data-ranked])) { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:18px; align-items:start; }
 }
 #possible-grid .tile { text-align:left; color:inherit; padding:0; }
 

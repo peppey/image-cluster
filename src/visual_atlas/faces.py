@@ -948,6 +948,8 @@ class Suggestion:
 # probabilities. Keep the existing high-confidence band unchanged. The wider
 # band requires multiple explicitly confirmed reference images and separation
 # from competing people; it never creates an assignment.
+_MAX_RANKED_SEARCH_FACES = 4000
+_MAX_RANKED_SEARCH_COMPARISONS = 250_000
 _REFERENCE_QUALITY = 0.80
 _MIN_SUGGESTION_QUALITY = 0.75
 _STRONG_SIMILARITY = 0.85
@@ -1549,6 +1551,7 @@ class FaceStore:
               AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
             ORDER BY d.image_id LIMIT ?""", (after, _MIN_SUGGESTION_QUALITY, self.model_hash, limit + 1)).fetchall()
         possible = set()
+        matches = {}
         for row in images[:limit]:
             image_id = row["image_id"]
             faces = self.faces_for_image(image_id)
@@ -1556,16 +1559,62 @@ class FaceStore:
             # Confirmed hits stay exclusively in the confirmed search results.
             if (selected <= confirmed if person_mode == "and" else bool(confirmed)):
                 continue
-            tentative = set()
+            tentative = {}
             for f in faces:
                 if f.state == "unreviewed" and f.quality >= _MIN_SUGGESTION_QUALITY:
                     suggestion = self.suggest(f.id)
                     if suggestion and suggestion.person_id in selected:
-                        tentative.add(suggestion.person_id)
-            if tentative and (selected <= confirmed | tentative if person_mode == "and" else True):
+                        prior = tentative.get(suggestion.person_id)
+                        if prior is None or (suggestion.similarity, suggestion.tier == "strong") > (prior.similarity, prior.tier == "strong"):
+                            tentative[suggestion.person_id] = suggestion
+            if tentative and (selected <= confirmed | set(tentative) if person_mode == "and" else True):
                 possible.add(image_id)
-        return {"ids": possible, "examined": min(len(images), limit),
+                if person_mode == "and":
+                    # All unconfirmed requested people must match; the weakest
+                    # required positive reference determines the group rank.
+                    required = [tentative[p] for p in selected - confirmed]
+                    similarity = min(s.similarity for s in required)
+                    tier = "strong" if all(s.tier == "strong" for s in required) else "tentative"
+                else:
+                    best = max(tentative.values(), key=lambda s: (s.similarity, s.tier == "strong"))
+                    similarity, tier = best.similarity, best.tier
+                matches[image_id] = {"face_similarity": similarity, "face_match_tier": tier}
+        return {"ids": possible, "matches": matches, "examined": min(len(images), limit),
                 "next_after": images[limit - 1]["image_id"] if len(images) > limit else None}
+
+    def ranked_possible_search_ids(self, person_ids: list[str], *, person_mode: str) -> dict:
+        """Globally rank eligible local suggestions, within an explicit work ceiling.
+
+        Only existing conservative suggest() results participate. No model
+        inference, identity assignment, percentage probability or relaxed gate.
+        A bounded scan determines all scores before any ranked result page.
+        """
+        self._check_model()
+        selected = set(person_ids)
+        if not selected or len(selected) > 50 or not selected <= {p[0] for p in self.people()}:
+            raise ValueError("Ungültiger Personenfilter")
+        c = self.repo.db.conn()
+        current = """FROM face_detections d JOIN face_scans s ON s.image_id=d.image_id
+            JOIN images i ON i.id=s.image_id WHERE i.status='available'
+            AND i.sha256=s.image_sha AND s.model_hash=?"""
+        candidates = c.execute("SELECT COUNT(*) " + current + " AND d.state='unreviewed' AND d.quality>=?",
+                               (self.model_hash, _MIN_SUGGESTION_QUALITY)).fetchone()[0]
+        references = c.execute("SELECT COUNT(*) " + current + " AND d.state='assigned' AND d.quality>=?",
+                               (self.model_hash, _REFERENCE_QUALITY)).fetchone()[0]
+        # Never silently return an incomplete list as a global ranking.
+        if not references or not candidates:
+            return {"status": "ok", "message": None, "ids": set(), "matches": {}, "examined": 0}
+        if candidates > _MAX_RANKED_SEARCH_FACES or candidates * references > _MAX_RANKED_SEARCH_COMPARISONS:
+            return {"status": "limit", "message": "Die vollständige Sortierung nach Gesichtsähnlichkeit überschreitet das lokale Rechenlimit. Bitte weitere mögliche Gesichter unter Personen prüfen.",
+                    "ids": set(), "matches": {}, "examined": 0}
+        matches = {}; examined = 0; after = 0
+        while True:
+            page = self.possible_search_ids(person_ids, person_mode=person_mode, after=after, limit=50)
+            matches.update(page["matches"]); examined += page["examined"]
+            if page["next_after"] is None:
+                break
+            after = page["next_after"]
+        return {"status": "ok", "message": None, "ids": set(matches), "matches": matches, "examined": examined}
 
     def name_unnamed_face(self, face_id: str, name: str) -> str:
         """Explicitly name exactly one current unassigned face, atomically."""

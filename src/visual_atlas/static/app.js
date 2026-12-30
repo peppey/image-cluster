@@ -1080,8 +1080,8 @@ views.images = async (el, searchView = false) => {
     <p class="muted search-status" id="count" role="status" aria-live="polite"></p>
     <div class="search-result-columns"><div class="search-confirmed-results"><div id="confirmed-heading" hidden><h2>Bestätigte Fotos</h2></div>
     <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div></div>
-    ${searchView && faces.enabled && canManageFaces() ? `<section class="panel" id="possible-results" hidden>
-      <h2>Mögliche weitere Fotos (unbestätigt)</h2><p class="small muted">Ähnlichkeitsvorschläge, keine festgestellten Identitäten. Bitte jedes Foto selbst prüfen. Ergebnisse werden abschnittsweise lokal gesucht und sortiert.</p>
+    ${searchView && faces.enabled && canManageFaces() ? `<section class="panel" id="possible-results" data-ranked="true" hidden>
+      <h2>Wahrscheinliche und mögliche weitere Fotos</h2><p class="small muted">Nach Ähnlichkeit zum passendsten bestätigten Beispielfoto sortiert. „Wahrscheinlich“ bedeutet starke Ähnlichkeit, aber keine bestätigte Identität. Die Zuordnung wird erst nach deiner Bestätigung übernommen.</p>
       <div class="grid" id="possible-grid"></div><p class="small muted" id="possible-status" role="status"></p>
       <button class="secondary" id="possible-more" hidden>Weitere Fotos prüfen</button>
       <button class="secondary" id="possible-stop" hidden>Suche stoppen</button></section>` : ""}</div>`;
@@ -1118,17 +1118,17 @@ views.images = async (el, searchView = false) => {
       try {
         do {
           if (!valid()) return;
-          params.set("after", possibleAfter); params.set("limit", "50"); params.delete("offset");
+          params.set("after", possibleAfter); params.set("limit", "50"); params.set("ranked", "true"); params.delete("offset");
           const page = await api("/faces/possible-search?" + params);
           if (!valid()) return;
           if (page.status !== "ok") { possibleStatus.textContent = "Mögliche Fotos nicht verfügbar. " + (page.message || ""); return; }
           if (page.next_after != null && page.next_after <= possibleAfter) throw new Error("Seitensuche nicht verfügbar");
           const base = possibleItems.length; possibleItems.push(...page.items); found += page.items.length;
-          possibleExamined += page.examined; possibleAfter = page.next_after;
+          possibleExamined = page.examined; possibleAfter = page.next_after;
           possibleGrid.insertAdjacentHTML("beforeend", page.items.map((image, n) => `<button class="tile" data-possible-index="${base + n}">
             <div class="thumb"><img loading="lazy" alt="" src="/api/images/${encodeURIComponent(image.id)}/thumbnail"></div>
-            <div class="meta"><span class="small muted">Unbestätigter Vorschlag</span><div class="name">${esc(image.filename)}</div></div></button>`).join(""));
-          possibleStatus.textContent = `${possibleItems.length} mögliche Fotos · ${possibleExamined} Kandidaten geprüft${possibleAfter != null && found < 5 ? " · Suche läuft …" : possibleAfter != null ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
+            <div class="meta"><span class="badge ${image.face_match_tier === "strong" ? "" : "warn"}">${image.face_match_tier === "strong" ? "Wahrscheinlicher Treffer" : "Möglicher Treffer"}</span><div class="name">${esc(image.filename)}</div></div></button>`).join(""));
+          possibleStatus.textContent = `${possibleItems.length} unbestätigte Fotos · ${possibleExamined} Kandidaten geprüft${possibleAfter != null && found < 5 ? " · Suche läuft …" : possibleAfter != null ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
         } while (valid() && possibleAfter != null && found < 5);
       } catch { if (valid()) possibleStatus.textContent = "Mögliche Fotos konnten nicht geladen werden. Bitte erneut versuchen."; }
       finally { if (valid()) { possibleStop.hidden = true; possibleMore.hidden = possibleAfter == null; possibleMore.disabled = false; } }
