@@ -12,6 +12,7 @@ import pytest
 from PIL import Image
 
 from visual_atlas.db import Database, Repository
+from visual_atlas.errors import FaceImageError
 from visual_atlas.faces import (Detection, FaceStore, YuNetSFace, import_face_model,
                                 register_face_model)
 
@@ -417,3 +418,26 @@ def test_yunet_uses_local_weights_and_hashes_configuration(tmp_path, monkeypatch
     replacement.unlink()
     with pytest.raises(FileNotFoundError):
         YuNetSFace(yunet, replacement)
+
+@pytest.mark.parametrize("reason", ["unavailable", "changed", "too_large", "invalid_image"])
+def test_image_file_error_is_classified_without_committing_scan(setup, monkeypatch, reason):
+    repo, store, backend, add_image, _ = setup
+    image_id = add_image("fixture.png")
+    path = Path(repo.get_image(image_id)["path"])
+    if reason == "unavailable":
+        path.unlink()
+    elif reason == "changed":
+        path.write_bytes(b"changed")
+    elif reason == "too_large":
+        monkeypatch.setattr("visual_atlas.faces._MAX_PIXELS", 4)
+    elif reason == "invalid_image":
+        data = b"invalid synthetic image"
+        path.write_bytes(data)
+        with repo.db.tx() as c:
+            c.execute("UPDATE images SET sha256=? WHERE id=?", (hashlib.sha256(data).hexdigest(), image_id))
+    with pytest.raises(FaceImageError) as exc:
+        store.index_image(image_id)
+    assert exc.value.reason == reason
+    assert str(path) not in str(exc.value)
+    assert repo.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 0
+    assert backend.calls == 0

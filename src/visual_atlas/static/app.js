@@ -133,6 +133,43 @@ const LAST_SYNC_STATES = {
   failed: "Fehlgeschlagen",
   interrupted: "Unterbrochen",
 };
+const FACE_IMAGE_ERRORS = {
+  unavailable: "Bild nicht mehr verfügbar",
+  unreadable: "Bilddatei konnte nicht gelesen werden",
+  changed: "Bildinhalt hat sich seit der Erfassung geändert",
+  too_large: "Bild überschreitet die Größenbegrenzung",
+  invalid_image: "Bildformat beschädigt oder nicht lesbar",
+};
+const FACE_STOP_REASONS = {
+  configuration: "Bitte die lokalen Modelle, Einstellungen und Dateizugriffsrechte prüfen.",
+  disabled: "Die Gesichtserkennung ist ausgeschaltet.",
+  database: "Der lokale Index konnte nicht gelesen oder gespeichert werden.",
+  analysis: "Die lokale Analyse konnte nicht sicher fortgesetzt werden. Bitte Modell und Einstellungen prüfen.",
+};
+function faceProgressHtml(faces) {
+  if (!faces) return "";
+  const title = { running: "Gesichter werden indexiert", completed: "Gesichtsindexierung abgeschlossen",
+    partial: "Gesichtsindexierung mit Bildfehlern abgeschlossen", cancelled: "Gesichtsindexierung abgebrochen",
+    failed: "Gesichtsindexierung nicht abgeschlossen" }[faces.status] || "Gesichtsindexierung";
+  const errors = Object.entries(faces.errors || {});
+  return `<section class="face-progress"><p><b>${esc(title)}</b></p>
+    <div class="stats">
+      <div><b>${esc(faces.indexed)}</b><span>Bilder indexiert</span></div>
+      <div><b>${esc(faces.already_current)}</b><span>bereits aktuell</span></div>
+      <div><b class="${faces.failed ? "err" : ""}">${esc(faces.failed)}</b><span>Bildfehler</span></div>
+      <div><b>${esc(faces.retryable)}</b><span>erneut versuchen</span></div>
+    </div>
+    ${faces.total === 0 ? '<p class="small muted">Keine neuen Bilder zu indexieren.</p>' : ''}
+    ${errors.length ? `<ul class="small">${errors.map(([reason, count]) => `<li>${esc(FACE_IMAGE_ERRORS[reason] || "Bilddatei konnte nicht verarbeitet werden")}: ${esc(count)}</li>`).join("")}</ul>` : ""}
+    ${faces.retryable ? '<p class="small muted">Fehlgeschlagene Bilder werden beim nächsten Aktualisieren erneut geprüft, sofern sie verfügbar sind.</p>' : ""}
+    ${faces.reason ? `<p class="err small">${esc(FACE_STOP_REASONS[faces.reason] || "Die Gesichtsindexierung konnte nicht sicher fortgesetzt werden.")}</p>` : ""}
+  </section>`;
+}
+function lastSyncLabel(run) {
+  if (!run) return "";
+  if (run.state === "completed" && run.stats?.faces?.status === "partial") return "Abgeschlossen mit Gesichtsbildfehlern";
+  return LAST_SYNC_STATES[run.state] || run.state;
+}
 function progressHtml(j) {
   if (!j || j.state === "idle") return "";
   const s = j.stats, phase = PHASES[j.phase] || "Schrittfortschritt";
@@ -140,15 +177,17 @@ function progressHtml(j) {
   const done = knownTotal ? Math.max(0, Math.min(j.done, j.total)) : 0;
   const sourceDone = Math.max(0, Math.min(j.sources_completed, j.source_total));
   const currentSource = j.running && ["scanning", "importing"].includes(j.phase) && j.source_index > 0;
-  const stateTxt = { running: PHASES[j.phase] || "Läuft", cancelling: "Wird abgebrochen …", completed: "Abgeschlossen", cancelled: "Abgebrochen", failed: "Fehlgeschlagen" }[j.state];
+  const stateTxt = j.state === "completed" && s.faces?.status === "partial" ? "Abgeschlossen mit Bildfehlern" :
+    { running: PHASES[j.phase] || "Läuft", cancelling: "Wird abgebrochen …", completed: "Abgeschlossen", cancelled: "Abgebrochen", failed: "Fehlgeschlagen" }[j.state];
   return `<div class="panel"><div class="row"><b class="grow">${esc(stateTxt)}</b>
     ${j.running ? `<button class="secondary" data-act="cancel" ${j.state === "cancelling" ? "disabled" : ""}>Abbrechen</button>` : ""}</div>
     ${j.source_total > 1 ? `<div class="small muted">Quellen abgearbeitet: ${sourceDone}/${j.source_total}</div>
     <progress class="progress" style="width:100%" aria-label="Quellen abgearbeitet" value="${sourceDone}" max="${j.source_total}"></progress>
     ${currentSource ? `<div class="small muted">Aktuelle Quelle: ${j.source_index}/${j.source_total}</div>` : ""}` :
     j.source_total === 1 ? `<div class="small muted">Eine Quelle ausgewählt</div>` : ""}
-    <div class="small muted">${esc(phase)}${knownTotal ? `: ${done}/${j.total}${["importing", "embedding", "faces"].includes(j.phase) ? " Bilder" : ""}` : ": Gesamtzahl nicht angegeben"}</div>
+    <div class="small muted">${esc(phase)}${knownTotal ? `: ${done}/${j.total}${["importing", "embedding", "faces"].includes(j.phase) ? " Bilder" : ""}` : j.phase === "faces" && s.faces?.total === 0 ? ": keine neuen Bilder" : ": Gesamtzahl nicht angegeben"}</div>
     ${knownTotal || j.running ? `<progress class="progress" style="width:100%" aria-label="${esc(phase)}" ${knownTotal ? `value="${done}" max="${j.total}"` : ""}></progress>` : ""}
+    ${faceProgressHtml(s.faces)}
     <details class="sync-details"><summary>Weitere Details</summary>
     <div class="small muted">${esc(j.message)}</div>
     <div class="stats">
@@ -334,13 +373,14 @@ views.dashboard = async (el) => {
       </section>`}
       ${sessionInfo.admin ? `<div class="row" style="margin:22px 0"><button id="sync" ${c.sources ? "" : "disabled"}>Fotos aktualisieren</button>
         ${c.sources ? "" : `<span class="muted">Füge zuerst einen <a href="#sources">Bilderordner</a> hinzu.</span>`}</div>` : ""}
-      <div id="prog">${progressHtml(d.sync)}</div>
+      <div id="prog">${progressHtml(d.sync)}
+        ${sessionInfo.local && d.sync.state === "idle" && lr?.stats?.faces ? `<div class="panel">${faceProgressHtml(lr.stats.faces)}</div>` : ""}</div>
       <details class="technical-details">
         <summary>Technische Informationen zur Suche</summary>
         <p><b>Embeddings*:</b> ${esc(embStatus)} · ${cur ? cur.embedding_count + " Bilder · " : ""}${esc(dashboardModelLabel(m))}</p>
         <p class="small muted">*Embeddings sind komprimierte numerische Darstellungen von Bildern und Texten, mit denen die KI Ähnlichkeiten erkennen kann.</p>
         ${m.semantic ? "" : `<p class="small muted">Es wird der einfache Farb-Fallback genutzt. Für die semantische Suche siehe README (<code>pip install 'visual-atlas[clip]'</code>).</p>`}
-        <p class="small muted">Letzte Synchronisation: ${esc(lr ? `${fmtTime(lr.finished_at || lr.started_at)} · ${LAST_SYNC_STATES[lr.state] || lr.state}` : "noch nie")}</p>
+        <p class="small muted">Letzte Synchronisation: ${esc(lr ? `${fmtTime(lr.finished_at || lr.started_at)} · ${lastSyncLabel(lr)}` : "noch nie")}</p>
       </details>`;
     bindSyncControls($("#prog"));
     el.onclick = e => {
