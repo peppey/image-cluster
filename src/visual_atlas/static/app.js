@@ -1018,7 +1018,7 @@ views.clusters = async (el) => {
         const color = palette[index % palette.length];
         const representative = !filter.year && theme.children.find(child => child.representative)?.representative;
         return `<g class="cluster-theme" data-theme-group="${esc(theme.id)}">
-          <g data-theme="${esc(theme.id)}" role="button" tabindex="0"
+          <g data-theme="${esc(theme.id)}" role="button" tabindex="0" aria-expanded="false"
             aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
             <title>${esc(theme.name)} · ${theme.cluster_count} Untercluster · ${theme.count} Bilder</title>
             <circle class="cluster-theme-background" cx="${x}" cy="${y}" r="${radius}" fill="${color}" fill-opacity=".16" stroke="${color}" stroke-width=".1"/>
@@ -1035,8 +1035,9 @@ views.clusters = async (el) => {
           return `<circle class="cluster-point" cx="${outlierX + Math.cos(angle) * distance}" cy="${outlierY + Math.sin(angle) * distance}" r=".065"/>`;
         }).join("")}</g>` : "");
     const groupFor = id => [...svg.querySelectorAll("[data-theme-group]")].find(group => group.dataset.themeGroup === id);
-    const setBox = next => {
+    const setBox = (next, loadCovers = true) => {
       box = next; svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
+      if (!loadCovers) return;
       const rect = svg.getBoundingClientRect();
       svg.querySelectorAll("[data-theme-group]").forEach(group => {
         const item = layoutById.get(group.dataset.themeGroup), image = group.querySelector(".cluster-theme-cover");
@@ -1046,7 +1047,30 @@ views.clusters = async (el) => {
           image.setAttribute("href", image.dataset.src);
       });
     };
+    const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? true;
+    const canAnimate = () => !reduceMotion() && typeof window.requestAnimationFrame === "function";
+    let cameraGeneration = 0;
+    const cancelCamera = () => { cameraGeneration++; };
+    const animateBox = (next, duration = 360) => {
+      const ticket = ++cameraGeneration, from = { ...box };
+      if (!canAnimate()) { setBox(next); return; }
+      let started;
+      const frame = now => {
+        if (!isActive() || requestId !== mapRequest || ticket !== cameraGeneration) return;
+        if (reduceMotion()) { setBox(next); return; }
+        started ??= now;
+        const t = Math.min(1, (now - started) / duration);
+        const eased = t * t * (3 - 2 * t);
+        const tween = Object.fromEntries(Object.keys(from).map(key =>
+          [key, from[key] + (next[key] - from[key]) * eased]));
+        // Do not repeatedly scan hundreds of thumbnail elements during a tween.
+        setBox(t < 1 ? tween : next, t >= 1);
+        if (t < 1) window.requestAnimationFrame(frame);
+      };
+      window.requestAnimationFrame(frame);
+    };
     const zoomAt = (factor, px = .5, py = .5) => {
+      cancelCamera();
       const w = box.w * factor, h = box.h * factor;
       if (w < .6 || h < .6 || w > home.w * 4 || h > home.h * 4) return;
       setBox({ x: box.x + box.w * px * (1 - factor), y: box.y + box.h * py * (1 - factor), w, h });
@@ -1063,15 +1087,58 @@ views.clusters = async (el) => {
       prev.hidden = !selectedMeta || pageOffset === 0;
       next.hidden = !selectedMeta || nextOffset === null;
     };
+    let collapsingGroup = null, collapseTimer = null;
+    const resetGroup = group => {
+      if (!group) return;
+      const leaves = group.querySelector(".cluster-leaves");
+      leaves.innerHTML = "";
+      leaves.removeAttribute?.("aria-hidden");
+      group.classList.remove("expanded", "collapsing");
+      group.querySelector("[data-theme]")?.setAttribute("aria-expanded", "false");
+    };
+    const finishCollapse = () => {
+      if (collapseTimer !== null) clearTimeout(collapseTimer);
+      collapseTimer = null;
+      resetGroup(collapsingGroup);
+      collapsingGroup = null;
+    };
     const clearTheme = () => {
       themeRequest++;
-      if (selectedMeta) {
-        const group = groupFor(selectedMeta.id);
-        if (group) { group.querySelector(".cluster-leaves").innerHTML = ""; group.classList.remove("expanded"); }
-      }
+      finishCollapse();
+      if (selectedMeta) resetGroup(groupFor(selectedMeta.id));
       selectedMeta = null; pageOffset = 0; nextOffset = null;
     };
-    const showAll = () => { clearMembers(); clearTheme(); updatePageControls(); setBox({ ...home }); };
+    const showAll = () => {
+      clearMembers();
+      finishCollapse();
+      const group = selectedMeta && groupFor(selectedMeta.id);
+      const leaves = group?.querySelector(".cluster-leaves");
+      if (canAnimate() && leaves?.innerHTML) {
+        themeRequest++;
+        selectedMeta = null; pageOffset = 0; nextOffset = null;
+        collapsingGroup = group;
+        // The retiring children are visible only for the reverse transition,
+        // never as interactive or keyboard-accessible controls.
+        leaves.setAttribute?.("aria-hidden", "true");
+        leaves.querySelectorAll?.("[data-cluster]").forEach(node => {
+          node.setAttribute("tabindex", "-1");
+          // If the user goes back during the opening animation, start the
+          // reverse from the current visual state, not the finished endpoint.
+          const visual = window.getComputedStyle?.(node);
+          if (visual && node.style) {
+            node.style.setProperty("--leaf-exit-transform", visual.transform);
+            node.style.setProperty("--leaf-exit-opacity", visual.opacity);
+          }
+        });
+        group.querySelector("[data-theme]")?.setAttribute("aria-expanded", "false");
+        group.classList.remove("expanded");
+        group.classList.add("collapsing");
+        collapseTimer = setTimeout(finishCollapse, 320);
+      } else {
+        clearTheme();
+      }
+      updatePageControls(); animateBox({ ...home });
+    };
     const loadThemePage = async (offset, keyboard = false) => {
       const theme = selectedMeta, year = filter.year, request = ++themeRequest;
       clearMembers(); pageOffset = offset; nextOffset = null; updatePageControls("Untercluster werden geladen …");
@@ -1101,6 +1168,7 @@ views.clusters = async (el) => {
           const image = child.representatives?.[0];
           const dots = projectedDots(child, x, y, r, color);
           return `<g class="cluster-leaf" tabindex="0" role="button" data-cluster="${esc(child.id)}"
+            style="--leaf-origin-x:${x}px;--leaf-origin-y:${y}px;--leaf-shift-x:${item.x - x}px;--leaf-shift-y:${item.y - y}px"
             aria-label="${esc(child.name)}, ${child.count} Bilder"><title>${esc(child.name)} · ${child.count} Bilder</title>
             <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" fill-opacity=".20" stroke="${color}" stroke-width="${r * .05}"/>
             ${dots}
@@ -1108,6 +1176,8 @@ views.clusters = async (el) => {
             <text class="cluster-svg-label" x="${x}" y="${y + r * .48}" style="font-size:${r * .25}px">${esc(shorten(child.name, 12))}</text>
             <text class="cluster-svg-label" x="${x}" y="${y + r * .78}" style="font-size:${r * .23}px">${child.count} Bilder</text></g>`;
         }).join("");
+        group.classList.add("expanded");
+        group.querySelector("[data-theme]")?.setAttribute("aria-expanded", "true");
         updatePageControls(count ? `Untercluster ${offset + 1}–${offset + count} von ${result.cluster_total}` : "Keine Untercluster");
         if (keyboard) group.querySelector("[data-cluster]")?.focus();
       } catch (error) {
@@ -1120,8 +1190,7 @@ views.clusters = async (el) => {
       const item = layoutById.get(id);
       if (!item) return;
       clearMembers(); clearTheme(); selectedMeta = item.theme;
-      groupFor(id).classList.add("expanded");
-      setBox({ x: item.x - radius - .5, y: item.y - radius - .5, w: 11, h: 11 });
+      animateBox({ x: item.x - radius - .5, y: item.y - radius - .5, w: 11, h: 11 });
       loadThemePage(0, keyboard);
     };
     setBox(box); updatePageControls();
@@ -1139,6 +1208,7 @@ views.clusters = async (el) => {
     let gesture = null, dragged = false, suppressClick = false;
     const pointerDistance = values => Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y);
     svg.onpointerdown = e => {
+      cancelCamera();
       const captureTarget = e.target.closest("[data-cluster], [data-theme]") || svg;
       captureTarget.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1242,7 +1312,11 @@ views.clusters = async (el) => {
     });
     const activate = async (target, keyboard = false) => {
       const leaf = target.closest("[data-cluster]");
-      if (leaf) { await selectCluster(leaf.dataset.cluster, leaf, keyboard); return; }
+      if (leaf) {
+        if (selectedMeta?.children.some(child => child.id === leaf.dataset.cluster))
+          await selectCluster(leaf.dataset.cluster, leaf, keyboard);
+        return;
+      }
       const theme = target.closest("[data-theme]");
       if (theme) showTheme(theme.dataset.theme, keyboard);
     };
