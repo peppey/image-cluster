@@ -1076,13 +1076,25 @@ async function inspectFaces(image) {
     }
   }
 }
+function canRevealLocation() {
+  return sessionInfo.local === true && sessionInfo.admin === true && sessionInfo.reveal_location === true;
+}
 function showLb() {
   hideFaceInspector();
   const it = lb.items[lb.i]; if (!it) return;
   $("#lb-img").src = `/api/images/${encodeURIComponent(it.id)}/preview`;
   $("#lb-img").alt = it.filename || "";
   $("#lb-info").innerHTML = `${esc(it.filename)} · ${esc(fmtDate(it.creation_at || it.taken_at))} · ${esc(it.width)}×${esc(it.height)} ${esc(it.format || "")}<br><span class="small muted">${esc(it.path)}</span>
+    ${canRevealLocation() ? `<br><button type="button" class="secondary" id="lb-reveal-location">Speicherort öffnen</button>` : ""}
     ${canManageFaces() ? `<br><button class="secondary" id="lb-face-open">Gesichter prüfen / korrigieren</button>` : ""}`;
+  const revealOpen = $("#lb-reveal-location");
+  if (revealOpen && canRevealLocation()) revealOpen.onclick = guard(async () => {
+    revealOpen.disabled = true;
+    try {
+      await api(`/images/${encodeURIComponent(it.id)}/reveal-location`, { method: "POST" });
+      toast("Speicherort im Dateimanager geöffnet.");
+    } finally { revealOpen.disabled = false; }
+  });
   const faceOpen = $("#lb-face-open");
   if (faceOpen) faceOpen.onclick = () => inspectFaces(it);
 }

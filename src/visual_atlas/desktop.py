@@ -18,7 +18,7 @@ def _serve() -> tuple[object, str]:
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))  # freier Port, nur lokal
     port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(create_app(), log_config=None, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(create_app(enable_native_reveal=True), log_config=None, log_level="warning"))
     threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     for _ in range(100):
