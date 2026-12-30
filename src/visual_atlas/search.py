@@ -51,7 +51,7 @@ def search_images(
     person_ids: Sequence[str], person_names: Sequence[str],
     person_adapter: PersonAdapter | None, model_id: str,
     embedder: ImageEmbedder | None, local: bool, person_mode: str = "and",
-    use_mtime_fallback: bool = True,
+    use_mtime_fallback: bool = True, candidate_ids: set[int] | None = None,
 ) -> dict:
     """Durchsuche ausschließlich verfügbare Bilder; nie Bilder neu einbetten."""
     selected = list(dict.fromkeys(person_ids))
@@ -89,6 +89,11 @@ def search_images(
     else:
         allowed = None
 
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return _empty("ok", "")
+        allowed = set(candidate_ids) if allowed is None else allowed & candidate_ids
+
     text = q.strip()
     semantic = mode == "semantic" and bool(text)
     model = None
@@ -120,6 +125,9 @@ def search_images(
 
     where = ["i.status='available'"]
     args: list[object] = []
+    if candidate_ids is not None:
+        where.append("i.id IN (" + ",".join("?" for _ in candidate_ids) + ")")
+        args.extend(sorted(candidate_ids))
     if year is not None:
         where.append("i.taken_year=?")
         args.append(year)

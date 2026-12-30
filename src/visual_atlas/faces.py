@@ -1362,6 +1362,40 @@ class FaceStore:
         return {"items": items, "examined": min(len(rows), limit),
                 "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
 
+    def possible_search_ids(self, person_ids: list[str], *, person_mode: str,
+                            after: int = 0, limit: int = 50) -> dict:
+        """One bounded window of images with unreviewed faces; suggestions never assign."""
+        self._check_model()
+        selected = set(person_ids)
+        if not selected or len(selected) > 50 or not 1 <= limit <= 50 or after < 0:
+            raise ValueError("Ungültiger Personenfilter")
+        c = self.repo.db.conn()
+        if not selected <= {p[0] for p in self.people()}:
+            raise ValueError("Person nicht gefunden")
+        images = c.execute("""SELECT DISTINCT d.image_id FROM face_detections d
+            JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
+            WHERE d.image_id>? AND d.state='unreviewed' AND d.quality>=0.8
+              AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
+            ORDER BY d.image_id LIMIT ?""", (after, self.model_hash, limit + 1)).fetchall()
+        possible = set()
+        for row in images[:limit]:
+            image_id = row["image_id"]
+            faces = self.faces_for_image(image_id)
+            confirmed = {f.person_id for f in faces if f.state == "assigned"} & selected
+            # Confirmed hits stay exclusively in the confirmed search results.
+            if (selected <= confirmed if person_mode == "and" else bool(confirmed)):
+                continue
+            tentative = set()
+            for f in faces:
+                if f.state == "unreviewed" and f.quality >= 0.8:
+                    suggestion = self.suggest(f.id)
+                    if suggestion and suggestion.person_id in selected:
+                        tentative.add(suggestion.person_id)
+            if tentative and (selected <= confirmed | tentative if person_mode == "and" else True):
+                possible.add(image_id)
+        return {"ids": possible, "examined": min(len(images), limit),
+                "next_after": images[limit - 1]["image_id"] if len(images) > limit else None}
+
     def decide_suggestion(self, face_id: str, person_id: str, *, accept: bool) -> None:
         """Explicit decision on a still-current suggestion; never overwrite another assignment."""
         with self.repo.db.tx() as c:
