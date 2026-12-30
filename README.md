@@ -10,8 +10,16 @@ Service Worker, keine externen Skripte/CDNs und kein Internet- oder Cloud-Backen
 
 ## Installation
 
-Voraussetzung: Python ≥ 3.10 (für den nativen Ordnerdialog `tkinter`, z. B. `apt install python3-tk`;
-ohne Dialog kann der Pfad manuell eingegeben werden).
+Für Quell-/pip-Installationen: Python ≥ 3.11. Python 3.10 hat laut
+[offiziellem CPython-Status](https://peps.python.org/pep-0619/#lifespan) am 1. Oktober 2026 das
+Support-Ende erreicht. Für den nativen Ordnerdialog wird `tkinter` benötigt, z. B.
+`apt install python3-tk`; ohne Dialog kann der Pfad manuell eingegeben werden. Vorgefertigte
+Installer bringen Python mit und benötigen keine separate Python-Installation.
+
+Für ein Upgrade aus einer Python-3.10-Umgebung Python 3.11+ installieren und eine neue virtuelle
+Umgebung anlegen; eine bestehende 3.10-Umgebung kann Fotoatlas nicht aktualisieren. Die lokalen
+App-Daten bleiben beim Wechsel der Umgebung erhalten. NAS-Speicherorte ändern die Python- oder
+Betriebssystemanforderungen des ausführenden Geräts nicht.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -20,6 +28,7 @@ pip install -e '.[clip]'         # + CLIP/SigLIP (torch + open_clip) für semant
 pip install -e '.[faces]'        # optional: lokale Gesichtserkennung mit OpenCV
 ```
 
+Die Basisinstallation fordert Pillow ≥13.0.0; das optionale `clip`-Extra fordert PyTorch ≥2.13.0.
 Nur CPU, spart Platz: vorab `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
 Für GPU (CUDA/Apple MPS) die passende torch-Variante installieren und in den Einstellungen „Gerät“ wählen
 (`auto` erkennt CUDA/MPS, sonst CPU).
@@ -242,6 +251,92 @@ synthetische semantische Cluster ab. Sie benötigen weder torch noch Netzwerk.
 Jahresfilter und Sortierung. `tests/test_face_integration.py` prüft „Strand mit Person Anna“ gegen bestätigte
 lokale Zuordnungen, AND/OR, unbekannte und mehrdeutige Namen, `no-store` sowie die LAN-Sperre. Die Tests
 verwenden keine echten CLIP-Gewichte oder privaten Bilder.
+
+### CI und Dependabot
+
+`CI` läuft bei Pull Requests und Pushes auf `main`: Die vollständige Suite läuft unter Linux
+mit Python 3.11–3.14 und unter macOS mit 3.12. Windows führt den synthetischen
+API-/UI-Smoke-Test aus; die Face-Integration setzt POSIX-Dateirechte voraus. Linux/macOS
+installieren das Face-Extra und prüfen die OpenCV-Buffer-Overloads mit synthetischen,
+absichtlich ungültigen ONNX-Bytes; echte Modelle werden nicht benötigt. Node prüft die
+JavaScript-Syntax und führt die bestehenden UI-Tests aus. Es gibt keinen konfigurierten Linter
+oder Type-Checker. Es werden weder Modelle noch private Bilder, NAS oder Secrets benötigt.
+Ein Release-Build findet hier nicht statt.
+
+Die Testjobs installieren `.[dev,faces]` auf Linux/Python 3.11–3.14 und macOS/Python 3.12;
+Windows führt den API-/UI-Smoke-Test aus. Der fail-closed Dependency-Audit installiert und
+prüft alle Extras (`dev,faces,clip,build,desktop`) unter Linux/Python 3.11–3.14 sowie
+macOS- und Windows/Python 3.12. Plattformmarker schließen das Desktop-Extra auf Linux aus.
+Für offizielle PyTorch-CPU-Wheels wird das lokale `+cpu`-Build-Suffix nur für den
+Advisory-Abgleich auf die zugrunde liegende PyTorch-Version normalisiert; `pip-audit --strict`
+schlägt bei übersprungenen Abhängigkeiten fehl. Der Audit installiert den Projekt-Build ohne
+isolierte Build-Umgebung und erfasst auch `pip` und `setuptools` mit `pip freeze --all`;
+die Paketnamen werden mit `pip list` abgeglichen. Temporäre Build-Umgebungen anderer
+Abhängigkeiten sind damit nicht erfasst. Mangels Lockfile sind Versionen und transitive
+Abhängigkeiten nicht reproduzierbar festgeschrieben.
+Dies ersetzt keine Änderungskontrolle durch GitHub Dependency Review. Der Secret-Scan prüft
+getrackte Dateien ohne Fundinhalte auszugeben; drei ausdrücklich synthetische Testpasswörter
+sind exakt ausgenommen. CodeQL analysiert Python und JavaScript; SARIF bleibt wegen
+`contents: read` lokal im Job, Ergebnisse werden nicht in GitHub Code Scanning hochgeladen.
+Der Check lässt jeden neuen/unbekannten Fund fehlschlagen. Zwei bestehende `py/path-injection`-
+Meldungen in `src/visual_atlas/app.py:25,303` sind präzise nach Query, Datei und Zeile
+ausgenommen: Die Pfade sind lokale Verwaltungswerte, werden validiert und die Endpunkte sind
+nicht über LAN erreichbar. Bei Änderungen an diesen Stellen die Ausnahme erneut prüfen und
+entfernen, sobald nicht mehr benötigt. Andere CodeQL-Funde müssen untersucht werden.
+
+CodeQL benötigt auf privaten Repositories die entsprechende GitHub-Code-Security-Lizenz;
+Runner-Minuten, Plattformverfügbarkeit und Dependabot-/Security-Funktionen hängen vom
+GitHub-Plan und den Repository-Einstellungen ab. Fehlende Berechtigung, Netzwerk oder
+Audit-Dienst führen zum Fehler, nicht zum Überspringen. Dependabot prüft wöchentlich `pip`
+und GitHub Actions; Minor-/Patch-Updates sind gruppiert, Major-Updates bleiben einzeln.
+Es gibt keinen Auto-Merge. `release.yml` bleibt unabhängig und unverändert.
+
+**Vorschlag für Branch Protection/Rulesets** (durch den Repository-Eigentümer, nicht automatisch):
+Für `main` Pull Requests und die beiden Statuschecks **`Quality Gate - Tests`** und
+**`Quality Gate - Security`** als erforderlich konfigurieren; optional aktuelle Branches und
+Review-Freigaben verlangen. Zuerst erfolgreiche Läufe und die Verfügbarkeit der Security-Dienste
+prüfen, da sonst auch Plan-/Berechtigungsprobleme das Mergen blockieren. Check-Namen allein
+schützen ihre Workflow-Definition nicht: Änderungen an `.github/workflows/**` und der
+Security-Konfiguration durch vertrauenswürdige Code-Owner-Reviews und passende Rulesets
+absichern; Umgehungsrechte entsprechend einschränken. Für bestehende
+Release-Sicherheitsrisiken und optionale Abhängigkeiten ist eine separate Prüfung nötig.
+
+#### Bekannter Dependency-Audit-Befund: Pillow
+
+Fotoatlas unterstützt Python ab 3.11, da Python 3.10 laut offiziellem CPython-Status am
+1. Oktober 2026 das Support-Ende erreicht hat. Pillow 13.0.0 verlangt ebenfalls Python ≥3.11.
+Die direkte Abhängigkeit verlangt nun `pillow>=13.0.0`; dadurch fallen die 42 zuvor
+Python-3.10-spezifischen Pillow-Fundstellen weg. Die weiterhin offene CVE-2026-137940 /
+GHSA-rr9w-vmjp-9cg9 betrifft laut Advisory dennoch **alle Pillow-Versionen bis einschließlich
+13.0.0**. Am 26.12.2026 listen PyPI und GitHub 13.0.0 als neueste stabile Version; das
+Advisory hat keine gepatchte Release-Version. Der Fehlerfix ist zwar im Pillow-Upstream in
+Commit `f1d7ae1` (PR #10641) enthalten, aber noch nicht als stabile Version veröffentlicht.
+Es wird weder eine Advisory-Ausnahme hinzugefügt noch ein ungeprüfter Git-Snapshot verwendet;
+der Security-Gate bleibt deshalb für diesen bekannten Befund rot.
+
+Im Remote-Lauf `51971834858` installierte der PyTorch-CPU-Index für `torch` zunächst
+`setuptools 78.1.0`, das mehrere Advisories einschließlich GHSA-xmj3-9gf7-h52w betrifft.
+Der Projekt-Build sowie die Extras `clip` und `build` verlangen nun `setuptools>=84.1.0`;
+im Audit wird es vor PyTorch aus PyPI installiert. Der bestehende Release-Workflow installiert
+das `build`-Extra, löst seine Pakete aber separat und ohne Security-Gate auf; eine Prüfung des
+tatsächlichen Release-Umfelds bleibt erforderlich.
+
+Das `clip`-Extra verlangt PyTorch ≥2.13.0, die veröffentlichte Korrektur für GHSA-rrmf-rvhw-rf47
+(torch.jit.script-Speicherkorruption bis einschließlich 2.12.1). `pip-audit` meldet außerdem
+PYSEC-2026-139 / CVE-2026-4538 für torch 2.10.0; bei 2.13.0 und 2.16.0 meldet es keine
+PyTorch-Advisories. Fotoatlas ruft `torch.jit.script` selbst nicht auf; die Mindestversion
+verhindert dennoch die Installation der bekannten betroffenen Releases. CPU-Wheels werden auf
+Linux und Windows vom offiziellen PyTorch-CPU-Index installiert; macOS verwendet die reguläre
+PyPI-Ausgabe.
+
+Die konkrete CVE benötigt eine `ImageMath`-Division oder -Modulooperation auf einem
+`I`-Bild mit dem Sonderfall `INT32_MIN / -1` beziehungsweise `% -1`. Fotoatlas verwendet
+Pillow zum Öffnen, Konvertieren und Verkleinern von Bildern, importiert oder verwendet aber
+`PIL.ImageMath` nirgends. Damit ist dieser konkrete Absturzpfad im aktuellen Anwendungscode
+nicht erreichbar; andere Pillow-Funktionen dekodieren weiterhin nicht vertrauenswürdige lokale
+Bilddateien und können unabhängig davon eigene Risiken haben. Der Audit bleibt fehlerschließend.
+Nach einem stabilen Pillow-Fix muss die Mindestversion aktualisiert und der Audit wiederholt
+werden; Pillow 13.0.0 darf nicht als CVE-gepatcht interpretiert werden.
 
 ### Semantische Suche lokal validieren
 
