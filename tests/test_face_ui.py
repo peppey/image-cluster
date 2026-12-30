@@ -94,15 +94,15 @@ assert(unnamedStackReviewHtml(globalFixture,0).includes("Weitere Fotos im Stapel
 assert(unnamedStackReviewHtml(globalFixture,0).includes('data-review-face="1"'));
 """)
 
-    def test_search_person_selector_single_label(self):
+    def test_main_search_has_no_person_filter_but_gallery_retains_it(self):
         self.run_js(r"""
 const people = [{id:"p",name:"A"}];
 const filter = {personIds:["p"],personMode:"and"};
-const html = personFilterHtml(people,filter,"image",true);
-assert(html.includes("Personen (optional)"));
-assert(!html.includes("Personen (Mehrfachauswahl)"));
-assert(!html.includes("über alle Cluster hinweg"));
-assert(html.includes("Bestätigte Fotos und unsichere Vorschläge werden getrennt angezeigt."));
+assert.equal(personFilterHtml(people,filter,"image",true),"");
+const html = personFilterHtml(people,filter,"image",false);
+assert(html.includes("Personen (Mehrfachauswahl)"));
+assert(html.includes("über alle Cluster hinweg"));
+assert(html.includes("Personenfilter löschen"));
 assert(html.includes('value="p" selected'));
 """)
 
