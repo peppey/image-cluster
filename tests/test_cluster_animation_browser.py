@@ -15,16 +15,19 @@ CHROME = (shutil.which("chromium") or shutil.which("google-chrome") or
 FIXTURE = r"""
 const leaf = (id,name,x,y,radius,count) => ({id,name,x,y,radius,count,
   representatives:[],map_points:[[x-radius*.2,y],[x+radius*.2,y]]});
-const children = [leaf("a","Wald",-2,1,.9,12),leaf("b","Wiesen",2,-1,.7,9)];
+// Deliberately reverse the old geometry-size ordering: the visible count,
+ // not an old unfiltered radius, must determine the resulting circle area.
+const children = [leaf("a","Wald",-2,1,.9,200),leaf("b","Wiesen",2,-1,2.0,5)];
 const other = [leaf("c","Berge",0,0,.7,5)];
 const themes = [
-  {id:"nature",name:"Natur",count:21,cluster_count:2,children,layout_x:-5,layout_y:-6,layout_index:0},
+  {id:"nature",name:"Natur",count:205,cluster_count:2,children,layout_x:-5,layout_y:-6,layout_index:0},
   {id:"mountains",name:"Berge",count:5,cluster_count:1,children:other,layout_x:8,layout_y:6,layout_index:1}
 ];
 const overview = {semantic:true,metaclusters:themes,outliers:[],outlier_count:0,
-  core_count:26,assigned_count:0,cluster_total:3};
+  core_count:210,assigned_count:0,cluster_total:3};
 window.fetch = async path => ({ok:true,json:async()=>path==="/api/years"?
-  {years:[{year:2020,count:26}],unknown:0} : path.includes("metacluster_id")?
+  {years:[{year:2020,count:26}],unknown:0} : path.includes("/images?")?
+  {items:[{id:1,filename:"fixture.jpg"}],total:1} : path.includes("metacluster_id")?
   {clusters:path.includes("nature")?children:other,cluster_total:path.includes("nature")?2:1,next_offset:null}
   :overview});
 const check = (condition,message) => {if(!condition) throw Error(message);};
@@ -48,11 +51,21 @@ const animation = (node,name) => {
   const group=svg.querySelector('[data-theme-group="nature"]');
   const parent=group.querySelector("[data-theme]");
   const parentCircle=group.querySelector(".cluster-theme-background");
+  const otherCircle=svg.querySelector('[data-theme-group="mountains"] .cluster-theme-background');
+  check(Number(parentCircle.getAttribute("r")) > 2 * Number(otherCircle.getAttribute("r")),
+    "larger main cluster has larger displayed radius");
   const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
   check(reduced===EXPECT_REDUCED,"unexpected reduced-motion setting");
   key(parent); await tick();
   const leaves=[...group.querySelectorAll("[data-cluster]")];
   check(leaves.length===2,"child count");
+  const leafCircles=leaves.map(l=>l.querySelector("circle"));
+  const r1=Number(leafCircles[0].getAttribute("r")),r2=Number(leafCircles[1].getAttribute("r"));
+  const xy=c=>[Number(c.getAttribute("cx")),Number(c.getAttribute("cy"))];
+  const axy=xy(leafCircles[0]),bxy=xy(leafCircles[1]);
+  check(r1>2*r2,"visible image count, not old radius, determines child size");
+  check(Math.hypot(axy[0]-bxy[0],axy[1]-bxy[1])>=r1+r2,"child circles do not overlap");
+
   check(leaves.every(l=>l.getAttribute("tabindex")==="0"),"children keyboard access");
   check(parent.getAttribute("aria-expanded")==="true","parent expanded");
   check(leaves[0].querySelector("circle").getAttribute("fill")!==leaves[1].querySelector("circle").getAttribute("fill"),"distinct colors");
@@ -76,8 +89,57 @@ const animation = (node,name) => {
       "subclusters separate at semantic endpoint");
     a.forEach(x=>x.finish());
   }
-  document.querySelector("#cluster-reset").click();
-  check(parent.getAttribute("aria-expanded")==="false","parent collapsed");
+  const screenPoint = circle => new DOMPoint(Number(circle.getAttribute("cx")),
+    Number(circle.getAttribute("cy"))).matrixTransform(circle.getScreenCTM());
+  const outside = () => {
+    const rect=svg.getBoundingClientRect();
+    return {x:rect.left+3,y:rect.top+3};
+  };
+  let clickCount = 0;
+  const clickAt = (point, detail=1) => {
+    clickCount++;
+    const target=document.elementFromPoint(point.x,point.y);
+    check(target && svg.contains(target),"synthetic pointer "+clickCount+" lies on the actual map: "+point.x+","+point.y+" hit "+target?.tagName);
+    target.dispatchEvent(new MouseEvent("click",{bubbles:true,detail,clientX:point.x,clientY:point.y}));
+  };
+  // Clicking unoccupied space inside the selected island is a no-op, and a
+  // true child hit opens its image gallery rather than returning.
+  clickAt(screenPoint(parentCircle)); await tick();
+  check(parent.getAttribute("aria-expanded")==="true","inside click keeps island");
+  clickAt(screenPoint(leaves[0].querySelector("circle"))); await tick();
+  check(document.querySelector("#cluster-detail").textContent.includes("fixture.jpg"),"child click opens gallery");
+  document.querySelector("#cluster-close").click();
+  check(parent.getAttribute("aria-expanded")==="true","gallery close keeps island");
+  clickAt(outside(),0);
+  check(parent.getAttribute("aria-expanded")==="true","keyboard-style click doesn't dismiss");
+
+  document.querySelector("#cluster-zoom-in").click();
+  svg.dispatchEvent(new WheelEvent("wheel",{bubbles:true,deltaY:-10,
+    clientX:outside().x,clientY:outside().y}));
+  check(parent.getAttribute("aria-expanded")==="true","map zoom controls and wheel keep island");
+
+  // Programmatically dispatched pointer events do not establish native
+  // pointer capture; stub just that browser API for this gesture fixture.
+  svg.setPointerCapture=()=>{};
+  const pointer=(type,id,x,y)=>svg.dispatchEvent(new PointerEvent(type,{
+    bubbles:true,pointerId:id,clientX:x,clientY:y,pointerType:"touch"}));
+  const edge=outside();
+  pointer("pointerdown",1,edge.x,edge.y);
+  pointer("pointermove",1,edge.x+30,edge.y+22);
+  pointer("pointerup",1,edge.x+30,edge.y+22);
+  clickAt(outside());
+  check(parent.getAttribute("aria-expanded")==="true","drag release doesn't dismiss");
+  await new Promise(resolve=>setTimeout(resolve,200));
+  pointer("pointerdown",1,edge.x,edge.y);
+  pointer("pointerdown",2,edge.x+40,edge.y+40);
+  pointer("pointerup",2,edge.x+40,edge.y+40);
+  pointer("pointerup",1,edge.x,edge.y);
+  clickAt(outside());
+  check(parent.getAttribute("aria-expanded")==="true","pinch release doesn't dismiss");
+  await new Promise(resolve=>setTimeout(resolve,200));
+
+  clickAt(outside());
+  check(parent.getAttribute("aria-expanded")==="false","outside click collapses parent");
   check(document.querySelector("#cluster-level").textContent==="Alle Themen","overview immediately announced");
   if(reduced){
     check(group.querySelectorAll("[data-cluster]").length===0,"reduced collapse immediate");
@@ -117,6 +179,18 @@ const animation = (node,name) => {
   check(svg.querySelectorAll('[data-theme-group="mountains"] [data-cluster]').length===1,
     "rapid navigation retains the new children");
   check(group.querySelectorAll("[data-cluster]").length===0,"no stale children");
+  if(!reduced){advance(1200);advance(1560);}
+  // Make both islands visible; a pointer hit on a different main island is
+  // outside the selected island, not a simultaneous open of another theme.
+  for(let i=0;i<15;i++){
+    const p=screenPoint(parentCircle);
+    if(svg.contains(document.elementFromPoint(p.x,p.y))) break;
+    document.querySelector("#cluster-zoom-out").click();
+  }
+  clickAt(screenPoint(parentCircle)); await tick();
+  check(document.querySelector("#cluster-level").textContent==="Alle Themen",
+    "click another main island returns to overview");
+  check(parent.getAttribute("aria-expanded")==="false","other island was not opened");
   document.querySelector("#result").textContent="PASS";
 })().catch(err=>document.querySelector("#result").textContent="FAIL: "+err.message);
 """
@@ -141,14 +215,28 @@ def test_cluster_split_and_join_in_real_browser(tmp_path, reduced):
     )
     page = tmp_path / "index.html"
     page.write_text(html, encoding="utf-8")
+    # The fixture validates SVG geometry and Web Animations, not GPU pixels.
+    # Avoid a macOS compositor teardown watchdog after the DOM has passed.
     args = [CHROME, "--headless", "--no-sandbox", "--disable-gpu",
+            "--disable-gpu-compositing", "--disable-software-rasterizer",
             "--disable-background-networking", "--disable-default-apps", "--no-first-run",
             "--disable-sync", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND",
             f"--user-data-dir={tmp_path / 'profile'}", "--window-size=1280,900",
-            "--virtual-time-budget=2000", "--dump-dom"]
+            "--virtual-time-budget=3000", "--dump-dom"]
     if reduced:
         args.append("--force-prefers-reduced-motion")
-    result = subprocess.run([*args, page.as_uri()], capture_output=True, text=True,
-                            timeout=45, check=True)
-    match = re.search(r'<pre id="result">([^<]+)</pre>', result.stdout)
-    assert match and match.group(1) == "PASS", (match.group(1) if match else result.stdout)
+    for attempt in range(2):
+        run_args = [f"--user-data-dir={tmp_path / f'profile-{attempt}'}"
+                    if arg.startswith("--user-data-dir=") else arg for arg in args]
+        result = subprocess.run([*run_args, page.as_uri()], capture_output=True, text=True,
+                                timeout=45, check=False)
+        match = re.search(r'<pre id="result">([^<]+)</pre>', result.stdout)
+        # A rare macOS headless teardown watchdog can exit after the DOM
+        # test already passed. Retry this infrastructure error once in a
+        # fresh profile; do not retry failed assertions or other errors.
+        if (attempt == 0 and result.returncode == 2 and match and match.group(1) == "PASS"
+                and "Teardown watchdog expired" in result.stderr):
+            continue
+        result.check_returncode()
+        assert match and match.group(1) == "PASS", (match.group(1) if match else result.stdout)
+        break

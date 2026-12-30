@@ -308,6 +308,9 @@ def test_api_metaclusters_keep_leaf_memberships_and_filtered_counts_stable(
     filtered_theme = filtered["metaclusters"][0]
     assert filtered_theme["id"] == theme["id"]
     assert filtered_theme["count"] == 3 and filtered_theme["cluster_count"] == 1
+    assert filtered_theme["layout_x"] == theme["layout_x"]
+    assert filtered_theme["layout_y"] == theme["layout_y"]
+    assert 1.8 <= filtered_theme["layout_radius"] < theme["layout_radius"]
     assert [child["id"] for child in filtered_theme["children"]] == ["leaf-a"]
     assert all(child["representative"] is None for child in filtered_theme["children"])
 

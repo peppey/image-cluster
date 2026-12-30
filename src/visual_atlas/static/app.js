@@ -1073,20 +1073,27 @@ views.clusters = async (el) => {
     const svg = $("#cluster-map");
     const palette = ["#5798ff", "#ab7cff", "#39b99a", "#f0a45e", "#e278a6", "#58b8ca"];
     // The overview contains only parent islands. Leaf geometry is fetched one page at a time.
-    const radius = 5, golden = Math.PI * (3 - Math.sqrt(5));
+    const maxThemeCount = data.metaclusters.reduce((max, theme) => Math.max(max, theme.count || 0), 1);
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    // Area, rather than radius, grows with photo count; the base area
+    // provides a readable, usable hit target even for very small groups.
+    const normalizedRadius = (count, maximum, base) =>
+      Math.sqrt(base ** 2 + (1 - base ** 2) * Math.max(0, Math.min(1, count / Math.max(1, maximum))));
     const layouts = data.metaclusters.map((theme, fallbackIndex) => {
       const index = Number.isInteger(theme.layout_index) ? theme.layout_index : fallbackIndex;
       // Older API responses can still be displayed on a deterministic spiral.
       const distance = 7 * Math.sqrt(index), angle = index * golden;
       return { theme, index,
+        r: Number.isFinite(theme.layout_radius) && theme.layout_radius > 0
+          ? theme.layout_radius : 5 * normalizedRadius(theme.count || 0, maxThemeCount, .36),
         x: Number.isFinite(theme.layout_x) ? theme.layout_x : distance * Math.cos(angle),
         y: Number.isFinite(theme.layout_y) ? theme.layout_y : distance * Math.sin(angle) };
     });
     const layoutById = new Map(layouts.map(item => [item.theme.id, item]));
-    const minX = layouts.reduce((v, item) => Math.min(v, item.x - radius), Infinity);
-    const maxX = layouts.reduce((v, item) => Math.max(v, item.x + radius), -Infinity);
-    const minY = layouts.reduce((v, item) => Math.min(v, item.y - radius), Infinity);
-    const maxY = layouts.reduce((v, item) => Math.max(v, item.y + radius), -Infinity);
+    const minX = layouts.reduce((v, item) => Math.min(v, item.x - item.r), Infinity);
+    const maxX = layouts.reduce((v, item) => Math.max(v, item.x + item.r), -Infinity);
+    const minY = layouts.reduce((v, item) => Math.min(v, item.y - item.r), Infinity);
+    const maxY = layouts.reduce((v, item) => Math.max(v, item.y + item.r), -Infinity);
     const outlierX = layouts.length ? maxX + 2.4 : 0;
     const outlierY = layouts.length ? minY + 2 : 0;
     const outlierRadius = Math.max(.6, Math.sqrt(data.outliers.length) * .17);
@@ -1112,20 +1119,20 @@ views.clusters = async (el) => {
         return `<circle class="${className}" cx="${x + dx * scale + Math.cos(a) * jitter}" cy="${y + dy * scale + Math.sin(a) * jitter}" r="${r * .045}" fill="${color}" aria-hidden="true" pointer-events="none"/>`;
       }).join("");
     };
-    svg.innerHTML = `<defs>${layouts.map(({ index, x, y }) => `<clipPath id="theme-cover-${index}"><circle cx="${x}" cy="${y - .45}" r="1.8"/></clipPath>`).join("")}</defs>` +
-      layouts.map(({ theme, index, x, y }) => {
+    svg.innerHTML = `<defs>${layouts.map(({ index, x, y, r }) => `<clipPath id="theme-cover-${index}"><circle cx="${x}" cy="${y - r * .09}" r="${r * .36}"/></clipPath>`).join("")}</defs>` +
+      layouts.map(({ theme, index, x, y, r }) => {
         const color = palette[index % palette.length];
         const representative = !filter.year && theme.children.find(child => child.representative)?.representative;
         return `<g class="cluster-theme" data-theme-group="${esc(theme.id)}">
           <g data-theme="${esc(theme.id)}" role="button" tabindex="0" aria-expanded="false"
             aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
             <title>${esc(theme.name)} · ${theme.cluster_count} Untercluster · ${theme.count} Bilder</title>
-            <circle class="cluster-theme-background" cx="${x}" cy="${y}" r="${radius}" fill="${color}" fill-opacity=".16" stroke="${color}" stroke-width=".1"/>
-            ${theme.preview ? projectedDots(theme.preview, x, y - .6, 3.5, color, "cluster-theme-point") : ""}
+            <circle class="cluster-theme-background" cx="${x}" cy="${y}" r="${r}" fill="${color}" fill-opacity=".16" stroke="${color}" stroke-width="${r * .02}"/>
+            ${theme.preview ? projectedDots(theme.preview, x, y - r * .12, r * .7, color, "cluster-theme-point") : ""}
             ${!theme.preview && representative ? `<image class="cluster-theme-cover" data-src="/api/images/${encodeURIComponent(representative)}/thumbnail"
-              x="${x - 1.8}" y="${y - 2.25}" width="3.6" height="3.6" preserveAspectRatio="xMidYMid slice" clip-path="url(#theme-cover-${index})"/>` : ""}
-            <text class="cluster-theme-label" x="${x}" y="${y + 2.25}" style="font-size:.52px">${esc(shorten(theme.name))}</text>
-            <text class="cluster-theme-label" x="${x}" y="${y + 2.95}" style="font-size:.35px">${theme.cluster_count} Untercluster · ${theme.count} Bilder</text>
+              x="${x - r * .36}" y="${y - r * .45}" width="${r * .72}" height="${r * .72}" preserveAspectRatio="xMidYMid slice" clip-path="url(#theme-cover-${index})"/>` : ""}
+            <text class="cluster-theme-label" x="${x}" y="${y + r * .45}" style="font-size:${Math.max(.36, r * .104)}px">${esc(shorten(theme.name, Math.max(8, Math.floor(r * 4))))}</text>
+            <text class="cluster-theme-label" x="${x}" y="${y + r * .68}" style="font-size:${Math.max(.26, r * .07)}px">${r < 3 ? `${theme.count} Bilder` : `${theme.cluster_count} Untercluster · ${theme.count} Bilder`}</text>
           </g><g class="cluster-leaves"></g></g>`;
       }).join("") + (data.outlier_count ? `<g aria-label="${data.outlier_count} Ausreißer">
         <text class="cluster-outlier-label" x="${outlierX - outlierRadius}" y="${outlierY - outlierRadius - .4}" style="font-size:.45px">${data.outlier_count} Ausreißer</text>
@@ -1140,9 +1147,9 @@ views.clusters = async (el) => {
       const rect = svg.getBoundingClientRect();
       svg.querySelectorAll("[data-theme-group]").forEach(group => {
         const item = layoutById.get(group.dataset.themeGroup), image = group.querySelector(".cluster-theme-cover");
-        if (image && item.x + radius >= box.x && item.x - radius <= box.x + box.w &&
-            item.y + radius >= box.y && item.y - radius <= box.y + box.h &&
-            radius * 2 * rect.width / box.w >= 35 && !image.getAttribute("href"))
+        if (image && item.x + item.r >= box.x && item.x - item.r <= box.x + box.w &&
+            item.y + item.r >= box.y && item.y - item.r <= box.y + box.h &&
+            item.r * 2 * rect.width / box.w >= 35 && !image.getAttribute("href"))
           image.setAttribute("href", image.dataset.src);
       });
     };
@@ -1251,29 +1258,40 @@ views.clusters = async (el) => {
         if (!isActive() || request !== themeRequest || theme !== selectedMeta || year !== filter.year) return;
         nextOffset = result.next_offset;
         const item = layoutById.get(theme.id), count = result.clusters.length;
-        const fallbackR = Math.min(1.05, 2.5 / Math.sqrt(Math.max(1, count)));
+        const fallbackR = item.r / 5 * Math.min(1.05, 2.5 / Math.sqrt(Math.max(1, count)));
         const semanticGeometry = count && result.clusters.every(c =>
           Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.radius) && c.radius > 0);
         const centerX = semanticGeometry ? result.clusters.reduce((sum, c) => sum + c.x, 0) / count : 0;
         const centerY = semanticGeometry ? result.clusters.reduce((sum, c) => sum + c.y, 0) / count : 0;
-        const geometryScale = semanticGeometry ? 4.3 / Math.max(...result.clusters.map(c =>
-          Math.hypot(c.x - centerX, c.y - centerY) + c.radius)) : 0;
+        const maxLeafCount = result.clusters.reduce((max, c) => Math.max(max, c.count || 0), 1);
+        const relativeRadii = result.clusters.map(c => normalizedRadius(c.count || 0, maxLeafCount, .25));
+        // One common scaling factor keeps the count ordering even after a
+        // year filter while ensuring every circle fits its previously packed
+        // semantic leaf radius. Original centers are not moved.
+        const leafScale = semanticGeometry ? Math.min(...result.clusters.map((c, i) =>
+          c.radius / relativeRadii[i])) : 0;
+        const displayRadii = relativeRadii.map(r => leafScale * r);
+        const geometryScale = semanticGeometry ? item.r * .86 / Math.max(...result.clusters.map((c, i) =>
+          Math.hypot(c.x - centerX, c.y - centerY) + displayRadii[i])) : 0;
         group.querySelector(".cluster-leaves").innerHTML = result.clusters.map((child, i) => {
-          const angle = i * golden, distance = count === 1 ? 0 : 3.65 * Math.sqrt((i + .5) / count);
-          const r = semanticGeometry ? child.radius * geometryScale : fallbackR;
+          const angle = i * golden, distance = count === 1 ? 0 : item.r * .73 * Math.sqrt((i + .5) / count);
+          const r = semanticGeometry ? displayRadii[i] * geometryScale : fallbackR * relativeRadii[i];
           const x = item.x + (semanticGeometry ? (child.x - centerX) * geometryScale : Math.cos(angle) * distance);
           const y = item.y + (semanticGeometry ? (child.y - centerY) * geometryScale : Math.sin(angle) * distance);
           const color = palette[(item.index + offset + i) % palette.length];
           const image = child.representatives?.[0];
           const dots = projectedDots(child, x, y, r, color);
+          const small = r < item.r * .19;
+          const nameSize = Math.max(r * .25, item.r * .047);
+          const countSize = Math.max(r * .23, item.r * .04);
           return `<g class="cluster-leaf" tabindex="0" role="button" data-cluster="${esc(child.id)}"
             style="--leaf-origin-x:${x}px;--leaf-origin-y:${y}px;--leaf-shift-x:${item.x - x}px;--leaf-shift-y:${item.y - y}px"
             aria-label="${esc(child.name)}, ${child.count} Bilder"><title>${esc(child.name)} · ${child.count} Bilder</title>
             <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" fill-opacity=".20" stroke="${color}" stroke-width="${r * .05}"/>
             ${dots}
             ${image ? `<image href="/api/images/${encodeURIComponent(image)}/thumbnail" x="${x - r * .25}" y="${y - r * .62}" width="${r * .5}" height="${r * .5}" preserveAspectRatio="xMidYMid slice"/>` : ""}
-            <text class="cluster-svg-label" x="${x}" y="${y + r * .48}" style="font-size:${r * .25}px">${esc(shorten(child.name, 12))}</text>
-            <text class="cluster-svg-label" x="${x}" y="${y + r * .78}" style="font-size:${r * .23}px">${child.count} Bilder</text></g>`;
+            <text class="cluster-svg-label" x="${x}" y="${small ? y + r + nameSize * 1.15 : y + r * .48}" style="font-size:${nameSize}px">${esc(shorten(child.name, 12))}</text>
+            <text class="cluster-svg-label" x="${x}" y="${small ? y + r + nameSize * 1.15 + countSize * 1.15 : y + r * .78}" style="font-size:${countSize}px">${child.count} Bilder</text></g>`;
         }).join("");
         group.classList.add("expanded");
         group.querySelector("[data-theme]")?.setAttribute("aria-expanded", "true");
@@ -1289,7 +1307,7 @@ views.clusters = async (el) => {
       const item = layoutById.get(id);
       if (!item) return;
       clearMembers(); clearTheme(); selectedMeta = item.theme;
-      animateBox({ x: item.x - radius - .5, y: item.y - radius - .5, w: 11, h: 11 });
+      animateBox({ x: item.x - item.r * 1.1, y: item.y - item.r * 1.1, w: item.r * 2.2, h: item.r * 2.2 });
       loadThemePage(0, keyboard);
     };
     setBox(box); updatePageControls();
@@ -1304,15 +1322,17 @@ views.clusters = async (el) => {
       zoomAt(e.deltaY < 0 ? .85 : 1.18, point.x / box.w, point.y / box.h);
     };
     const pointers = new Map();
-    let gesture = null, dragged = false, suppressClick = false;
+    let gesture = null, dragged = false, suppressClick = false, suppressTimer = null;
     const pointerDistance = values => Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y);
     svg.onpointerdown = e => {
       cancelCamera();
       const captureTarget = e.target.closest("[data-cluster], [data-theme]") || svg;
       captureTarget.setPointerCapture(e.pointerId);
+      if (!pointers.size) dragged = false;
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      dragged = false;
       const values = [...pointers.values()];
+      // Even a pinch with no measurable movement is not a map click.
+      if (values.length > 1) dragged = true;
       gesture = values.length > 1
         ? { box: { ...box }, distance: pointerDistance(values), midpoint: { x: (values[0].x + values[1].x) / 2, y: (values[0].y + values[1].y) / 2 } }
         : { box: { ...box }, x: e.clientX, y: e.clientY };
@@ -1339,7 +1359,11 @@ views.clusters = async (el) => {
     };
     const endPointer = e => {
       pointers.delete(e.pointerId);
-      if (dragged) { suppressClick = true; setTimeout(() => { suppressClick = false; }, 180); }
+      if (dragged) {
+        suppressClick = true;
+        if (suppressTimer !== null) clearTimeout(suppressTimer);
+        suppressTimer = setTimeout(() => { suppressClick = false; suppressTimer = null; }, 180);
+      }
       const remaining = [...pointers.values()];
       gesture = remaining.length ? { box: { ...box }, x: remaining[0].x, y: remaining[0].y } : null;
     };
@@ -1419,7 +1443,29 @@ views.clusters = async (el) => {
       const theme = target.closest("[data-theme]");
       if (theme) showTheme(theme.dataset.theme, keyboard);
     };
-    svg.onclick = e => { if (!suppressClick) return activate(e.target); };
+    svg.onclick = e => {
+      if (suppressClick) return;
+      const leaf = e.target.closest("[data-cluster]");
+      // Only a real pointer click on the map can dismiss an expanded island.
+      // Keyboard/assistive-technology activation (detail=0) and child buttons
+      // retain their explicit navigation behavior.
+      const pointerClick = (e.detail > 0 || !!e.pointerType) &&
+        Number.isFinite(e.clientX) && Number.isFinite(e.clientY);
+      if (selectedMeta && !leaf && pointerClick) {
+        const item = layoutById.get(selectedMeta.id);
+        const point = pointerPosition(e.clientX, e.clientY);
+        if (item && Math.hypot(box.x + point.x - item.x, box.y + point.y - item.y) > item.r) {
+          const group = groupFor(selectedMeta.id);
+          // Keep the keyboard focus out of children retiring in the reverse animation.
+          if (group?.contains?.(document.activeElement))
+            group.querySelector("[data-theme]")?.focus({ preventScroll: true });
+          showAll();
+        }
+        // The unoccupied space inside this island should not reload its children.
+        return;
+      }
+      return activate(e.target);
+    };
     svg.onkeydown = e => {
       if (e.key !== "Enter" && e.key !== " ") return;
       e.preventDefault(); activate(e.target, true);
