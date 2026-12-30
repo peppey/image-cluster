@@ -79,6 +79,11 @@ Die Konfiguration liegt in `~/.config/visual-atlas/config.json` (Windows `%APPDA
   Quantile/Histogramme der Top-1-/Top-2-Ähnlichkeiten und Margins sowie Ablehnungsgründe; sie enthält keine
   Pfade, Bilder oder Rohvektoren. Die Karte lädt Inseln seitenweise und zeigt repräsentative Bilder sowie lokale
   Bildpunkte als Level-of-Detail. Beim Farb-Fallback wird ausdrücklich keine semantische Karte gezeigt.
+  Bei zusätzlichen, klar unterscheidbaren Bildmotiven kann ein vorsichtiger Name wie „Möglich: Wald & Berge“
+  entstehen, wenn mehrere Bilder jedes Motiv stützen. Solche Vorschläge sind keine sicheren Labels
+  und liefern keine zusätzliche Evidenz für das Zusammenlegen von Themeninseln. Gleichstände, schwache
+  oder zu verstreute Evidenz bleiben neutral. Die lokale Diagnose enthält aggregierte Gründe für
+  die Namensvergabe; Modell-Embeddings und gespeicherte Layouts können weiterverwendet werden.
 * **Einstellungen:** Speicherort ändern (Kopieren mit Verifikation oder Verknüpfen), Speicherplatz, Modell,
   Gerät, Batchgröße, gezieltes Neu-Erstellen der Embeddings und optionales LAN-Passwort.
 

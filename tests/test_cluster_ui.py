@@ -40,7 +40,11 @@ global.fetch = async path => {
   if (path === "/api/faces/settings") return await new Promise(resolve => { releaseFaces = resolve; });
   if (path.startsWith("/api/clusters?")) {
     if (delay) return await new Promise(resolve => { pending = resolve; });
-    return response({semantic:true,assignment_mode:"adaptive",manual_assignment_threshold:.92});
+    const distribution = {quantiles:{},histogram:{edges:[0,1],counts:[]}};
+    return response({semantic:true,assignment_mode:"adaptive",manual_assignment_threshold:.92,
+      ...(path.includes("diagnostics=true") ? {diagnostics:{cluster_count:5,core_count:20,assigned_count:0,outlier_count:0,
+        rejections:{threshold:0,margin:0,no_candidates:0},top1:distribution,top2:distribution,margins:distribution,
+        label_reasons:{tentative_motif_pair:2,ambiguous_similarity:3}}} : {})});
   }
   throw Error(path);
 };
@@ -56,6 +60,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   element("#cluster-diagnostics").checked = true;
   element("#cluster-diagnostics").onchange(); await tick();
   assert(calls.includes("/api/clusters?limit=1&diagnostics=true"));
+  assert(element("#cluster-settings-content").innerHTML.includes("Zwei mögliche Motive: 2"));
+  assert(element("#cluster-settings-content").innerHTML.includes("Motive kaum unterscheidbar: 3"));
   delay = true;
   element("#cluster-diagnostics").onchange();
   assert(pending);

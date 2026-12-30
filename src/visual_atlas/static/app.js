@@ -1868,6 +1868,17 @@ views.settings = async (el) => {
       return `<p><b>${label}:</b> ${summary}<br><span class="muted">Histogramm: ${histogram || "keine Kandidaten"}</span></p>`;
     };
     const reasons = diagnostics?.rejections;
+    const labelReasonNames = {
+      dominant_motif:"Eindeutiges Motiv", compatible_motifs:"Zusammenpassende Motive",
+      dominant_family:"Eindeutiges Oberthema", tentative_family:"Mögliches Oberthema",
+      tentative_motif_pair:"Zwei mögliche Motive", contradictory_motifs:"Verschiedene Motive",
+      insufficient_valid_images:"Zu wenige geeignete Bilder", invalid_or_missing_vectors:"Fehlende oder ungültige Bilddarstellungen",
+      weak_similarity:"Zu geringe Modellähnlichkeit", ambiguous_similarity:"Motive kaum unterscheidbar",
+      dispersed_evidence:"Hinweise auf zu viele verschiedene Motive",
+      text_model_unavailable:"Lokales Textmodell nicht verfügbar", unknown:"Grund unbekannt"
+    };
+    const labelReasons = Object.entries(diagnostics?.label_reasons || {}).map(([key, count]) =>
+      `<li>${esc(labelReasonNames[key] || "Anderer Grund")}: ${Number(count)}</li>`).join("");
     let explanation = "";
     if (diagnostics?.initial_outlier_count && data.assignment_mode === "dbscan")
       explanation = "Nur DBSCAN ist aktiv; die zweite Zuordnungsstufe ist ausgeschaltet.";
@@ -1898,7 +1909,9 @@ views.settings = async (el) => {
         <p>${diagnostics.cluster_count} Cluster · ${diagnostics.core_count} Kernbilder · ${diagnostics.assigned_count} zugeordnet · ${diagnostics.outlier_count} Ausreißer</p>
         <p>Ablehnungen: Grenzwert ${reasons.threshold}, Mehrdeutigkeit ${reasons.margin}, keine Kandidaten ${reasons.no_candidates}</p>
         ${distribution("Top-1-Ähnlichkeit", diagnostics.top1)}${distribution("Top-2-Ähnlichkeit", diagnostics.top2)}${distribution("Top-1/Top-2-Margin", diagnostics.margins)}
-        ${explanation ? `<p>${explanation}</p>` : ""}<p class="muted">Aggregierte lokale Statistik; keine Pfade, Bilder oder Rohvektoren.</p></div>` : ""}`;
+        ${explanation ? `<p>${explanation}</p>` : ""}
+        ${labelReasons ? `<h3>Warum Gruppen Namen erhalten (oder nicht)</h3><ul>${labelReasons}</ul>` : ""}
+        <p class="muted">Aggregierte lokale Statistik; keine Pfade, Bilder oder Rohvektoren.</p></div>` : ""}`;
     const mode = $("#cluster-assignment-mode"), threshold = $("#cluster-threshold");
     mode.onchange = () => { $("#cluster-manual-threshold").hidden = mode.value !== "manual"; };
     threshold.oninput = () => { $("#cluster-threshold-value").textContent = Number(threshold.value).toFixed(2); };
