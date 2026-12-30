@@ -128,15 +128,22 @@ zur zweitstärksten Familie; die Schwellen sind nicht kalibrierte Wahrscheinlich
 Textevidenz oder uneindeutigen Motiven bleiben neutrale Namen samt Status erhalten. Ein neuer
 Benennungsstand aktualisiert die Labels aus den vorhandenen lokalen Embeddings ohne erneute Blatt-
 Clusterung oder Änderung der gespeicherten Geometrie.
-Damit Eltern tatsächlich breitere Themen als die Blattgruppen (DBSCAN-Schwelle 0,72) repräsentieren,
-benötigen gleiche Labels mindestens 0,62 Kosinusähnlichkeit der normalisierten Mittelwerte
-der Kernbild-Embeddings; andere Labels derselben gepflegten Kandidatenfamilie benötigen mindestens 0,68.
-Die zwei expliziten Paare aus `semantic_labels.py` benötigen mindestens 0,65. Familien-Tags allein reichen
-nicht aus; aktuelle Labels unterschiedlicher Familien dürfen nicht zusammengeführt werden.
-Bei fehlenden, unbekannten, generischen oder veralteten Labels ist ein vorsichtiger rein semantischer
-Fallback ab 0,70 möglich; Gruppen mit solchen Blättern heißen neutral „Ähnliche Motive“.
-Ungültige Kernzentren bleiben Einzelthemen. Eine Gruppe wird nur gebildet, wenn jedes neue Blatt die jeweilige Schwelle zu allen vorhandenen
-Blättern erfüllt (Complete Linkage); dadurch werden Ähnlichkeitsketten nicht transitiv zusammengeführt.
+Gleiche aktuelle beschreibende Labels werden zunächst unabhängig von der Kosinusähnlichkeit
+der Kernzentren zu einer Themeninsel zusammengefasst. Normalisiert werden Unicode, Leerzeichen und
+Groß-/Kleinschreibung. Neutrale Platzhalter wie „Cluster 1“, „Verschiedene Motive“ oder „Ähnliche Motive“
+lösen keine Namensgruppierung aus. Gleichlautende aktuelle beschreibende Vorschläge („Möglich: …“)
+bilden ausschließlich eine eigene, weiterhin als möglich gekennzeichnete Themeninsel; sie werden
+nicht mit automatisch benannten oder neutralen Gruppen vermischt.
+
+Andere Labels derselben gepflegten Kandidatenfamilie benötigen mindestens 0,68 Kosinusähnlichkeit
+der normalisierten Mittelwerte der Kernbild-Embeddings. Die zwei expliziten Paare aus
+`semantic_labels.py` benötigen mindestens 0,65. Familien-Tags allein reichen nicht aus; aktuelle
+Labels unterschiedlicher Familien dürfen nicht zusammengeführt werden. Bei fehlenden, unbekannten,
+generischen oder veralteten Labels ist weiterhin ein vorsichtiger rein semantischer Fallback ab 0,70
+möglich; Gruppen mit solchen Blättern heißen neutral „Ähnliche Motive“. Außer bei exakten aktuellen
+Namen bleiben ungültige Kernzentren Einzelthemen. Jede Verbindung unterschiedlich benannter
+Gruppen muss die jeweilige Schwelle für **alle** Blattpaare erfüllen (Complete Linkage).
+So kann eine Namensgruppe keine inkompatiblen Namen transitiv verbinden.
 Die Zuordnung, Ordnung und Themen-ID sind deterministisch. Unterfilter ändern nur angezeigte Kinder und
 Bildzahlen, nicht die zugrunde liegende Gruppierung. Leaf-IDs, Leaf-Mitgliedschaften, Ausreißer und
 Einzelbildnavigation bleiben unverändert; ein Metacluster speichert weder Embeddings noch Bildpfade.

@@ -69,12 +69,26 @@ def test_tentative_api_label_cache_and_theme_remain_readable(ctx, photos, monkey
     assert repeat["clusters"][0]["label_status"] == "tentative"
 
 
-def test_tentative_labels_do_not_supply_reliable_hierarchy_evidence():
+def test_exact_tentative_labels_keep_possible_theme_and_never_join_automatic():
     from visual_atlas.cluster_hierarchy import build_cluster_hierarchy
     from visual_atlas.semantic_labels import LABEL_VERSION,VOCABULARY_VERSION
-    clusters = [{"id":name,"name":"Möglich: Draußen und Natur","count":3,"representatives":[],
-                "label_status":"tentative","label_version":f"{LABEL_VERSION}:{VOCABULARY_VERSION}"}
-                for name in ("a","b")]
-    centroids = {"a":np.array([1.,0.]),"b":np.array([.66,np.sqrt(1-.66**2)])}
+    version = f"{LABEL_VERSION}:{VOCABULARY_VERSION}"
+    clusters = [{"id":name,"name":label,"count":3,"representatives":[],
+                "label_status":status,"label_version":cache_version}
+                for name,label,status,cache_version in (
+                    ("a","Möglich: Draußen und Natur","tentative",version),
+                    ("b","  MÖGLICH: DRAUSSEN UND NATUR  ","tentative",version),
+                    ("c","Draußen und Natur","automatic",version),
+                    ("d","Möglich: Essen und Trinken","tentative",version),
+                    ("e","Möglich: Draußen und Natur","tentative","old"),
+                    ("f","Möglich: Verschiedene Motive","tentative",version),
+                    ("g","Möglich: Verschiedene Motive","tentative",version),
+                )]
+    centroids = {c["id"]:np.array([1.,0.]) for c in clusters}
+    centroids["b"]=np.array([0.,1.])
     result=build_cluster_hierarchy(clusters,centroids)
-    assert len(result)==2 and all(r["name"].startswith("Möglich:") for r in result)
+    group=next(r for r in result if r["cluster_count"]==2)
+    assert group["name"]=="Möglich: Draußen und Natur" and group["label_status"]=="tentative"
+    assert {c["id"] for c in group["children"]}=={"a","b"}
+    assert len(result)==6
+    assert all(r["cluster_count"]==1 for r in result if r!=group)
