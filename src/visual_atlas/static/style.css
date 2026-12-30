@@ -64,7 +64,33 @@ details > summary { cursor:pointer; font-weight:600; }
 .cluster-theme [role=button]:focus, .cluster-leaf:focus { outline:none; }
 .cluster-theme [data-theme]:focus-visible .cluster-theme-background,
 .cluster-leaf:focus-visible circle { stroke:#fff; stroke-width:.13; }
-.cluster-theme.expanded .cluster-theme-point, .cluster-theme.expanded .cluster-theme-cover, .cluster-theme.expanded .cluster-theme-label { visibility:hidden; }
+/* Children emerge from the original island center and settle in their
+   unchanged semantic coordinates. Returning plays the same motion in reverse. */
+.cluster-theme-point, .cluster-theme-cover, .cluster-theme-label { transition:opacity 220ms ease; }
+.cluster-theme.expanded .cluster-theme-point, .cluster-theme.expanded .cluster-theme-cover,
+.cluster-theme.expanded .cluster-theme-label { opacity:0; pointer-events:none; }
+.cluster-theme-background { transition:fill-opacity 300ms ease, stroke-opacity 300ms ease; }
+.cluster-theme.expanded .cluster-theme-background { fill-opacity:.025; stroke-opacity:.15; }
+.cluster-leaf { transform-box:view-box;
+  transform-origin:var(--leaf-origin-x) var(--leaf-origin-y); }
+.cluster-theme.expanded .cluster-leaf { animation:cluster-split 360ms cubic-bezier(.22,.7,.25,1) both; }
+.cluster-theme.collapsing .cluster-leaves { pointer-events:none; }
+.cluster-theme.collapsing .cluster-leaf { animation:cluster-join 300ms ease-in-out both; }
+@keyframes cluster-split {
+  from { transform:translate(var(--leaf-shift-x),var(--leaf-shift-y)) scale(.12); opacity:.2; }
+  to { transform:translate(0,0) scale(1); opacity:1; }
+}
+@keyframes cluster-join {
+  from { transform:var(--leaf-exit-transform, translate(0,0) scale(1));
+    opacity:var(--leaf-exit-opacity, 1); }
+  to { transform:translate(var(--leaf-shift-x),var(--leaf-shift-y)) scale(.12); opacity:0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cluster-theme-point, .cluster-theme-cover, .cluster-theme-label, .cluster-theme-background {
+    transition:none;
+  }
+  .cluster-theme.expanded .cluster-leaf, .cluster-theme.collapsing .cluster-leaf { animation:none; }
+}
 .cluster-theme-label { fill:var(--text); text-anchor:middle; pointer-events:none; }
 .cluster-outlier-label { fill:var(--text); }
 .cluster-grid { margin-top:18px; }
