@@ -10,9 +10,13 @@ import numpy as np
 from .semantic_labels import CANDIDATES, COMPATIBLE_PAIRS, LABEL_VERSION, VOCABULARY_VERSION
 
 HIERARCHY_VERSION = "1"
-SAME_LABEL_THRESHOLD = 0.84
-FAMILY_THRESHOLD = 0.90
-COMPATIBLE_PAIR_THRESHOLD = 0.88
+# A parent theme must be broader than the DBSCAN leaf cut (0.72).
+# Current, compatible labels provide additional evidence; missing labels do
+# not provide evidence and therefore require a higher cosine similarity.
+SAME_LABEL_THRESHOLD = 0.62
+FAMILY_THRESHOLD = 0.68
+COMPATIBLE_PAIR_THRESHOLD = 0.65
+UNLABELLED_THRESHOLD = 0.70
 FAMILY_NAMES = {
     "celebrations": "Feiern",
     "food": "Essen und Trinken",
@@ -58,7 +62,10 @@ def _reliable_label(cluster: dict) -> tuple[str, str] | None:
     return _LABELS.get(label)
 
 
-def _pair_threshold(first: tuple[str, str], second: tuple[str, str]) -> float | None:
+def _pair_threshold(first: tuple[str, str] | None,
+                    second: tuple[str, str] | None) -> float | None:
+    if first is None or second is None:
+        return UNLABELLED_THRESHOLD
     if first[1] != second[1]:
         return None
     if _normalize_label(first[0]) == _normalize_label(second[0]):
@@ -72,14 +79,15 @@ def build_cluster_hierarchy(clusters: list[dict],
                             centroids: dict[str, np.ndarray]) -> list[dict]:
     """Group compatible leaves only when every pair passes its label and cosine gates.
 
-    Leaves without a current, whitelisted label or a valid core centroid remain
-    available as standalone themes. The grouping never changes leaf IDs or members.
+    Missing or obsolete labels fall back to stronger embedding-only evidence
+    and never supply a descriptive parent name. Invalid core centroids remain
+    standalone. The grouping never changes leaf IDs or members.
     """
     items = []
     for cluster in sorted(clusters, key=lambda value: str(value["id"])):
         label = _reliable_label(cluster)
         vector = centroids.get(str(cluster["id"]))
-        if label is None or vector is None:
+        if vector is None:
             items.append((cluster, None, None))
             continue
         vector = np.asarray(vector, dtype=np.float64)
@@ -91,13 +99,12 @@ def build_cluster_hierarchy(clusters: list[dict],
 
     groups: list[list[int]] = []
     for index, (cluster, label, vector) in enumerate(items):
-        if label is None or vector is None:
+        if vector is None:
             groups.append([index])
             continue
         selected = None
         for group_index, group in enumerate(groups):
-            if any(items[member][1] is None or items[member][2] is None
-                   for member in group):
+            if any(items[member][2] is None for member in group):
                 continue
             compatible = True
             for member in group:
@@ -119,9 +126,12 @@ def build_cluster_hierarchy(clusters: list[dict],
     for group in groups:
         children = [items[index][0] for index in group]
         labels = [items[index][1] for index in group]
-        family = labels[0][1] if labels and labels[0] else None
+        all_labels_reliable = all(label is not None for label in labels)
+        family = labels[0][1] if all_labels_reliable else None
         names = {item[0] for item in labels if item}
-        if len(children) > 1 and len(names) == 1:
+        if len(children) > 1 and not all_labels_reliable:
+            name = "Ähnliche Motive"
+        elif len(children) > 1 and len(names) == 1:
             name = labels[0][0]
         elif len(children) > 1 and family:
             name = FAMILY_NAMES.get(family, family.title())
