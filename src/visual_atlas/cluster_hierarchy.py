@@ -13,7 +13,6 @@ HIERARCHY_VERSION = "1"
 # A parent theme must be broader than the DBSCAN leaf cut (0.72).
 # Current, compatible labels provide additional evidence; missing labels do
 # not provide evidence and therefore require a higher cosine similarity.
-SAME_LABEL_THRESHOLD = 0.62
 FAMILY_THRESHOLD = 0.68
 COMPATIBLE_PAIR_THRESHOLD = 0.65
 UNLABELLED_THRESHOLD = 0.70
@@ -54,71 +53,93 @@ def _pair_threshold(first: tuple[str, str] | None,
         return UNLABELLED_THRESHOLD
     if first[1] != second[1]:
         return None
-    if _normalize_label(first[0]) == _normalize_label(second[0]):
-        if first[0] == FAMILY_NAMES.get(first[1]) and not any(
-                name == first[0] and family == first[1] for name, _, family in CANDIDATES):
-            return FAMILY_THRESHOLD
-        return SAME_LABEL_THRESHOLD
     if frozenset((first[0], second[0])) in _COMPATIBLE_PAIRS:
         return COMPATIBLE_PAIR_THRESHOLD
     return FAMILY_THRESHOLD
 
 
+def _tentative_label(cluster: dict) -> tuple[str, str] | None:
+    """Only current descriptive vocabulary labels may form a possible theme."""
+    if (cluster.get("label_status") != "tentative"
+            or cluster.get("label_version") != f"{LABEL_VERSION}:{VOCABULARY_VERSION}"):
+        return None
+    name = _normalize_label(cluster.get("name", ""))
+    prefix = "möglich: "
+    return _LABELS.get(name[len(prefix):]) if name.startswith(prefix) else None
+
+
 def build_cluster_hierarchy(clusters: list[dict],
                             centroids: dict[str, np.ndarray]) -> list[dict]:
-    """Group compatible leaves only when every pair passes its label and cosine gates.
+    """Group identical current descriptive names, then compatible leaf groups.
 
-    Missing or obsolete labels fall back to stronger embedding-only evidence
-    and never supply a descriptive parent name. Invalid core centroids remain
-    standalone. The grouping never changes leaf IDs or members.
+    Exact reliable names are enough for a shared parent, independent of their
+    core centroids. Different names still require complete-linkage similarity
+    and compatible labels for every cross-pair. Neutral fallback names never
+    trigger same-name grouping; tentative names stay possible and separate
+    from automatic or neutral themes. Leaf memberships are never changed.
     """
     items = []
+    units: list[list[int]] = []
+    exact_units: dict[tuple[str, str], list[int]] = {}
     for cluster in sorted(clusters, key=lambda value: str(value["id"])):
         label = _reliable_label(cluster)
+        tentative = _tentative_label(cluster)
+        possible = (cluster.get("label_status") == "tentative"
+                    or _normalize_label(cluster.get("name", "")).startswith("möglich:"))
         vector = centroids.get(str(cluster["id"]))
-        if vector is None:
-            items.append((cluster, None, None))
-            continue
-        vector = np.asarray(vector, dtype=np.float64)
-        norm = float(np.linalg.norm(vector))
-        if vector.ndim != 1 or not np.isfinite(vector).all() or norm <= 1e-12:
-            items.append((cluster, None, None))
-            continue
-        items.append((cluster, label, vector / norm))
+        if vector is not None:
+            vector = np.asarray(vector, dtype=np.float64)
+            norm = float(np.linalg.norm(vector))
+            vector = (vector / norm if vector.ndim == 1 and np.isfinite(vector).all()
+                      and norm > 1e-12 else None)
 
-    groups: list[list[int]] = []
-    for index, (cluster, label, vector) in enumerate(items):
-        if vector is None:
-            groups.append([index])
-            continue
-        selected = None
-        for group_index, group in enumerate(groups):
-            if any(items[member][2] is None for member in group):
-                continue
-            compatible = True
-            for member in group:
-                other_label, other_vector = items[member][1:]
-                threshold = _pair_threshold(label, other_label)
-                if (threshold is None or vector.shape != other_vector.shape
-                        or float(vector @ other_vector) < threshold):
-                    compatible = False
-                    break
-            if compatible:
-                selected = group_index
-                break
-        if selected is None:
-            groups.append([index])
+        index = len(items)
+        items.append((cluster, label, vector, tentative, possible))
+        key = (("automatic", _normalize_label(label[0])) if label is not None else
+               ("tentative", _normalize_label(tentative[0])) if tentative is not None else None)
+        if key is not None and key in exact_units:
+            exact_units[key].append(index)
         else:
-            groups[selected].append(index)
+            unit = [index]
+            units.append(unit)
+            if key is not None:
+                exact_units[key] = unit
+
+    def compatible(first: int, second: int) -> bool:
+        _, label, vector, _, possible = items[first]
+        _, other_label, other_vector, _, other_possible = items[second]
+        if possible or other_possible or vector is None or other_vector is None:
+            return False
+        threshold = _pair_threshold(label, other_label)
+        return bool(threshold is not None and vector.shape == other_vector.shape
+                    and float(vector @ other_vector) >= threshold)
+
+    # Work with pregrouped units rather than single leaves. This makes the
+    # exact-name promise independent of iteration order while retaining every
+    # cross-pair check before different descriptive names can share a parent.
+    groups: list[list[int]] = []
+    for unit in units:
+        selected = next((group for group in groups
+                         if all(compatible(first, second)
+                                for first in unit for second in group)), None)
+        if selected is None:
+            groups.append(unit.copy())
+        else:
+            selected.extend(unit)
 
     result = []
     for group in groups:
+        group.sort()
         children = [items[index][0] for index in group]
         labels = [items[index][1] for index in group]
+        tentative_labels = [items[index][3] for index in group]
         all_labels_reliable = all(label is not None for label in labels)
+        all_tentative = all(label is not None for label in tentative_labels)
         family = labels[0][1] if all_labels_reliable else None
         names = {item[0] for item in labels if item}
-        if len(children) > 1 and not all_labels_reliable:
+        if all_tentative:
+            name = f"Möglich: {tentative_labels[0][0]}"
+        elif len(children) > 1 and not all_labels_reliable:
             name = "Ähnliche Motive"
         elif len(children) > 1 and len(names) == 1:
             name = labels[0][0]
@@ -144,6 +165,7 @@ def build_cluster_hierarchy(clusters: list[dict],
             "count": sum(child["count"] for child in child_summaries),
             "cluster_count": len(child_summaries),
             "children": child_summaries,
+            **({"label_status": "tentative"} if all_tentative else {}),
         })
     return sorted(result, key=lambda group: (group["name"].casefold(), group["id"]))
 

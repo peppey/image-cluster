@@ -22,7 +22,7 @@ def cluster(cluster_id, name, count=3, **extra):
     }
 
 
-def test_normalized_similar_labels_group_but_unrelated_themes_do_not():
+def test_normalized_identical_descriptive_names_group_despite_different_centroids():
     leaves = [
         cluster("1", "  ESSEN  "),
         cluster("2", "Essen"),
@@ -39,8 +39,8 @@ def test_normalized_similar_labels_group_but_unrelated_themes_do_not():
     themes = build_cluster_hierarchy(leaves, vectors)
 
     food = next(theme for theme in themes if theme["name"] == "Essen")
-    assert {child["id"] for child in food["children"]} == {"1", "2"}
-    assert food["count"] == 6 and food["cluster_count"] == 2
+    assert {child["id"] for child in food["children"]} == {"1", "2", "4"}
+    assert food["count"] == 9 and food["cluster_count"] == 3
     assert {child["id"] for theme in themes for child in theme["children"]} == {
         "1", "2", "3", "4",
     }
@@ -63,15 +63,22 @@ def test_semantic_family_requires_its_documented_similarity_gate():
     assert accepted[0]["name"] == "Essen und Trinken"
 
 
-def test_complete_linkage_prevents_transitive_theme_chains():
-    leaves = [cluster("1", "Essen"), cluster("2", "Essen"), cluster("3", "Essen")]
-    vectors = {
-        str(index + 1): np.array([np.cos(angle), np.sin(angle)])
-        for index, angle in enumerate((0.0, 0.5, 1.0))
-    }
-
+def test_exact_name_pregroup_cannot_bridge_differently_named_themes():
+    leaves = [cluster("1", "Wald"), cluster("2", "Wald"),
+              cluster("3", "Berge"), cluster("4", "Dokumente")]
+    vectors = {"1": np.array([1., 0.]), "2": np.array([0., 1.]),
+               "3": np.array([.99, .1]), "4": np.array([0., 1.])}
     themes = build_cluster_hierarchy(leaves, vectors)
+    assert sorted(theme["cluster_count"] for theme in themes) == [1, 1, 2]
+    assert {child["id"] for child in next(theme for theme in themes if theme["name"] == "Wald")["children"]} == {"1","2"}
+    assert themes == build_cluster_hierarchy(list(reversed(leaves)), vectors)
 
+
+def test_different_compatible_names_still_require_every_cross_pair():
+    leaves = [cluster("1", "Wald"), cluster("2", "Berge"), cluster("3", "Gärten und Parks")]
+    vectors = {str(i + 1): np.array([np.cos(angle), np.sin(angle)])
+               for i, angle in enumerate((0., .5, 1.))}
+    themes = build_cluster_hierarchy(leaves, vectors)
     assert sorted(theme["cluster_count"] for theme in themes) == [1, 2]
 
 
@@ -189,14 +196,32 @@ def test_embedding_only_fallback_rejects_moderate_similarity():
                "2": np.array([0.68, np.sqrt(1 - 0.68 ** 2)])}
     assert len(build_cluster_hierarchy(leaves, vectors)) == 2
 
-def test_broad_family_label_is_recognized_but_not_treated_as_specific_match():
+def test_broad_family_same_name_is_grouped_but_specific_name_needs_cross_pair_gate():
     leaves = [cluster("1", "Draußen und Natur"), cluster("2", "Draußen und Natur"),
               cluster("3", "Wald")]
-    # Same broad family requires .68 rather than the specific same-label .62.
+    # Same descriptive family name joins regardless of centroid, but the
+    # specific Wald leaf is incompatible with the second family leaf.
     vectors = {"1": np.array([1.0, 0.0]), "2": np.array([0.65, np.sqrt(1 - .65**2)]),
-               "3": np.array([0.7, np.sqrt(1 - .7**2)])}
+               "3": np.array([0.7, -np.sqrt(1 - .7**2)])}
     themes = build_cluster_hierarchy(leaves, vectors)
     assert sorted(theme["cluster_count"] for theme in themes) == [1, 2]
+    assert {c["id"] for c in next(t for t in themes if t["name"] == "Draußen und Natur")["children"]} == {"1","2"}
+
+
+def test_neutral_names_and_obsolete_labels_do_not_trigger_name_grouping():
+    leaves = [cluster("1", "Ähnliche Motive"), cluster("2", "Ähnliche Motive"),
+              cluster("3", "Verschiedene Motive"), cluster("4", "Verschiedene Motive"),
+              cluster("5", "Cluster 1"), cluster("6", "Cluster 1"),
+              cluster("7", "Wald", label_version="old"), cluster("8", "Wald", label_status="unavailable")]
+    vectors = {leaf["id"]: np.eye(len(leaves))[i] for i, leaf in enumerate(leaves)}
+    assert len(build_cluster_hierarchy(leaves,vectors)) == len(leaves)
+
+
+def test_same_current_label_can_group_even_with_missing_or_invalid_centroid():
+    leaves = [cluster("1", "Wald"), cluster("2", "Wald"), cluster("3", "Wald")]
+    vectors = {"1":np.array([1.,0.]),"2":np.array([np.nan,0.])}
+    themes=build_cluster_hierarchy(leaves,vectors)
+    assert len(themes)==1 and themes[0]["name"]=="Wald" and themes[0]["count"]==9
 
 
 def test_theme_area_increases_with_count_and_respects_minimum_hit_target():
@@ -223,3 +248,65 @@ def test_variable_size_theme_layout_keeps_all_coincident_centers_separate():
             assert math.dist(positions[a["id"]], positions[b["id"]]) >= (
                 radii[a["id"]] + radii[b["id"]] + 1 - 1e-10)
     assert positions == theme_layout(themes, list(reversed(leaves)))
+
+
+def test_api_same_name_parent_preserves_leaves_geometry_and_filtered_identity(ctx, photos, monkeypatch, embedder):
+    from conftest import make_image
+    from fastapi.testclient import TestClient
+    from visual_atlas.api import create_app
+    from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
+
+    # Two distinct orthogonal density leaves, with the same current validated
+    # descriptive label. Images, vectors and labels are synthetic fixtures.
+    for i in range(8):
+        year = 2020 if i < 4 else 2025
+        make_image(photos / f"{i}.jpg", color=(i * 20, 50, 80),
+                   exif_date=f"{year}:01:02 00:00:00")
+    ctx.add_source(str(photos))
+    ctx.s.sync.start(embed=False)
+    ctx.s.sync.wait(30)
+    ids = np.array([r[0] for r in ctx.s.repo.db.conn().execute("SELECT id FROM images ORDER BY filename")])
+    matrix = np.repeat(np.eye(2,dtype=np.float32),4,axis=0)
+    model = "open_clip:fixture:identical"
+    ctx.config.model = model
+    ctx.s.repo.upsert_model(model,"Fixture","v1","open_clip",2)
+    ctx.s.repo.store_embeddings(model,ids.tolist(),matrix)
+    before_ids, before_matrix = ctx.s.repo.load_matrix(model)
+    calls = []
+    def fixture_labels(groups,*args,**kwargs):
+        calls.append(True)
+        for group in groups:
+            group.update(name="Wald",label_status="automatic",
+                         label_version=f"{LABEL_VERSION}:{VOCABULARY_VERSION}")
+        return True
+    monkeypatch.setattr("visual_atlas.api.label_clusters", fixture_labels)
+    monkeypatch.setattr("visual_atlas.api.openclip.is_available", lambda:False)
+    client = TestClient(create_app(ctx))
+    response = client.get("/api/clusters")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["cluster_total"] == 2 and len(data["metaclusters"])==1
+    theme = data["metaclusters"][0]
+    assert theme["name"]=="Wald" and theme["count"]==8 and theme["cluster_count"]==2
+    child_ids = {child["id"] for child in theme["children"]}
+    assert child_ids == {leaf["id"] for leaf in data["clusters"]}
+    assert sum(leaf["count"] for leaf in data["clusters"]) == 8
+    child_images = []
+    for child in child_ids:
+        response = client.get(f"/api/clusters/{child}/images?limit=20").json()
+        assert response["total"] == 4
+        child_images.extend(item["id"] for item in response["items"])
+    assert sorted(child_images)==sorted(ids.tolist())
+    selected=client.get("/api/clusters",params={"metacluster_id":theme["id"]}).json()
+    assert {leaf["id"] for leaf in selected["clusters"]}==child_ids
+    cached=client.get("/api/clusters").json()
+    assert cached["computed_at"]==data["computed_at"] and len(calls)==1
+    filtered=client.get("/api/clusters",params={"year":2020}).json()["metaclusters"][0]
+    assert filtered["id"]==theme["id"] and filtered["count"]==4 and filtered["cluster_count"]==1
+    assert (filtered["layout_x"],filtered["layout_y"])==(theme["layout_x"], theme["layout_y"])
+    assert filtered["children"][0]["id"] in child_ids
+    assert filtered["children"][0]["representative"] is None
+    assert embedder.images_embedded==0
+    after_ids, after_matrix = ctx.s.repo.load_matrix(model)
+    assert np.array_equal(before_ids,after_ids)
+    assert np.array_equal(before_matrix,after_matrix)
