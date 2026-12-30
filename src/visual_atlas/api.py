@@ -127,6 +127,7 @@ class LoginBody(BaseModel):
 def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                allowed_hosts: list[str] | None = None,
                person_adapter: PersonAdapter | None = None,
+               enable_native_reveal: bool = False,
                text_embedder_loader: Callable[[str, str, Path], ImageEmbedder] | None = None) -> FastAPI:
     ctx = ctx or AppContext()
     configured_hosts = {host.strip().lower() for host in (allowed_hosts or []) if host.strip()}
@@ -191,6 +192,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         path, method = request.url.path, request.method
         return (
             face_metadata_path(path)
+            or (path.startswith("/api/images/") and path.rstrip("/").endswith("/reveal-location"))
             or (path.rstrip("/") == "/api/search"
                 and ("person_id" in request.query_params or "person_name" in request.query_params))
             or path in {"/api/dialog/folder", "/api/dialog/file", "/api/faces/models/import",
@@ -261,7 +263,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     @app.get("/api/session")
     def session_status(request: Request):
         return {"lan_enabled": lan_enabled, "authenticated": request.state.authenticated,
-                "local": request.state.is_local, "admin": request.state.is_local}
+                "local": request.state.is_local, "admin": request.state.is_local,
+                "reveal_location": enable_native_reveal and not lan_enabled and request.state.is_local}
 
     @app.post("/api/login")
     def login(body: LoginBody, request: Request):
@@ -1306,6 +1309,24 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             return dict(row)
         return {key: row[key] for key in ("id", "filename", "width", "height", "format",
                                           "taken_at", "taken_year", "size", "status")}
+
+    @app.post("/api/images/{image_id}/reveal-location")
+    def reveal_location(image_id: int, request: Request):
+        if (not enable_native_reveal or lan_enabled or not request.state.is_local
+                or not request.state.authenticated
+                or request.headers.get("origin") != str(request.base_url).rstrip("/")):
+            return JSONResponse({"error": {"code": "forbidden",
+                                           "message": "Speicherort öffnen ist nur in der lokalen Desktop-App verfügbar."}}, 403)
+        if request.query_params or request.headers.get("content-length", "0") != "0":
+            raise AtlasError("Für diese Aktion wird nur die Bild-ID benötigt.")
+        from .reveal import reveal_indexed_image
+        with ctx._lock:
+            service = ctx.s
+            with service.sync._lock:
+                if service.sync.running:
+                    raise ConflictError("Bitte warte, bis die Synchronisation abgeschlossen ist.")
+                reveal_indexed_image(service.repo, image_id)
+        return {"opened": True}
 
     def _derived(store, image_id: int):
         row = _image(image_id)
