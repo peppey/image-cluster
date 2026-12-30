@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,7 @@ from PIL import Image
 
 from .db import ImageRow, Repository
 from .embeddings import EmbeddingPipeline, ImageEmbedder
-from .errors import ConflictError
+from .errors import ConflictError, FaceImageError
 from .imaging import extract_metadata, sha256_file
 from .scanner import FoundFile, is_under, scan_source
 from .shared_cache import SharedCache
@@ -22,6 +23,18 @@ from .thumbnails import ThumbnailStore
 
 log = logging.getLogger(__name__)
 CHUNK = 64
+
+
+@dataclass
+class FaceSyncStats:
+    status: str = "running"  # running | completed | partial | cancelled | failed
+    total: int | None = None
+    indexed: int = 0
+    already_current: int = 0
+    failed: int = 0
+    retryable: int = 0
+    errors: dict[str, int] = field(default_factory=dict)
+    reason: str | None = None
 
 
 @dataclass
@@ -37,13 +50,14 @@ class SyncStats:
     embedded: int = 0
     unreachable: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    faces: FaceSyncStats | None = None
 
 
 @dataclass
 class SyncJob:
     id: int = 0
     state: str = "idle"  # idle | running | cancelling | completed | cancelled | failed
-    phase: str = ""  # scanning | importing | embedding
+    phase: str = ""  # scanning | importing | embedding | faces
     done: int = 0
     total: int = 0
     source_index: int = 0
@@ -137,18 +151,30 @@ class SyncService:
                 self._faces(job)
             if job.cancel.is_set():
                 state = "cancelled"
-        except FaceIndexError:
-            state, job.message = "failed", "Gesichtsindexierung fehlgeschlagen."
+        except FaceIndexError as exc:
+            self._face_failure(job, exc.reason)
+            state = "failed"
         except Exception as exc:  # noqa: BLE001 – Job darf nie still sterben
             log.exception("Synchronisation fehlgeschlagen")
             state, job.message = "failed", f"Synchronisation fehlgeschlagen: {exc}"
         job.finished_at = time.time()
         job.state = state
         if state == "completed":
-            job.message = "Synchronisation abgeschlossen"
+            if job.stats.faces is not None and job.stats.faces.failed:
+                job.message = "Synchronisation abgeschlossen mit Fehlern bei einzelnen Gesichtsbildern."
+            else:
+                job.message = "Synchronisation abgeschlossen"
         elif state == "cancelled":
             job.message = "Abgebrochen – beim nächsten Start wird fortgesetzt"
-        self.repo.finish_run(run_id, state, json.dumps(asdict(job.stats)))
+        try:
+            self.repo.finish_run(run_id, state, json.dumps(asdict(job.stats)))
+        except sqlite3.Error:
+            if job.phase != "faces":
+                raise
+            # Auch ein Fehler beim Speichern der Laufstatistik darf keine
+            # vertraulichen Dateipfade oder DB-Details ausgeben.
+            self._face_failure(job, "database")
+            job.state = "failed"
         return job
 
     def _sync_source(self, job: SyncJob, source_id: int, root: str) -> None:
@@ -293,32 +319,82 @@ class SyncService:
         job.stats.embedded += done
         job.stats.failed += failed
 
+    def _face_failure(self, job: SyncJob, reason: str) -> None:
+        if job.stats.faces is None:
+            job.stats.faces = FaceSyncStats()
+            job.done, job.total = 0, 0
+        job.phase = "faces"
+        job.stats.faces.status = "failed"
+        job.stats.faces.reason = reason
+        job.message = FaceIndexError.MESSAGES[reason]
+
+    def _checked_face_store(self):
+        try:
+            return self.face_factory()
+        except sqlite3.Error:
+            raise FaceIndexError("database") from None
+        except Exception:
+            raise FaceIndexError("configuration") from None
+
     def _faces(self, job: SyncJob) -> None:
         try:
-            store = self.face_factory()
+            store = self._checked_face_store()
             if store is None:
                 return
+            stats = job.stats.faces = FaceSyncStats()
+            job.phase, job.done, job.total = "faces", 0, 0
+            job.message = "Indexiere Gesichter"
             rows = self.repo.db.conn().execute(
                 """SELECT i.id FROM images i LEFT JOIN face_scans s ON s.image_id=i.id
                    WHERE i.status='available' AND i.sha256 IS NOT NULL
                      AND (s.image_id IS NULL OR s.image_sha<>i.sha256 OR s.model_hash<>?)
                    ORDER BY i.id""", (store.model_hash,)).fetchall()
-            job.phase, job.done, job.total = "faces", 0, len(rows)
-            job.message = "Indexiere Gesichter"
+            stats.total = job.total = len(rows)
             for row in rows:
                 if job.cancel.is_set():
                     break
-                self.face_factory()
-                store.index_image(row["id"])
+                current = self._checked_face_store()
+                if current is None:
+                    raise FaceIndexError("disabled")
+                if current is not store:
+                    raise FaceIndexError("configuration")
+                try:
+                    if store.index_image(row["id"]):
+                        stats.indexed += 1
+                    else:
+                        stats.already_current += 1
+                except FaceImageError as exc:
+                    # Nur explizit als Bilddateifehler klassifizierte Fehler
+                    # überspringen, nie Modell-/DB-/Integritätsfehler.
+                    stats.failed += 1
+                    stats.retryable += 1
+                    stats.errors[exc.reason] = stats.errors.get(exc.reason, 0) + 1
                 job.done += 1
+            stats.status = ("cancelled" if job.cancel.is_set() else
+                            "partial" if stats.failed else "completed")
+        except FaceIndexError:
+            raise
+        except sqlite3.Error:
+            raise FaceIndexError("database") from None
         except Exception:
             # Keine Modell-, Bild- oder Pfad-Daten in Logs oder Jobmeldungen.
-            job.phase = "faces"
-            raise FaceIndexError() from None
+            raise FaceIndexError("analysis") from None
 
 
 class FaceIndexError(Exception):
-    pass
+    MESSAGES = {
+        "configuration": ("Gesichtsindexierung fehlgeschlagen. Bitte die lokalen Modelle, "
+                          "Einstellungen und Dateizugriffsrechte prüfen."),
+        "disabled": ("Gesichtsindexierung gestoppt. Die Gesichtserkennung ist ausgeschaltet."),
+        "database": ("Gesichtsindexierung fehlgeschlagen. Der lokale Index konnte nicht "
+                     "gelesen oder gespeichert werden."),
+        "analysis": ("Gesichtsindexierung fehlgeschlagen. Die lokale Analyse konnte nicht "
+                     "sicher fortgesetzt werden. Bitte Modell und Einstellungen prüfen."),
+    }
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(self.MESSAGES[reason])
 
 
 def unseen_by_sha_flat(unseen: list[ImageRow], by_sha: dict[str, list[ImageRow]]) -> list[ImageRow]:

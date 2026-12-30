@@ -57,6 +57,7 @@ import PIL
 from PIL import Image
 
 from .db import Repository
+from .errors import FaceImageError
 from .imaging import to_rgb
 
 _SCHEMA = (
@@ -1063,23 +1064,35 @@ class FaceStore:
         self._check_model()
         row = c.execute("SELECT path, sha256, status FROM images WHERE id=?", (image_id,)).fetchone()
         if row is None or row["status"] != "available" or not row["sha256"]:
-            raise ValueError("Bild nicht verfügbar oder ohne Inhalts-Hash")
+            raise FaceImageError("unavailable")
         revision = _revision(c, image_id)
         scan = c.execute("SELECT image_sha, model_hash FROM face_scans WHERE image_id=?",
                          (image_id,)).fetchone()
         if scan and (scan["image_sha"], scan["model_hash"]) == (row["sha256"], self.model_hash):
             return False
-        with open(row["path"], "rb") as file:
-            data = file.read(_MAX_FILE_BYTES + 1)
+        try:
+            with open(row["path"], "rb") as file:
+                data = file.read(_MAX_FILE_BYTES + 1)
+        except FileNotFoundError:
+            raise FaceImageError("unavailable") from None
+        except OSError:
+            raise FaceImageError("unreadable") from None
         if len(data) > _MAX_FILE_BYTES:
-            raise ValueError("Bilddatei überschreitet die Größenbegrenzung")
+            raise FaceImageError("too_large")
         if hashlib.sha256(data).hexdigest() != row["sha256"]:
-            raise ValueError("Bildinhalt stimmt nicht mit dem Sync-Hash überein")
-        with Image.open(io.BytesIO(data)) as original:
-            if original.width * original.height > _MAX_PIXELS:
-                raise ValueError("Bild überschreitet die Pixelbegrenzung")
-            image = to_rgb(original)
-            image.load()
+            raise FaceImageError("changed")
+        try:
+            with Image.open(io.BytesIO(data)) as original:
+                if original.width * original.height > _MAX_PIXELS:
+                    raise FaceImageError("too_large")
+                image = to_rgb(original)
+                image.load()
+        except FaceImageError:
+            raise
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+            raise FaceImageError("too_large") from None
+        except (OSError, ValueError, SyntaxError):
+            raise FaceImageError("invalid_image") from None
         detections = self.backend.analyze(image)
         vectors = [_validate(d, image.width, image.height) for d in detections]
         with self.repo.db.tx() as c:

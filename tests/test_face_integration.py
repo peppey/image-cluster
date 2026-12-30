@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import threading
 
 import numpy as np
@@ -274,7 +275,9 @@ def test_sync_failure_is_sanitized_and_management_locked(face_client, ctx, photo
         release.set()
         ctx.s.sync.wait(30)
     assert ctx.s.sync.job.state == "failed"
-    assert ctx.s.sync.job.message == "Gesichtsindexierung fehlgeschlagen."
+    assert ctx.s.sync.job.message.startswith("Gesichtsindexierung fehlgeschlagen.")
+    assert ctx.s.sync.job.stats.faces.reason == "analysis"
+    assert ctx.s.sync.job.stats.faces.failed == 0
     assert str(photos) not in caplog.text
 
 
@@ -455,3 +458,143 @@ def test_face_server_error_and_existing_cache_header_are_overridden(ctx):
     redirect = client.get("/api/faces/test-redirect", follow_redirects=False)
     assert redirect.status_code == 307
     assert redirect.headers["cache-control"] == "no-store"
+
+
+def test_single_unreadable_face_image_does_not_stop_later_images_and_retries(
+        face_client, ctx, photos, monkeypatch, caplog):
+    import builtins
+    for i in range(3):
+        make_image(photos / f"{i}.jpg", color=(i * 40, 30, 60))
+    ctx.add_source(str(photos))
+    store = ctx.s._face_store
+    original = store.index_image
+    attempts = []
+
+    def fail_middle(image_id):
+        attempts.append(image_id)
+        if len(attempts) == 2:
+            path = ctx.s.repo.get_image(image_id)["path"]
+            def fail_open(name, *args, **kwargs):
+                if str(name) == path:
+                    raise PermissionError(f"private path {path}")
+                return builtins.open(name, *args, **kwargs)
+            with monkeypatch.context() as isolated:
+                isolated.setattr("visual_atlas.faces.open", fail_open, raising=False)
+                return original(image_id)
+        return original(image_id)
+
+    monkeypatch.setattr(store, "index_image", fail_middle)
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    snapshot = face_client.get("/api/sync/status").json()
+    face_stats = snapshot["stats"]["faces"]
+    assert snapshot["state"] == "completed"
+    assert snapshot["done"] == snapshot["total"] == len(attempts) == 3
+    assert snapshot["stats"]["failed"] == 0 and snapshot["stats"]["new"] == 3
+    assert face_stats == {
+        "status": "partial", "total": 3, "indexed": 2, "already_current": 0,
+        "failed": 1, "retryable": 1, "errors": {"unreadable": 1}, "reason": None,
+    }
+    scans = {row[0] for row in ctx.s.db.conn().execute("SELECT image_id FROM face_scans")}
+    assert scans == {attempts[0], attempts[2]}
+    assert str(photos) not in json.dumps(face_stats)
+    assert str(photos) not in caplog.text
+    last = face_client.get("/api/dashboard").json()["last_run"]
+    assert last["stats"]["faces"] == face_stats
+
+    ctx.config.lan_password_hash = hash_password("correct horse battery")
+    remote = TestClient(create_app(ctx, lan_enabled=True, allowed_hosts=["atlas.test"]),
+                        base_url="https://atlas.test")
+    assert remote.post("/api/login", json={"password": "correct horse battery"},
+                       headers={"origin": "https://atlas.test"}).status_code == 200
+    remote_dashboard = remote.get("/api/dashboard").json()
+    assert "faces" not in remote_dashboard["last_run"]["stats"]
+    assert remote.get("/api/sync/status").status_code == 403
+
+    monkeypatch.setattr(store, "index_image", original)
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    snapshot = face_client.get("/api/sync/status").json()
+    assert snapshot["stats"]["skipped"] == 3
+    assert snapshot["stats"]["faces"]["indexed"] == 1
+    assert snapshot["stats"]["faces"]["failed"] == 0
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("reason", ["disabled", "configuration", "database", "analysis"])
+def test_systemic_face_failures_stop_without_marking_later_images(
+        face_client, ctx, photos, monkeypatch, reason, caplog):
+    for i in range(3):
+        make_image(photos / f"{i}.jpg", color=(i * 40, 30, 60))
+    ctx.add_source(str(photos))
+    store = ctx.s._face_store
+    calls = []
+    original = store.index_image
+    factory = ctx.s.sync.face_factory
+    def gate():
+        if calls and reason == "disabled":
+            return None
+        if calls and reason == "configuration":
+            raise RuntimeError(f"private setup data {photos}")
+        return factory()
+    def index(image_id):
+        if calls and reason == "database":
+            raise sqlite3.OperationalError(f"private DB path {photos}")
+        if calls and reason == "analysis":
+            raise ValueError(f"private model details {photos}")
+        calls.append(image_id)
+        return original(image_id)
+    monkeypatch.setattr(ctx.s.sync, "face_factory", gate)
+    monkeypatch.setattr(store, "index_image", index)
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    job = ctx.s.sync.job
+    assert job.state == "failed"
+    assert job.done == len(calls) == 1
+    assert job.stats.faces.status == "failed" and job.stats.faces.reason == reason
+    assert job.stats.faces.failed == 0
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 1
+    assert str(photos) not in job.message and str(photos) not in caplog.text
+
+
+def test_face_cancel_stops_and_resume_indexes_pending(face_client, ctx, photos, monkeypatch):
+    for i in range(3):
+        make_image(photos / f"{i}.jpg", color=(i * 40, 30, 60))
+    ctx.add_source(str(photos))
+    store = ctx.s._face_store
+    original = store.index_image
+    def cancel_after_first(image_id):
+        result = original(image_id)
+        ctx.s.sync.cancel()
+        return result
+    monkeypatch.setattr(store, "index_image", cancel_after_first)
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    job = ctx.s.sync.job
+    assert job.state == "cancelled" and job.done == 1
+    assert job.stats.faces.status == "cancelled" and job.stats.faces.indexed == 1
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 1
+
+    monkeypatch.setattr(store, "index_image", original)
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    assert ctx.s.sync.job.stats.faces.indexed == 2
+    assert ctx.s.db.conn().execute("SELECT COUNT(*) FROM face_scans").fetchone()[0] == 3
+
+
+def test_face_initial_factory_failure_does_not_reuse_embedding_progress(
+        face_client, ctx, photos, monkeypatch):
+    make_image(photos / "one.jpg")
+    ctx.add_source(str(photos))
+    def fail():
+        raise RuntimeError(f"private model path {photos}")
+    monkeypatch.setattr(ctx.s.sync, "face_factory", fail)
+    face_client.post("/api/sync", json={})
+    ctx.s.sync.wait(30)
+    job = ctx.s.sync.job
+    assert job.state == "failed" and job.phase == "faces"
+    assert job.done == job.total == 0
+    assert job.stats.embedded == 1 and job.stats.failed == 0
+    assert job.stats.faces.total is None
+    assert job.stats.faces.reason == "configuration"
+    assert str(photos) not in job.message

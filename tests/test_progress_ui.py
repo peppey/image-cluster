@@ -241,3 +241,29 @@ def test_unreachable_and_message_are_escaped_and_remain_visible(render):
     assert "<script>alert(1)</script>" in panel.visible_text
     assert "<offline>" in panel.visible_text and "<warning>" in panel.visible_text
     assert re.search(r"nicht erreichbar", panel.visible_text, re.I)
+
+def test_face_progress_visible_and_separate_from_import_errors(render):
+    stats = {"found": 896, "new": 0, "updated": 0, "skipped": 879, "failed": 17,
+             "moved": 0, "missing": 0, "embedded": 0, "unreachable": [], "warnings": [],
+             "faces": {"status": "partial", "total": 3, "indexed": 2, "already_current": 0,
+                       "failed": 1, "retryable": 1, "errors": {"unreadable": 1}, "reason": None}}
+    panel = render(state="completed", running=False, phase="faces", done=3, total=3, stats=stats)
+    assert "Abgeschlossen mit Bildfehlern" in panel.visible_text
+    assert "2 Bilder indexiert" in panel.visible_text
+    assert "1 Bildfehler" in panel.visible_text
+    assert "1 erneut versuchen" in panel.visible_text
+    assert "Bilddatei konnte nicht gelesen werden: 1" in panel.visible_text
+    assert "17 fehlerhaft" in panel.visible_text
+    assert "3/3 Bilder" in panel.visible_text
+
+
+def test_face_global_failure_does_not_present_all_images_as_processed(render):
+    stats = {"found": 8, "new": 0, "updated": 0, "skipped": 8, "failed": 0,
+             "moved": 0, "missing": 0, "embedded": 0, "unreachable": [], "warnings": [],
+             "faces": {"status": "failed", "total": 3, "indexed": 1, "already_current": 0,
+                       "failed": 0, "retryable": 0, "errors": {}, "reason": "database"}}
+    panel = render(state="failed", running=False, phase="faces", done=1, total=3, stats=stats)
+    assert "Gesichtsindexierung nicht abgeschlossen" in panel.visible_text
+    assert "Der lokale Index konnte nicht gelesen oder gespeichert werden." in panel.visible_text
+    assert progress_fraction(panel.bars[0]) == pytest.approx(1/3)
+    assert "1/3 Bilder" in panel.visible_text
