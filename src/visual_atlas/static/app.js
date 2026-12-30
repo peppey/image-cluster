@@ -222,8 +222,38 @@ async function startSync(ids, render, onDone) {
 // ---------- Views ----------
 const views = {};
 
+let lastSuggestionPerson = "";
+let refreshPersonSuggestions = null;
+function personSuggestionPageHtml(page) {
+  const items = page.items || [];
+  if (!page.references) return `<p class="muted">Zuerst ein ausreichend gut erkanntes Gesicht dieser Person selbst zuordnen.</p>`;
+  return items.map(item => `<section class="person-card" data-suggestion-face="${esc(item.face.id)}">
+    ${faceCrop(item.face, item.image) || `<img alt="Bild zur Prüfung" loading="lazy" src="/api/images/${encodeURIComponent(item.image.id)}/thumbnail">`}
+    <p>Unsicherer Vorschlag · Bild ${esc(item.image.id)}</p>
+    <div class="face-actions"><button data-suggestion-action="accept">Bestätigen</button>
+      <button class="secondary" data-suggestion-action="reject">Nicht diese Person</button></div></section>`).join("") ||
+    `<p class="muted">${page.next_after ? "In diesem Abschnitt keine eindeutigen Vorschläge. Weitere Bilder können geprüft werden." : "Keine weiteren eindeutigen Vorschläge gefunden."}</p>`;
+}
+// One candidate window at a time; stop on a handful of proposals, exhaustion,
+// or a cancelled/stale view. The next batch will resume from the cursor.
+async function scanPersonSuggestionPages({cursor, active, load, onPage, target = 5}) {
+  let found = 0;
+  do {
+    if (!active()) return;
+    const page = await load(cursor);
+    if (!active()) return;
+    const next = page.next_after || "";
+    if (next && next === cursor) throw new Error("Die Vorschlagssuche konnte nicht fortgesetzt werden.");
+    found += (page.items || []).length;
+    const continuing = Boolean(next && found < target);
+    onPage(page, next, continuing);
+    cursor = next;
+    if (!continuing) break;
+  } while (active());
+}
 views.persons = async (el) => {
   if (!canManageFaces()) { el.textContent = "Personenverwaltung ist nur lokal auf dem Host verfügbar."; return; }
+  refreshPersonSuggestions = null;
   const context = await faceContext();
   el.innerHTML = `<h1>Personen und Gesichtskorrektur</h1>${faceNotice}`;
   if (!context.available || !context.enabled) {
@@ -244,6 +274,13 @@ views.persons = async (el) => {
         <button class="secondary" data-person-action="merge" ${people.length < 2 ? "disabled" : ""}>Zusammenführen</button>
         <button class="danger" data-person-action="delete">Person löschen</button></div></section>`).join("") ||
       `<div class="panel muted">Noch keine Personen. Namen erst nach eigener Prüfung zuordnen.</div>`}</div>
+    ${people.length ? `<section class="panel" id="person-suggestions"><h2>Weitere mögliche Gesichter</h2>
+      <p class="small muted">Nur bestätigte Beispiele werden als Referenz verwendet. Prüfe jeden Vorschlag selbst. Abgelehnte Vorschläge dieser Person werden nicht erneut gezeigt. Falsche Zuordnungen kannst du unter „Bilder anzeigen“ im jeweiligen Bild korrigieren.</p>
+      <div class="row"><label class="grow">Person <select id="suggestion-person">${personOptions(people, lastSuggestionPerson || people[0].id)}</select></label>
+        <button class="secondary" id="suggestion-refresh">Neu prüfen</button>
+        <button class="secondary" id="suggestion-stop" hidden>Suche stoppen</button></div>
+      <div id="suggestion-items" class="person-cards"></div><p id="suggestion-status" class="small muted" role="status"></p>
+      <button class="secondary" id="suggestion-more" hidden>Weitere Bilder prüfen</button></section>` : ""}
     <h2>Indexierte Bilder zur Prüfung</h2><p class="small muted">Nach Aktivierung werden Gesichter bei der nächsten
       <a href="#dashboard">Synchronisation</a> lokal indexiert. Jedes Bild kann mehrere Gesichter enthalten.</p>
     <div class="grid" id="face-image-grid"></div><div class="row"><span id="face-image-count" class="muted"></span>
@@ -282,6 +319,72 @@ views.persons = async (el) => {
     } else return;
     toast("Personenverwaltung aktualisiert."); await views.persons(el);
   });
+  if (people.length) {
+    const suggestions = $("#person-suggestions", el), select = $("#suggestion-person", suggestions);
+    const results = $("#suggestion-items", suggestions), status = $("#suggestion-status", suggestions);
+    const more = $("#suggestion-more", suggestions);
+    const stop = $("#suggestion-stop", suggestions);
+    let cursor = "", request = 0, examined = 0, shown = 0, queued = Promise.resolve();
+    function search(reset = false) {
+      const token = ++request, person = select.value;
+      lastSuggestionPerson = person;
+      if (reset) { cursor = ""; examined = 0; shown = 0; results.innerHTML = ""; }
+      status.textContent = "Mögliche Gesichter werden lokal geprüft …";
+      more.hidden = true; more.disabled = true; stop.hidden = false;
+      const active = () => token === request && suggestions.isConnected;
+      // Queue after any previous in-flight request. Older batches notice the
+      // generation change and will not fetch more or render stale results.
+      queued = queued.catch(() => {}).then(async () => {
+        if (!active()) return;
+        try {
+          await scanPersonSuggestionPages({cursor, active,
+            load: after => api(`/people/${encodeURIComponent(person)}/suggestions?limit=50&after=${encodeURIComponent(after)}`),
+            onPage: (page, next, continuing) => {
+              const items = page.items || [];
+              shown += items.length;
+              if (items.length || (!continuing && !shown)) {
+                results.insertAdjacentHTML("beforeend", personSuggestionPageHtml(page));
+              }
+              examined += page.examined; cursor = next;
+              status.textContent = `${page.confirmed} bestätigte Gesichter · ${page.references} geeignete Beispiele · ${examined} Kandidaten geprüft · ${shown} Vorschläge${continuing ? " · Suche läuft …" : cursor ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
+            }});
+          if (active()) more.hidden = !cursor;
+        } catch (e) {
+          if (active()) {
+            status.textContent = "Vorschläge nicht verfügbar. Bitte später erneut prüfen.";
+            more.hidden = !cursor;
+          }
+        } finally { if (active()) { more.disabled = false; stop.hidden = true; } }
+      });
+      return queued;
+    }
+    stop.onclick = () => {
+      request++;
+      status.textContent = `Suche gestoppt · ${examined} Kandidaten geprüft · ${shown} Vorschläge`;
+      stop.hidden = true; more.hidden = false; more.disabled = false;
+    };
+    select.onchange = () => search(true);
+    $("#suggestion-refresh", suggestions).onclick = () => search(true);
+    more.onclick = () => search(false);
+    refreshPersonSuggestions = person => {
+      if (!suggestions.isConnected || !people.some(p => p.id === person)) return;
+      select.value = person; void search(true);
+    };
+    results.onclick = guard(async e => {
+      const button = e.target.closest("[data-suggestion-action]");
+      if (!button || button.disabled) return;
+      const card = button.closest("[data-suggestion-face]"), person = select.value;
+      const accept = button.dataset.suggestionAction === "accept";
+      card.querySelectorAll("button").forEach(b => b.disabled = true);
+      try {
+        await api(`/faces/${encodeURIComponent(card.dataset.suggestionFace)}/suggestion/decision`, {
+          method: "POST", body: { person_id: person, accept } });
+        toast(accept ? "Zuordnung bestätigt." : "Vorschlag abgelehnt.");
+        if (suggestions.isConnected && select.value === person) await search(true);
+      } finally { card.querySelectorAll("button").forEach(b => b.disabled = false); }
+    });
+    void search(true);
+  }
   let offset = 0, loading = false, entries = [];
   const load = guard(async () => {
     if (loading) return;
@@ -1040,7 +1143,8 @@ async function inspectFaces(image) {
             Unsicherheit: ${Number.isFinite(face.uncertainty) ? Number(face.uncertainty).toFixed(2) : "unbekannt"}</p>
           ${suggested ? `<p class="face-notice">Unsicherer Vorschlag: <b>${esc(suggested.name)}</b><br>
             <span class="small muted">Ähnlichkeit ${Number.isFinite(suggestion.similarity) ? Number(suggestion.similarity).toFixed(2) : "unbekannt"} – keine Identitätswahrscheinlichkeit.</span></p>
-            <button data-face-action="confirm" data-suggested="${esc(suggested.id)}">Vorschlag bestätigen</button>` :
+            <button data-face-action="confirm" data-suggested="${esc(suggested.id)}">Vorschlag bestätigen</button>
+            <button class="secondary" data-face-action="reject" data-suggested="${esc(suggested.id)}">Nicht diese Person</button>` :
             `<p class="small muted">${esc(suggestion?.error ? "Vorschlag nicht verfügbar: " + suggestion.error : "Kein eindeutiger Vorschlag.")}</p>`}
           <div class="face-actions"><select class="face-person" aria-label="Person für Gesicht ${n + 1}">
             <option value="">Person wählen</option>${personOptions(context.people, face.person_id)}</select>
@@ -1053,7 +1157,7 @@ async function inspectFaces(image) {
       const button = e.target.closest("[data-face-action]");
       if (!button || button.disabled) return;
       const card = button.closest("[data-face]"), id = card.dataset.face, action = button.dataset.faceAction;
-      let person_id = action === "confirm" ? button.dataset.suggested : $(".face-person", card).value;
+      let person_id = ["confirm", "reject"].includes(action) ? button.dataset.suggested : $(".face-person", card).value;
       if (action === "create") {
         const name = $(".face-new-name", card).value.trim();
         if (!name) return toast("Bitte einen Namen eingeben.", true);
@@ -1063,8 +1167,14 @@ async function inspectFaces(image) {
       button.disabled = true;
       try {
         if (action === "unknown") await api(`/faces/${encodeURIComponent(id)}/unknown`, { method: "POST" });
+        else if (["confirm", "reject"].includes(action)) await api(`/faces/${encodeURIComponent(id)}/suggestion/decision`, {
+          method: "POST", body: { person_id, accept: action === "confirm" } });
         else await api(`/faces/${encodeURIComponent(id)}/assignment`, { method: "PUT", body: { person_id } });
-        toast(action === "unknown" ? "Gesicht bleibt unbekannt." : "Zuordnung bestätigt.");
+        if (person_id && action !== "unknown") {
+          lastSuggestionPerson = person_id;
+          await refreshPersonSuggestions?.(person_id);
+        }
+        toast(action === "unknown" ? "Gesicht bleibt unbekannt." : action === "reject" ? "Vorschlag abgelehnt." : "Zuordnung bestätigt.");
         if (request === faceInspectionRequest) await inspectFaces(image);
       } finally { button.disabled = false; }
     });

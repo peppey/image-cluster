@@ -116,6 +116,10 @@ class FaceAssignmentBody(BaseModel):
     person_id: str = Field(min_length=1, max_length=64)
 
 
+class FaceSuggestionDecisionBody(FaceAssignmentBody):
+    accept: StrictBool
+
+
 class LanPasswordBody(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
@@ -888,6 +892,20 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
     def person_faces(person_id: str):
         with face_access() as store:
             return {"faces": [asdict(face) for face in store.confirmed_faces(person_id)]}
+
+    @app.get("/api/people/{person_id}/suggestions")
+    def person_suggestions(person_id: str, after: str = Query("", max_length=64),
+                           limit: int = Query(50, ge=1, le=50)):
+        with face_access() as store:
+            page = store.person_suggestions(person_id, after=after, limit=limit)
+            page["items"] = [{**item, "face": asdict(item["face"])} for item in page["items"]]
+            return page
+
+    @app.post("/api/faces/{face_id}/suggestion/decision")
+    def face_suggestion_decision(face_id: str, body: FaceSuggestionDecisionBody):
+        with face_access() as store:
+            store.decide_suggestion(face_id, body.person_id, accept=body.accept)
+            return {"ok": True}
 
     @app.get("/api/images/{image_id}/faces")
     def image_faces(image_id: int):
