@@ -996,6 +996,53 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     item.pop("creation_at", None)
         return {"total": total, "items": items}
 
+    def search_embedder(model_id, mode, q):
+        """Existing offline text model reuse; caller holds search_lock."""
+        nonlocal search_model
+        if mode != "semantic" or not q.strip() or ctx.s.sync.running:
+            return None
+        active = ctx.s.sync.active_embedder
+        if active and active.info.id == model_id:
+            return active
+        key = (model_id, ctx.config.device, ctx.s.root)
+        if not search_model or search_model[0] != key:
+            try:
+                search_model = (key, offline_text_model(*key))
+            except Exception:
+                search_model = None
+        return search_model[1] if search_model else None
+
+    @app.get("/api/faces/possible-search")
+    def possible_search(q: str = Query("", max_length=2048), mode: Literal["semantic", "filename"] = "semantic",
+                        year: int | None = None, unknown_year: bool | None = None,
+                        after: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=50),
+                        sort: Literal["relevance", "filename", "date_asc", "date_desc", "added_asc", "added_desc"] = "relevance",
+                        person_id: list[str] = Query(default=[]), person_name: list[str] = Query(default=[]),
+                        person_mode: Literal["and", "or"] = "and"):
+        from .embeddings import resolve_model_key
+
+        if (not person_id and not person_name or len(person_id) + len(person_name) > 50
+                or any(not v.strip() or len(v) > 256 for v in person_id + person_name)):
+            raise AtlasError("Ungültiger Personenfilter.")
+        with search_lock, face_access() as store:
+            adapter = ConfirmedPersonAdapter(store)
+            selected = list(person_id)
+            for name in set(person_name):
+                matches = adapter.resolve_name(name)
+                if len(matches) != 1:
+                    raise AtlasError("Bitte Personen eindeutig auswählen.")
+                selected.append(matches[0].id)
+            page = store.possible_search_ids(selected, person_mode=person_mode, after=after, limit=limit)
+            model_id = resolve_model_key(ctx.config.model)
+            result = search_images(ctx.s.repo, q=q, mode=mode, year=year, unknown_year=unknown_year,
+                offset=0, limit=limit, sort=sort, person_ids=[], person_names=[], person_adapter=None,
+                model_id=model_id, embedder=search_embedder(model_id, mode, q) if page["ids"] else None, local=True,
+                candidate_ids=page["ids"])
+            for item in result["items"]:
+                item.pop("path", None)
+            return {"items": result["items"], "status": result["status"], "message": result["message"],
+                    "examined": page["examined"], "next_after": page["next_after"] if result["status"] == "ok" else None}
+
     @app.get("/api/search")
     def search(request: Request, q: str = Query("", max_length=2048),
                mode: Literal["semantic", "filename"] = "semantic",
@@ -1008,7 +1055,6 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                person_mode: Literal["and", "or"] = "and"):
         from .embeddings import resolve_model_key
 
-        nonlocal search_model
         natural_person = re.search(r"(?:^|\s)mit\s+person\s+(.+?)\s*$", q, flags=re.IGNORECASE)
         if natural_person:
             person_name = [*person_name, natural_person.group(1).strip()]
@@ -1021,20 +1067,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                                            "message": "Personensuche ist nur lokal verfügbar."}}, 403)
         model_id = resolve_model_key(ctx.config.model)
         with search_lock:
-            embedder = None
-            if mode == "semantic" and q.strip() and not ctx.s.sync.running:
-                active = ctx.s.sync.active_embedder
-                if active and active.info.id == model_id:
-                    embedder = active
-                else:
-                    key = (model_id, ctx.config.device, ctx.s.root)
-                    if not search_model or search_model[0] != key:
-                        try:
-                            search_model = (key, offline_text_model(*key))
-                        except Exception:
-                            search_model = None
-                    if search_model:
-                        embedder = search_model[1]
+            embedder = search_embedder(model_id, mode, q)
             def run(adapter: PersonAdapter | None) -> dict:
                 return search_images(
                     ctx.s.repo, q=q, mode=mode, year=year, unknown_year=unknown_year,

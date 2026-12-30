@@ -86,6 +86,18 @@ assert(detail.includes("prüfen und zuordnen"));
 assert(unnamedStackHtml({kind:"unknown",faces:[item]},1).includes("Unbekannt gelassen"));
 """)
 
+    def test_search_person_selector_single_label(self):
+        self.run_js(r"""
+const people = [{id:"p",name:"A"}];
+const filter = {personIds:["p"],personMode:"and"};
+const html = personFilterHtml(people,filter,"image",true);
+assert(html.includes("Personen (optional)"));
+assert(!html.includes("Personen (Mehrfachauswahl)"));
+assert(!html.includes("über alle Cluster hinweg"));
+assert(html.includes("Bestätigte Fotos und unsichere Vorschläge werden getrennt angezeigt."));
+assert(html.includes('value="p" selected'));
+""")
+
     def test_person_names_and_ids_are_escaped(self):
         self.run_js(r"""
 const malicious = {id: '"><img src=x onerror=alert(1)>', name: '<script>"&\'</script>'};

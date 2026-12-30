@@ -37,17 +37,17 @@ const faceNotice = `<p class="small muted face-notice">Gesichtserkennung ist fre
 function personOptions(persons, selected = "") {
   return persons.map(p => `<option value="${esc(p.id)}" ${String(p.id) === String(selected) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("");
 }
-function personFilterHtml(persons, filter, prefix) {
+function personFilterHtml(persons, filter, prefix, searchView = false) {
   if (!persons.length) return "";
-  return `<fieldset class="person-filter"><legend>Bestätigte Personen · über alle Cluster hinweg</legend>
-    <label for="${prefix}-persons">Personen (Mehrfachauswahl)</label>
+  return `<fieldset class="person-filter"><legend>${searchView ? "Personen (optional)" : "Bestätigte Personen · über alle Cluster hinweg"}</legend>
+    ${searchView ? "" : `<label for="${prefix}-persons">Personen (Mehrfachauswahl)</label>`}
     <select id="${prefix}-persons" multiple aria-label="Personen für Bildfilter">${persons.map(p =>
       `<option value="${esc(p.id)}" ${filter.personIds.includes(String(p.id)) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("")}</select>
     <label>Verknüpfung <select id="${prefix}-person-mode">
       <option value="and" ${filter.personMode === "and" ? "selected" : ""}>AND · alle Personen</option>
       <option value="or" ${filter.personMode === "or" ? "selected" : ""}>OR · mindestens eine</option>
     </select></label><button class="secondary" id="${prefix}-person-clear">Personenfilter löschen</button>
-    <span class="small muted">Nur bestätigte Zuordnungen zählen, keine automatischen Vorschläge.</span></fieldset>`;
+    <span class="small muted">${searchView ? "Bestätigte Fotos und unsichere Vorschläge werden getrennt angezeigt." : "Nur bestätigte Zuordnungen zählen, keine automatischen Vorschläge."}</span></fieldset>`;
 }
 function bindPersonFilter(root, filter, prefix, reload) {
   const select = $(`#${prefix}-persons`, root);
@@ -654,7 +654,7 @@ views.images = async (el, searchView = false) => {
     <div class="filters search-filters">
     <label class="search-query" for="q">${searchView ? "Wonach suchst du?" : "Fotos durchsuchen"}
       <input type="text" id="q" placeholder="Zum Beispiel: Strand, Geburtstag …" autocomplete="off"></label>
-    ${faces.enabled && canManageFaces() ? `<label class="search-query" for="person-names">Bestätigte Personen (optional)
+    ${!searchView && faces.enabled && canManageFaces() ? `<label class="search-query" for="person-names">Bestätigte Personen (optional)
       <input type="text" id="person-names" placeholder="Namen, durch Komma getrennt" autocomplete="off"></label>` : ""}
     <label>Ergebnisse <select id="search-mode"><option value="semantic">Ähnliche Motive</option><option value="filename">Dateiname</option></select></label>
     <label>Aufnahmejahr <select id="year"><option value="">Alle</option>
@@ -670,13 +670,67 @@ views.images = async (el, searchView = false) => {
     <span class="small muted">${sessionInfo.local
       ? "Erstellungsdatum: Aufnahmedatum, sonst Dateiänderungsdatum."
       : "Erstellungsdatum: Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
-    ${personFilterHtml(faces.people, F, "image")}</div>
+    ${personFilterHtml(faces.people, F, "image", searchView)}</div>
     ${faces.error ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
     <div id="search-people"></div>
     <p class="muted search-status" id="count" role="status" aria-live="polite"></p>
-    <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div>`;
+    <div class="search-result-columns"><div class="search-confirmed-results"><div id="confirmed-heading" hidden><h2>Bestätigte Fotos</h2></div>
+    <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div></div>
+    ${searchView && faces.enabled && canManageFaces() ? `<section class="panel" id="possible-results" hidden>
+      <h2>Mögliche weitere Fotos (unbestätigt)</h2><p class="small muted">Ähnlichkeitsvorschläge, keine festgestellten Identitäten. Bitte jedes Foto selbst prüfen. Ergebnisse werden abschnittsweise lokal gesucht und sortiert.</p>
+      <div class="grid" id="possible-grid"></div><p class="small muted" id="possible-status" role="status"></p>
+      <button class="secondary" id="possible-more" hidden>Weitere Fotos prüfen</button>
+      <button class="secondary" id="possible-stop" hidden>Suche stoppen</button></section>` : ""}</div>`;
   const grid = $("#grid", el), count = $("#count", el), sentinel = $("#sentinel", el);
   const people = $("#search-people", el), sort = $("#sort", el);
+  const possible = $("#possible-results", el), confirmedHeading = $("#confirmed-heading", el);
+  let possibleParams = null, possibleItems = [], possibleAfter = 0, possibleExamined = 0;
+  let possibleRequest = 0, possibleQueued = Promise.resolve();
+  const possibleGrid = possible && $("#possible-grid", possible);
+  const possibleStatus = possible && $("#possible-status", possible);
+  const possibleMore = possible && $("#possible-more", possible);
+  const possibleStop = possible && $("#possible-stop", possible);
+  function possibleSearch() {
+    if (!possible || !possibleParams) return;
+    const token = ++possibleRequest, searchGeneration = generation;
+    const params = new URLSearchParams(possibleParams);
+    const valid = () => active && generation === searchGeneration && token === possibleRequest && possible.isConnected;
+    possible.hidden = false; possibleMore.hidden = true; possibleMore.disabled = true; possibleStop.hidden = false;
+    possibleStatus.textContent = "Mögliche Fotos werden lokal geprüft …";
+    possibleQueued = possibleQueued.catch(() => {}).then(async () => {
+      let found = 0;
+      try {
+        do {
+          if (!valid()) return;
+          params.set("after", possibleAfter); params.set("limit", "50"); params.delete("offset");
+          const page = await api("/faces/possible-search?" + params);
+          if (!valid()) return;
+          if (page.status !== "ok") { possibleStatus.textContent = "Mögliche Fotos nicht verfügbar. " + (page.message || ""); return; }
+          if (page.next_after != null && page.next_after <= possibleAfter) throw new Error("Seitensuche nicht verfügbar");
+          const base = possibleItems.length; possibleItems.push(...page.items); found += page.items.length;
+          possibleExamined += page.examined; possibleAfter = page.next_after;
+          possibleGrid.insertAdjacentHTML("beforeend", page.items.map((image, n) => `<button class="tile" data-possible-index="${base + n}">
+            <div class="thumb"><img loading="lazy" alt="" src="/api/images/${encodeURIComponent(image.id)}/thumbnail"></div>
+            <div class="meta"><span class="small muted">Unbestätigter Vorschlag</span><div class="name">${esc(image.filename)}</div></div></button>`).join(""));
+          possibleStatus.textContent = `${possibleItems.length} mögliche Fotos · ${possibleExamined} Kandidaten geprüft${possibleAfter != null && found < 5 ? " · Suche läuft …" : possibleAfter != null ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
+        } while (valid() && possibleAfter != null && found < 5);
+      } catch { if (valid()) possibleStatus.textContent = "Mögliche Fotos konnten nicht geladen werden. Bitte erneut versuchen."; }
+      finally { if (valid()) { possibleStop.hidden = true; possibleMore.hidden = possibleAfter == null; possibleMore.disabled = false; } }
+    });
+    return possibleQueued;
+  }
+  if (possible) {
+    possibleMore.onclick = possibleSearch;
+    possibleStop.onclick = () => { possibleRequest++; possibleStop.hidden = true; possibleMore.hidden = possibleAfter == null;
+      possibleMore.disabled = false; possibleStatus.textContent = `Suche gestoppt · ${possibleExamined} Kandidaten geprüft`; };
+    possibleGrid.onclick = guard(async e => {
+      const button = e.target.closest("[data-possible-index]");
+      if (!button) return;
+      const index = Number(button.dataset.possibleIndex), item = possibleItems[index];
+      if (!item) return;
+      openLightbox(possibleItems, index, null, button); await inspectFaces(item);
+    });
+  }
   const load = () => {
     if (loading || !active) return loading;
     const request = generation, requestOffset = offset;
@@ -722,9 +776,15 @@ views.images = async (el, searchView = false) => {
             ${!hasSearch && sessionInfo.admin ? `<a class="btn" href="#sources">Bilderordner hinzufügen</a>` : ""}
           </div>`;
         }
+        if (searchView && possible && requestOffset === 0 && r.status === "ok" && (p.has("person_id") || p.has("person_name"))) {
+          confirmedHeading.hidden = false;
+          possibleParams = p;
+          void possibleSearch();
+        }
         if (r.status === "ambiguous" && Array.isArray(r.people)) {
           F.names = [...new Set([...F.names, ...r.people.map(group => group.name)])];
-          $("#person-names", el).value = F.names.join(", ");
+          const nameInput = $("#person-names", el);
+          if (nameInput) nameInput.value = F.names.join(", ");
           people.className = "search-people";
           people.innerHTML = `<p>Bitte für jeden Namen eine Person auswählen:</p>${r.people.map((group, index) =>
             `<label>${esc(group.name)} <select data-person-group="${index}"><option value="">Bitte auswählen</option>${
@@ -755,6 +815,9 @@ views.images = async (el, searchView = false) => {
   const reset = (delay = 0) => {
     generation++; clearTimeout(timer); loading = null; offset = 0; total = 0; nextOffset = null;
     items = []; grid.innerHTML = ""; people.innerHTML = "";
+    possibleRequest++; possibleParams = null; possibleItems = []; possibleAfter = 0; possibleExamined = 0;
+    if (possible) { possible.hidden = true; possibleGrid.innerHTML = ""; possibleStatus.textContent = ""; }
+    confirmedHeading.hidden = true;
     $("#lightbox").hidden = true;
     count.textContent = F.q || F.names.length || F.personIds.length
       ? "Suche läuft …" : "Bilder werden geladen …";
@@ -765,6 +828,7 @@ views.images = async (el, searchView = false) => {
   $("#q", el).oninput = e => {
     const hadQuery = !!F.q;
     F.q = e.target.value.trim();
+    if (searchView) { F.names = []; F.people = Object.create(null); }
     if (!hadQuery && F.q) F.sort = "relevance";
     else if (hadQuery && !F.q) F.sort = F.gallerySort;
     sort.value = F.sort;
