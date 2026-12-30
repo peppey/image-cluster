@@ -7,7 +7,7 @@ import unicodedata
 
 import numpy as np
 
-from .semantic_labels import CANDIDATES, COMPATIBLE_PAIRS, LABEL_VERSION, VOCABULARY_VERSION
+from .semantic_labels import CANDIDATES, COMPATIBLE_PAIRS, FAMILY_NAMES, LABEL_VERSION, VOCABULARY_VERSION
 
 HIERARCHY_VERSION = "1"
 # A parent theme must be broader than the DBSCAN leaf cut (0.72).
@@ -17,23 +17,7 @@ SAME_LABEL_THRESHOLD = 0.62
 FAMILY_THRESHOLD = 0.68
 COMPATIBLE_PAIR_THRESHOLD = 0.65
 UNLABELLED_THRESHOLD = 0.70
-FAMILY_NAMES = {
-    "celebrations": "Feiern",
-    "food": "Essen und Trinken",
-    "outdoors": "Draußen und Natur",
-    "documents": "Dokumente",
-    "animals": "Tiere",
-    "plants": "Pflanzen",
-    "home": "Wohnen",
-    "buildings": "Gebäude",
-    "water": "Wasser",
-    "activities": "Aktivitäten",
-    "transport": "Verkehr und Reisen",
-    "creative": "Kreatives",
-    "screens": "Bildschirme",
-    "seasons": "Jahreszeiten",
-    "objects": "Gegenstände",
-}
+
 
 
 def _normalize_label(value: object) -> str:
@@ -41,6 +25,8 @@ def _normalize_label(value: object) -> str:
 
 
 _LABELS = {_normalize_label(name): (name, family) for name, _, family in CANDIDATES}
+for _family, _name in FAMILY_NAMES.items():
+    _LABELS.setdefault(_normalize_label(_name), (_name, _family))
 _COMPATIBLE_PAIRS = set()
 for _pair, _display_name in COMPATIBLE_PAIRS.items():
     _names = sorted(_pair)
@@ -69,6 +55,9 @@ def _pair_threshold(first: tuple[str, str] | None,
     if first[1] != second[1]:
         return None
     if _normalize_label(first[0]) == _normalize_label(second[0]):
+        if first[0] == FAMILY_NAMES.get(first[1]) and not any(
+                name == first[0] and family == first[1] for name, _, family in CANDIDATES):
+            return FAMILY_THRESHOLD
         return SAME_LABEL_THRESHOLD
     if frozenset((first[0], second[0])) in _COMPATIBLE_PAIRS:
         return COMPATIBLE_PAIR_THRESHOLD

@@ -188,3 +188,12 @@ def test_embedding_only_fallback_rejects_moderate_similarity():
     vectors = {"1": np.array([1.0, 0.0]),
                "2": np.array([0.68, np.sqrt(1 - 0.68 ** 2)])}
     assert len(build_cluster_hierarchy(leaves, vectors)) == 2
+
+def test_broad_family_label_is_recognized_but_not_treated_as_specific_match():
+    leaves = [cluster("1", "Draußen und Natur"), cluster("2", "Draußen und Natur"),
+              cluster("3", "Wald")]
+    # Same broad family requires .68 rather than the specific same-label .62.
+    vectors = {"1": np.array([1.0, 0.0]), "2": np.array([0.65, np.sqrt(1 - .65**2)]),
+               "3": np.array([0.7, np.sqrt(1 - .7**2)])}
+    themes = build_cluster_hierarchy(leaves, vectors)
+    assert sorted(theme["cluster_count"] for theme in themes) == [1, 2]

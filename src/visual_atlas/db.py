@@ -537,6 +537,20 @@ class Repository:
                  for image_id, (cluster_id, x, y, assigned) in points.items()],
             )
 
+    def update_cluster_labels(self, model_id: str, fingerprint: str, clusters: list[dict]) -> None:
+        """Refresh only labels for the exact cached layout, preserving geometry and timestamp."""
+        summary = [{k: v for k, v in cluster.items() if k != "member_ids"} for cluster in clusters]
+        with self.db.tx() as c:
+            c.execute("UPDATE cluster_layouts SET clusters_json=? WHERE model_id=? AND fingerprint=?",
+                      (json.dumps(summary, separators=(",", ":")), model_id, fingerprint))
+
+    def cluster_members(self, model_id: str) -> list[tuple[str, int]]:
+        rows = self.db.conn().execute(
+            "SELECT cluster_id, image_id FROM cluster_points WHERE model_id=? "
+            "AND cluster_id IS NOT NULL ORDER BY cluster_id, image_id", (model_id,),
+        ).fetchall()
+        return [(str(row["cluster_id"]), int(row["image_id"])) for row in rows]
+
     def query_cluster_images(self, model_id: str, cluster_id: str, *, offset: int = 0, limit: int = 100,
                              year_from: int | None = None, year_to: int | None = None,
                              unknown_year: bool | None = None) -> tuple[list[sqlite3.Row], int]:

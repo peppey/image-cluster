@@ -108,7 +108,14 @@ Fallback behandelt.
 
 Über den Leaf-Clustern erzeugt die Fotoatlas-Übersicht eine abgeleitete, nicht persistierte Themenebene.
 Nur aktuelle automatische Labels, die nach Unicode-NFKC, `casefold` und Whitespace-Normalisierung exakt
-einem bekannten Kandidaten oder einem dokumentierten kombinierten Namen entsprechen, liefern Label-Evidenz.
+einem bekannten Kandidaten, einem dokumentierten kombinierten Namen oder einer gepflegten Motive-Familie entsprechen, liefern Label-Evidenz.
+Die lokale Zero-Shot-Benennung prüft zunächst einzelne Motive, bei Konkurrenz verwandter Kandidaten
+zusätzlich die stärkste Motive-Familie pro Bild. Ein breiter Familienname braucht weiterhin mindestens
+0,20 mittlere Ähnlichkeit, mindestens 70% eindeutig unterstützende Bilder und mindestens 0,025 Abstand
+zur zweitstärksten Familie; die Schwellen sind nicht kalibrierte Wahrscheinlichkeiten. Bei fehlender
+Textevidenz oder uneindeutigen Motiven bleiben neutrale Namen samt Status erhalten. Ein neuer
+Benennungsstand aktualisiert die Labels aus den vorhandenen lokalen Embeddings ohne erneute Blatt-
+Clusterung oder Änderung der gespeicherten Geometrie.
 Damit Eltern tatsächlich breitere Themen als die Blattgruppen (DBSCAN-Schwelle 0,72) repräsentieren,
 benötigen gleiche Labels mindestens 0,62 Kosinusähnlichkeit der normalisierten Mittelwerte
 der Kernbild-Embeddings; andere Labels derselben gepflegten Kandidatenfamilie benötigen mindestens 0,68.

@@ -256,3 +256,40 @@ def test_v2_improves_balanced_synthetic_coverage_without_false_confident_labels(
 
     assert (prior_correct, current_correct) == (6, 8)
     assert (prior_false_confident, current_false_confident) == (3, 0)
+
+
+@pytest.mark.parametrize("name", ["Porträts", "Gruppenfotos", "Wald", "Berge",
+                                 "Städte und Straßen", "Seen und Flüsse"])
+def test_expanded_common_motifs_are_descriptive(name):
+    cluster, _ = label_for([candidate_vector(name)] * 4)
+    assert cluster["name"] == name
+    assert cluster["label_status"] == "automatic"
+
+
+def test_family_consensus_names_ambiguous_related_motifs_without_guessing():
+    forest = candidate_vector("Wald")
+    mountain = candidate_vector("Berge")
+    hiking = candidate_vector("Wandern")
+    # These are tied at the individual label level, but clearly nature.
+    for images in ([forest + mountain] * 4,
+                   [forest, mountain, hiking, forest + mountain]):
+        named, _ = label_for(images)
+        assert named["name"] == "Draußen und Natur"
+        assert named["label_status"] == "automatic"
+
+    cross_family = candidate_vector("Dokumente") + forest
+    uncertain, _ = label_for([cross_family] * 4)
+    assert uncertain["label_status"] == "uncertain"
+    assert uncertain["name"] == "Cluster 1"
+    assert cached_labels_are_current([uncertain], True)
+
+
+def test_same_family_split_is_broadly_named_but_unrelated_split_remains_mixed():
+    groups, _ = label_for([candidate_vector("Porträts")] * 2 +
+                          [candidate_vector("Gruppenfotos")] * 2)
+    assert groups["name"] == "Menschen"
+    mixed, _ = label_for([candidate_vector("Porträts")] * 2 +
+                         [candidate_vector("Dokumente")] * 2)
+    assert mixed["name"] == "Verschiedene Motive"
+    assert mixed["label_status"] == "mixed"
+    assert cached_labels_are_current([mixed], True)

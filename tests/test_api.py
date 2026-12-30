@@ -372,6 +372,46 @@ def test_api_real_density_layout_groups_related_leaves_at_parent_level(
     filtered = client.get("/api/clusters?year=2020").json()["metaclusters"][0]
     assert filtered["id"] == theme["id"]
     assert filtered["cluster_count"] == 1 and filtered["count"] == 3
+    assert result["label_summary"]["automatic"] == 2
+
+    # Simulate a label upgrade on an existing layout. It must not recluster
+    # or change any underlying coordinates, assignments or timestamps.
+    cached = ctx.s.repo.get_latest_cluster_layout(model_id)
+    clusters = json.loads(cached["clusters_json"])
+    for group in clusters:
+        group["label_version"] = "old"
+        group["name"] = "Cluster ALT"
+    ctx.s.repo.update_cluster_labels(model_id, cached["fingerprint"], clusters)
+
+    def unexpected_layout(*args, **kwargs):
+        raise AssertionError("label refresh must not recompute the layout")
+
+    monkeypatch.setattr("visual_atlas.api.layout_embeddings", unexpected_layout)
+    refreshed = client.get("/api/clusters").json()
+    assert refreshed["metaclusters"][0]["id"] == theme["id"]
+    assert refreshed["label_summary"]["automatic"] == 2
+    assert refreshed["computed_at"] == result["computed_at"]
+    def geometry(payload):
+        return {leaf["id"]: (leaf["x"], leaf["y"], leaf["radius"], leaf["map_points"])
+                for leaf in payload["clusters"]}
+    assert geometry(refreshed) == geometry(page)
+
+    # A missing optional encoder must not destroy the image layout or error
+    # on the request. A neutral label is the correct explicit fallback.
+    from visual_atlas.semantic_labels import label_clusters as real_labeler
+    monkeypatch.setattr("visual_atlas.api.label_clusters", real_labeler)
+    def unavailable_factory():
+        raise RuntimeError("local encoder missing")
+    monkeypatch.setattr(ctx.s.sync, "embedder_factory", unavailable_factory)
+    renewed = ctx.s.repo.get_latest_cluster_layout(model_id)
+    stale = json.loads(renewed["clusters_json"])
+    for group in stale:
+        group["label_version"] = "old"
+    ctx.s.repo.update_cluster_labels(model_id, renewed["fingerprint"], stale)
+    fallback = client.get("/api/clusters").json()
+    assert fallback["label_summary"]["unavailable"] == 2
+    assert geometry(fallback) == geometry(page)
+    assert fallback["computed_at"] == result["computed_at"]
 
 
 def test_cluster_geometry_paginates_beyond_500_and_can_be_loaded_by_theme(
