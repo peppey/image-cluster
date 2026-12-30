@@ -1098,11 +1098,28 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         cached = None if force else repo.get_cluster_layout(model_id, fingerprint)
         cached_clusters = json.loads(cached["clusters_json"]) if cached else None
         text_encoder_available = openclip.is_available()
-        if cached_clusters is not None and cached_labels_are_current(
-                cached_clusters, text_encoder_available):
+        def refresh_labels(groups):
+            try:
+                embedder = ctx.s.sync.embedder_factory()
+            except Exception:
+                # The local image vectors remain usable even when the optional
+                # text encoder cannot be constructed.
+                embedder = None
+            label_clusters(groups, ids, matrix, model_id, model["version"], embedder,
+                           ctx.s.root / "models")
+
+        if cached_clusters is not None:
             clusters = cached_clusters
             layout_diagnostics = json.loads(cached["diagnostics_json"])
             computed_at = cached["computed_at"]
+            if not cached_labels_are_current(clusters, text_encoder_available):
+                members: dict[str, list[int]] = {}
+                for cluster_id, image_id in repo.cluster_members(model_id):
+                    members.setdefault(cluster_id, []).append(image_id)
+                for cluster in clusters:
+                    cluster["member_ids"] = members.get(cluster["id"], [])
+                refresh_labels(clusters)
+                repo.update_cluster_labels(model_id, fingerprint, clusters)
         else:
             previous = repo.get_latest_cluster_layout(model_id)
             previous_clusters = json.loads(previous["clusters_json"]) if previous else None
@@ -1112,9 +1129,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                                        person_ids=person_ids, person_weight=person_weight)
             clusters = layout["clusters"]
             layout_diagnostics = layout["diagnostics"]
-            embedder = ctx.s.sync.embedder_factory()
-            label_clusters(clusters, ids, matrix, model_id, model["version"], embedder,
-                           ctx.s.root / "models")
+            refresh_labels(clusters)
             repo.store_cluster_layout(model_id, fingerprint, clusters, layout["points"],
                                       layout_diagnostics)
             computed_at = repo.get_cluster_layout(model_id, fingerprint)["computed_at"]
@@ -1215,7 +1230,10 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             {key: value for key, value in cluster.items() if key != "member_ids"}
             for cluster in selected_clusters
         ]
+        label_summary = {status: sum(cluster.get("label_status") == status for cluster in visible)
+                         for status in ("automatic", "uncertain", "mixed", "unavailable")}
         response = {"semantic": True, "model_id": model_id, "clusters": public_clusters,
+                    "label_summary": label_summary,
                     "metaclusters": [] if metacluster_id is not None else metaclusters,
                     "cluster_total": cluster_total, "next_offset": next_offset,
                     "outliers": outliers, "outlier_count": outlier_count,

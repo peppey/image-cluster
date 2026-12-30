@@ -11,8 +11,8 @@ import numpy as np
 
 from .embeddings.base import ImageEmbedder, l2_normalize
 
-LABEL_VERSION = "2"
-VOCABULARY_VERSION = "2"
+LABEL_VERSION = "3"
+VOCABULARY_VERSION = "3"
 PROMPT_TEMPLATES = (
     "a photo of {topic}",
     "a photograph showing {topic}",
@@ -51,7 +51,36 @@ CANDIDATES = (
     ("Schilder", "signs, signposts, or street signs", "objects"),
     ("Märkte", "outdoor market stalls with goods for sale", "activities"),
     ("Feuerwerk", "fireworks lighting up the night sky", "celebrations"),
+    ("Porträts", "a portrait photo of a person", "people"),
+    ("Gruppenfotos", "a group of people posing together for a photo", "people"),
+    ("Menschen im Alltag", "people going about daily life", "people"),
+    ("Wald", "a forest, woodland, or trees in a forest", "outdoors"),
+    ("Berge", "mountain peaks or mountain scenery", "outdoors"),
+    ("Städte und Straßen", "city streets, cityscapes, or urban scenes", "buildings"),
+    ("Sehenswürdigkeiten", "landmarks, monuments, or historical sights", "buildings"),
+    ("Wohnräume", "living rooms, bedrooms, or furnished domestic rooms", "home"),
+    ("Seen und Flüsse", "a lake, river, or freshwater landscape", "water"),
+    ("Kleidung und Accessoires", "clothes, shoes, bags, or fashion accessories", "objects"),
 )
+
+FAMILY_NAMES = {
+    "celebrations": "Feiern",
+    "food": "Essen und Trinken",
+    "outdoors": "Draußen und Natur",
+    "documents": "Dokumente",
+    "animals": "Tiere",
+    "plants": "Pflanzen",
+    "home": "Wohnen",
+    "buildings": "Gebäude",
+    "water": "Wasser",
+    "activities": "Aktivitäten",
+    "transport": "Verkehr und Reisen",
+    "creative": "Kreatives",
+    "screens": "Bildschirme",
+    "seasons": "Jahreszeiten",
+    "objects": "Gegenstände",
+    "people": "Menschen",
+}
 
 COMPATIBLE_PAIRS = {
     frozenset(("Wandern", "Natur und Landschaften")): "Wanderungen und Natur",
@@ -63,7 +92,7 @@ def _label_version() -> str:
     return f"{LABEL_VERSION}:{VOCABULARY_VERSION}"
 
 
-def _text_embeddings(embedder: ImageEmbedder, model_id: str, model_version: str,
+def _text_embeddings(embedder: ImageEmbedder | None, model_id: str, model_version: str,
                      cache_dir: Path | None) -> np.ndarray:
     prompts = [template.format(topic=topic) for _, topic, _ in CANDIDATES
                for template in PROMPT_TEMPLATES]
@@ -82,6 +111,8 @@ def _text_embeddings(embedder: ImageEmbedder, model_id: str, model_version: str,
         except Exception:
             pass
 
+    if embedder is None:
+        raise ValueError("Textmodell lokal nicht verfügbar.")
     vectors = np.asarray(embedder.embed_texts(prompts), dtype=np.float32)
     if (vectors.ndim != 2 or len(vectors) != len(prompts) or vectors.shape[1] == 0
             or not np.isfinite(vectors).all()
@@ -140,21 +171,48 @@ def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
     if (shares[first] >= 0.25 and shares[second] >= 0.25
             and shares[first] + shares[second] >= 0.75):
         pair = frozenset((CANDIDATES[first][0], CANDIDATES[second][0]))
-        return COMPATIBLE_PAIRS.get(pair, "Verschiedene Motive")
-    if (scores[best_index] < 0.20 or shares[best_index] < 0.70
-            or scores[best_index] - scores[second_index] < 0.025):
-        return fallback
-    return best_name
+        combined = COMPATIBLE_PAIRS.get(pair)
+        if combined:
+            return combined
+        if CANDIDATES[first][2] != CANDIDATES[second][2]:
+            return "Verschiedene Motive"
+    if (scores[best_index] >= 0.20 and shares[best_index] >= 0.70
+            and scores[best_index] - scores[second_index] >= 0.025):
+        return best_name
+
+    # Related candidates can compete without making a broader theme ambiguous.
+    # Maxima, rather than sums, do not favor a family simply for having more labels.
+    families = tuple(sorted({family for _, _, family in CANDIDATES}))
+    family_indices = [[i for i, (_, _, family) in enumerate(CANDIDATES)
+                       if family == key] for key in families]
+    family_scores = np.column_stack([similarities[:, indices].max(axis=1)
+                                     for indices in family_indices])
+    family_ranking = np.argsort(-family_scores, axis=1, kind="stable")
+    family_winners = family_ranking[:, 0]
+    family_supported = ((family_scores[rows, family_winners] >= 0.20) &
+        (family_scores[rows, family_winners] -
+         family_scores[rows, family_ranking[:, 1]] >= 0.025))
+    family_shares = np.bincount(family_winners[family_supported],
+                                minlength=len(families)) / len(image_vectors)
+    means = family_scores.mean(axis=0)
+    family_order = np.argsort(-means, kind="stable")
+    best, second = int(family_order[0]), int(family_order[1])
+    if (len(family_indices[best]) >= 2 and means[best] >= 0.20
+            and family_shares[best] >= 0.70 and means[best] - means[second] >= 0.025):
+        return FAMILY_NAMES[families[best]]
+    return fallback
 
 
 def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarray,
-                   model_id: str, model_version: str, embedder: ImageEmbedder,
+                   model_id: str, model_version: str, embedder: ImageEmbedder | None,
                    cache_dir: Path | None = None) -> bool:
     """Setze deterministische Namen aus allen Cluster-Mitgliedern; False ohne Text-Encoder."""
     if not clusters:
         return True
     try:
         texts = _text_embeddings(embedder, model_id, model_version, cache_dir)
+        if matrix.ndim != 2 or matrix.shape[1] != texts.shape[1]:
+            raise ValueError("Text- und Bildvektoren sind nicht kompatibel.")
     except Exception:
         for ordinal, cluster in enumerate(clusters, 1):
             cluster.update(name=f"Cluster {ordinal}", label_version=_label_version(),
@@ -168,12 +226,14 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
                    if member in positions]
         name = (_assign_name(matrix[members], texts, ordinal)
                 if members and len(members) == len(member_ids) else f"Cluster {ordinal}")
-        cluster.update(name=name, label_version=_label_version(), label_status="automatic")
+        status = ("uncertain" if name == f"Cluster {ordinal}" else
+                  "mixed" if name == "Verschiedene Motive" else "automatic")
+        cluster.update(name=name, label_version=_label_version(), label_status=status)
     return True
 
 
 def cached_labels_are_current(clusters: Sequence[dict], text_encoder_available: bool) -> bool:
     return all(cluster.get("label_version") == _label_version() and
-               (cluster.get("label_status") == "automatic" or
+               (cluster.get("label_status") in {"automatic", "uncertain", "mixed"} or
                 (cluster.get("label_status") == "unavailable" and not text_encoder_available))
                for cluster in clusters)

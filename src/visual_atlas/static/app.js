@@ -874,6 +874,8 @@ views.clusters = async (el) => {
     el.innerHTML = `<div class="row"><h1 class="grow">Fotos nach Themen</h1>
         ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
       <p class="search-intro">Entdecke deine Fotos, automatisch nach ähnlichen Motiven gruppiert.</p>
+      ${data.label_summary?.unavailable ? `<p class="small muted">Für ${data.label_summary.unavailable} Gruppen ist das lokale Textmodell nicht verfügbar. Deine Fotos bleiben trotzdem gruppiert.</p>` : ""}
+      ${data.label_summary?.uncertain || data.label_summary?.mixed ? `<p class="small muted">${(data.label_summary.uncertain || 0) + (data.label_summary.mixed || 0)} Gruppen haben noch keinen eindeutigen Namen. Neutrale Bezeichnungen vermeiden falsche Vermutungen.</p>` : ""}
       <div class="filters">${yearSelect()}
         <span class="muted">${data.core_count + data.assigned_count} Fotos in Themen · ${data.outlier_count} ohne Thema</span>
         ${sessionInfo.admin ? `<a href="#settings">Einstellungen der Themenkarte</a>` : ""}</div>
