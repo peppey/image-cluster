@@ -40,6 +40,55 @@ vm.runInThisContext(source);
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_model_controls_show_ready_status_and_advanced_import(self):
+        self.run_js(r"""
+const allReady = {yunet_available:true,sface_available:true,download_models:{
+  yunet:{version:"v1",license:"MIT",size:100,attribution:"Fixture",commit:"xyz"},
+  sface:{version:"v2",license:"Apache-2.0",size:200,attribution:"Fixture",commit:"abc"}}};
+const html = faceModelControlsHtml(allReady);
+const [standard,advanced] = html.split('<details class="technical-details" id="face-model-advanced"');
+assert(standard.includes("Beide Modelle sind lokal vorhanden"));
+assert(!standard.includes("ONNX-Datei auswählen"));
+assert(standard.includes('id="face-yunet-download" hidden disabled'));
+assert(standard.includes('id="face-sface-download" hidden disabled'));
+assert(!advanced.startsWith(' open'));
+assert(advanced.includes("ONNX-Datei auswählen"));
+assert(advanced.includes("Prüfsumme muss unabhängig bezogen werden"));
+assert(advanced.includes("Apache-2.0") && advanced.includes("OpenCV Zoo commit"));
+const missing = {...allReady,sface_available:false};
+const missingHtml = faceModelControlsHtml(missing);
+assert(missingHtml.includes("fehlen noch lokale Modelle"));
+assert(missingHtml.includes('id="face-yunet-download" hidden disabled'));
+assert(!missingHtml.includes('id="face-sface-download" hidden disabled'));
+assert(faceModelControlsHtml({...missing,error:"Model missing"}).includes('id="face-model-advanced" open'));
+assert(!faceModelControlsHtml({...allReady,error:"Other error"}).includes('id="face-model-advanced" open'));
+// Status transitions are pure local DOM updates, with no fetch/consent side effects.
+applyFaceModelStatus(missing, document, true);
+assert(element("#face-sface-download").disabled && !element("#face-sface-download").hidden);
+assert(element("#face-yunet-import").disabled && element("#face-sface-import").disabled);
+applyFaceModelStatus(missing, document, false);
+assert(!element("#face-sface-download").disabled);
+assert(element("#face-yunet-download").disabled && element("#face-yunet-download").hidden);
+applyFaceModelStatus(allReady, document, false);
+assert(element("#face-sface-download").disabled && element("#face-sface-download").hidden);
+assert(!element("#face-yunet-import").disabled && !element("#face-sface-import").disabled);
+assert(element("#face-model-summary").textContent.includes("Beide Modelle"));
+assert(element("#face-sface-status").textContent === "Lokales Modell vorhanden");
+""")
+
+    def test_manual_model_import_requires_explicit_consent(self):
+        self.run_js(r"""
+(async()=>{
+  let requests=[];
+  fetch=async (path,opts)=>{requests.push([path,JSON.parse(opts.body)]);return {ok:true,json:async()=>({cancelled:true})}};
+  global.confirm=()=>false;
+  await pickFaceModel("yunet"); assert.equal(requests.length,0);
+  global.confirm=()=>true;
+  await pickFaceModel("yunet");
+  assert.deepEqual(requests,[["/api/faces/models/import",{kind:"yunet",trusted:true}]]);
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
     def test_suggestion_scan_continues_empty_page_then_stops_and_cancels(self):
         self.run_js(r"""
 (async () => {
