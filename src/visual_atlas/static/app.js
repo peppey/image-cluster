@@ -223,6 +223,8 @@ async function startSync(ids, render, onDone) {
 const views = {};
 
 let lastSuggestionPerson = "";
+// An explicit, session-local review choice; confirmed identities never change.
+let broaderFaceReview = false;
 let refreshPersonSuggestions = null;
 let refreshPersonStacks = null;
 function namedStackHtml(item) {
@@ -240,12 +242,13 @@ function unnamedStackHtml(group, index) {
     <span class="photo-stack">${sample}</span>
     <strong>${unknown ? "Unbekannt gelassen" : `Unbenannt ${esc(group.ordinal || index + 1)}`}</strong>
     <span class="small muted">${esc(count)} ${count === 1 ? "Gesicht" : "Gesichter"} · ${unknown ? "manuell prüfen" : count > 1 ? "Möglicherweise dieselbe Person" : "Noch nicht zugeordnet"}</span>
-    ${unknown ? "" : '<span class="small muted">unsicherer Vorschlag</span>'}</button>
+    ${unknown ? "" : group.tier === "broader" ? '<span class="small muted">Erweiterter, besonders unsicherer Vorschlag</span>' : '<span class="small muted">unsicherer Vorschlag</span>'}</button>
     <div class="stack-review" hidden></div></section>`;
 }
 function unnamedStackReviewHtml(group, index) {
   const faces = group.reviewFaces || group.faces;
   return `<p class="small muted">Bitte jedes Gesicht selbst prüfen und einzeln einer Person zuordnen. Der Stapel ist kein Identitätsnachweis.</p>
+    ${group.tier === "broader" ? '<p class="face-notice">Erweiterter Prüfstapel: Die Ähnlichkeit ist weniger eindeutig. Bitte jedes Foto einzeln besonders sorgfältig prüfen.</p>' : ""}
     <div class="stack-review-grid">${faces.map((item, n) => {
       const crop = faceCrop(item.face, item.image);
       return `<section class="stack-review-face">
@@ -260,10 +263,10 @@ function unnamedStackReviewHtml(group, index) {
 function personSuggestionPageHtml(page) {
   const items = page.items || [];
   if (!page.references) return `<p class="muted">Zuerst ein ausreichend gut erkanntes Gesicht dieser Person selbst zuordnen.</p>`;
-  return items.map(item => `<section class="person-card" data-suggestion-face="${esc(item.face.id)}">
+  return items.map(item => `<section class="person-card" data-suggestion-face="${esc(item.face.id)}" data-suggestion-broader="${item.tier === "broader"}">
     ${faceCrop(item.face, item.image) || `<img alt="Bild zur Prüfung" loading="lazy" src="/api/images/${encodeURIComponent(item.image.id)}/thumbnail">`}
-    <p>${item.tier === "tentative" ? "Zusätzlicher unsicherer Vorschlag" : "Unsicherer Vorschlag"} · Bild ${esc(item.image.id)}</p>
-    ${item.tier === "tentative" ? `<p class="small muted">Ähnlich zu einem von ${esc(item.reference_count)} bestätigten Beispielfotos; bitte besonders sorgfältig prüfen.</p>` : ""}
+    <p>${item.tier === "broader" ? "Besonders unsicherer Zusatzvorschlag" : item.tier === "tentative" ? "Zusätzlicher unsicherer Vorschlag" : "Unsicherer Vorschlag"} · Bild ${esc(item.image.id)}</p>
+    ${item.tier === "broader" ? `<p class="face-notice">Ähnlich zu ${item.reference_count === 1 ? "einem bestätigten Beispielfoto" : `einem von ${esc(item.reference_count)} bestätigten Beispielfotos`}; erhöhte Verwechslungsgefahr. Bitte selbst genau prüfen.</p>` : item.tier === "tentative" ? `<p class="small muted">Ähnlich zu einem von ${esc(item.reference_count)} bestätigten Beispielfotos; bitte besonders sorgfältig prüfen.</p>` : ""}
     <div class="face-actions"><button data-suggestion-action="accept">Bestätigen</button>
       <button class="secondary" data-suggestion-action="reject">Nicht diese Person</button></div></section>`).join("") ||
     `<p class="muted">${page.next_after ? "In diesem Abschnitt keine eindeutigen Vorschläge. Weitere Bilder können geprüft werden." : "Keine weiteren eindeutigen Vorschläge gefunden."}</p>`;
@@ -317,6 +320,8 @@ views.persons = async (el) => {
   }
   const people = context.people;
   el.insertAdjacentHTML("beforeend", `<section id="person-stack-overview" class="panel">
+    <label class="row"><input type="checkbox" id="broader-face-review" ${broaderFaceReview ? "checked" : ""}> Mehr unsichere Ähnlichkeitstreffer prüfen</label>
+    <p class="small muted">Optional: mehr mögliche Stapel und Vorschläge, auch mit einem bestätigten Beispielfoto. Ähnlichkeit ist kein Identitätsnachweis; höhere Verwechslungsgefahr. Es wird nichts automatisch benannt oder zugeordnet.</p>
     <h2>Benannte Personen</h2><p class="small muted">Nur Fotos mit bestätigten Zuordnungen.</p>
     <div class="person-stack-grid" id="named-stacks"></div><p id="named-stack-status" class="small muted" role="status">Personen werden geladen …</p>
     <button class="secondary" id="named-stack-more" hidden>Weitere Personen</button>
@@ -410,7 +415,7 @@ views.persons = async (el) => {
     unnamedStatus.textContent = "Gesichter werden lokal geprüft …";
     try {
       const after = reset ? "" : unnamedAfter;
-      const page = await api(`/faces/unnamed-stacks?after=${encodeURIComponent(after)}&limit=100`);
+      const page = await api(`/faces/unnamed-stacks?after=${encodeURIComponent(after)}&limit=100${broaderFaceReview ? "&broader=true" : ""}`);
       if (token !== generation || !overview.isConnected) return;
       if (page.status !== "ok") {
         keepSuggestionPosition($("#person-suggestions", el), () => {
@@ -441,7 +446,7 @@ views.persons = async (el) => {
     if (reset) panel.textContent = "Fotos im Stapel werden geladen …";
     const more = $("[data-more-stack]", panel); if (more) more.disabled = true;
     try {
-      const page = await api(`/faces/unnamed-stacks/${encodeURIComponent(group.group_id)}/members?offset=${offset}&limit=30`);
+      const page = await api(`/faces/unnamed-stacks/${encodeURIComponent(group.group_id)}/members?offset=${offset}&limit=30${broaderFaceReview ? "&broader=true" : ""}`);
       if (token !== generation || !panel.isConnected) return;
       if (page.status !== "ok" || page.total !== group.face_count) {
         panel.textContent = "Der Stapel hat sich geändert. Bitte die Personenübersicht erneut laden."; return;
@@ -503,6 +508,12 @@ views.persons = async (el) => {
     generation++; namedBusy = unnamedBusy = false;
     void loadNamed(true); void loadUnnamed(true);
   };
+  const broaderControl = $("#broader-face-review", overview);
+  if (broaderControl) broaderControl.onchange = () => {
+    broaderFaceReview = broaderControl.checked;
+    refreshPersonStacks?.();
+    if (lastSuggestionPerson) refreshPersonSuggestions?.(lastSuggestionPerson, false, true);
+  };
   void loadNamed(); void loadUnnamed();
   if (people.length) {
     const suggestions = $("#person-suggestions", el), select = $("#suggestion-person", suggestions);
@@ -519,7 +530,7 @@ views.persons = async (el) => {
       (button || (more.hidden ? $("#suggestion-refresh", suggestions) : more))?.focus({preventScroll:true});
     };
     function search(reset = false, preserve = false) {
-      const token = ++request, person = select.value;
+      const token = ++request, person = select.value, broader = broaderFaceReview;
       preserveInterrupted = preserve;
       lastSuggestionPerson = person;
       const oldOrder = preserve ? displayed.map(item => item.face.id) : [];
@@ -538,7 +549,7 @@ views.persons = async (el) => {
         const collected = new Map(); let lastPage = null;
         try {
           await scanPersonSuggestionPages({cursor, active, target: 10, through,
-            load: after => api(`/people/${encodeURIComponent(person)}/suggestions?limit=50&after=${encodeURIComponent(after)}`),
+            load: after => api(`/people/${encodeURIComponent(person)}/suggestions?limit=50&after=${encodeURIComponent(after)}${broader ? "&broader=true" : ""}`),
             onPage: (page, next, continuing) => {
               lastPage = page;
               const items = page.items || [];
@@ -592,10 +603,10 @@ views.persons = async (el) => {
     select.onchange = () => search(true);
     $("#suggestion-refresh", suggestions).onclick = () => search(true, true);
     more.onclick = () => preserveInterrupted ? search(true, true) : search(false);
-    refreshPersonSuggestions = (person, reveal = false) => {
+    refreshPersonSuggestions = (person, reveal = false, modeChanged = false) => {
       if (!suggestions.isConnected || !people.some(p => p.id === person)) return;
       const same = select.value === person;
-      select.value = person; void search(true, same);
+      select.value = person; void search(true, same && !modeChanged);
       if (reveal) {
         suggestions.scrollIntoView({block:"start",behavior:"instant"});
         select.focus({preventScroll:true});
@@ -611,7 +622,8 @@ views.persons = async (el) => {
       card.querySelectorAll("button").forEach(b => b.disabled = true);
       try {
         await api(`/faces/${encodeURIComponent(id)}/suggestion/decision`, {
-          method: "POST", body: { person_id: person, accept } });
+          method: "POST", body: { person_id: person, accept,
+            ...(card.dataset.suggestionBroader === "true" ? { broader: true } : {}) } });
         toast(accept ? "Zuordnung bestätigt." : "Vorschlag abgelehnt.");
         if (suggestions.isConnected && select.value === person) {
           results.style.minHeight = `${results.getBoundingClientRect().height}px`;
@@ -1615,7 +1627,7 @@ async function inspectFaces(image) {
     const result = await api(`/images/${encodeURIComponent(image.id)}/faces`);
     const suggestions = await Promise.all(result.faces.map(async face => {
       if (face.state !== "unreviewed") return null;
-      try { return (await api(`/faces/${encodeURIComponent(face.id)}/suggestion`)).suggestion; }
+      try { return (await api(`/faces/${encodeURIComponent(face.id)}/suggestion${broaderFaceReview ? "?broader=true" : ""}`)).suggestion; }
       catch (e) { return { error: e.message }; }
     }));
     if (request !== faceInspectionRequest) return;
@@ -1629,10 +1641,10 @@ async function inspectFaces(image) {
           <p>${assigned ? `Person: ${esc(assigned.name)}` : "Keine bestätigte Person"}</p>
           <p class="small muted">Erkennungsqualität: ${Number.isFinite(face.quality) ? Number(face.quality).toFixed(2) : "unbekannt"} ·
             Unsicherheit: ${Number.isFinite(face.uncertainty) ? Number(face.uncertainty).toFixed(2) : "unbekannt"}</p>
-          ${suggested ? `<p class="face-notice">${suggestion.tier === "tentative" ? "Zusätzlicher unsicherer Vorschlag" : "Unsicherer Vorschlag"}: <b>${esc(suggested.name)}</b><br>
+          ${suggested ? `<p class="face-notice">${suggestion.tier === "broader" ? "Besonders unsicherer Zusatzvorschlag" : suggestion.tier === "tentative" ? "Zusätzlicher unsicherer Vorschlag" : "Unsicherer Vorschlag"}: <b>${esc(suggested.name)}</b><br>
             <span class="small muted">Ähnlichkeit ${Number.isFinite(suggestion.similarity) ? Number(suggestion.similarity).toFixed(2) : "unbekannt"} – keine Identitätswahrscheinlichkeit.</span></p>
-            <button data-face-action="confirm" data-suggested="${esc(suggested.id)}">Vorschlag bestätigen</button>
-            <button class="secondary" data-face-action="reject" data-suggested="${esc(suggested.id)}">Nicht diese Person</button>` :
+            <button data-face-action="confirm" data-suggested="${esc(suggested.id)}" data-broader="${suggestion.tier === "broader"}">Vorschlag bestätigen</button>
+            <button class="secondary" data-face-action="reject" data-suggested="${esc(suggested.id)}" data-broader="${suggestion.tier === "broader"}">Nicht diese Person</button>` :
             `<p class="small muted">${esc(suggestion?.error ? "Vorschlag nicht verfügbar: " + suggestion.error : "Kein eindeutiger Vorschlag.")}</p>`}
           <div class="face-actions"><select class="face-person" aria-label="Person für Gesicht ${n + 1}">
             <option value="">Person wählen</option>${personOptions(context.people, face.person_id)}</select>
@@ -1656,7 +1668,8 @@ async function inspectFaces(image) {
       try {
         if (action === "unknown") await api(`/faces/${encodeURIComponent(id)}/unknown`, { method: "POST" });
         else if (["confirm", "reject"].includes(action)) await api(`/faces/${encodeURIComponent(id)}/suggestion/decision`, {
-          method: "POST", body: { person_id, accept: action === "confirm" } });
+          method: "POST", body: { person_id, accept: action === "confirm",
+            ...(button.dataset.broader === "true" ? { broader: true } : {}) } });
         else await api(`/faces/${encodeURIComponent(id)}/assignment`, { method: "PUT", body: { person_id } });
         if (person_id && action !== "unknown") {
           lastSuggestionPerson = person_id;

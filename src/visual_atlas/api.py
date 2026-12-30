@@ -118,6 +118,7 @@ class FaceAssignmentBody(BaseModel):
 
 class FaceSuggestionDecisionBody(FaceAssignmentBody):
     accept: StrictBool
+    broader: StrictBool = False
 
 
 class LanPasswordBody(BaseModel):
@@ -899,17 +900,19 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             return store.named_stacks(offset=offset, limit=limit)
 
     @app.get("/api/faces/unnamed-stacks")
-    def unnamed_face_stacks(after: str = Query("", max_length=64), limit: int = Query(100, ge=1, le=100)):
+    def unnamed_face_stacks(after: str = Query("", max_length=64), limit: int = Query(100, ge=1, le=100),
+                            broader: bool = False):
         with face_access() as store:
-            page = store.unnamed_stacks(after=after, limit=limit)
+            page = store.unnamed_stacks(after=after, limit=limit, broader=broader)
             for group in page["items"]:
                 group["faces"] = [{**item, "face": asdict(item["face"])} for item in group["faces"]]
             return page
 
     @app.get("/api/faces/unnamed-stacks/{group_id}/members")
-    def unnamed_stack_members(group_id: str, offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=50)):
+    def unnamed_stack_members(group_id: str, offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=50),
+                              broader: bool = False):
         with face_access() as store:
-            page = store.unnamed_stack_members(group_id, offset=offset, limit=limit)
+            page = store.unnamed_stack_members(group_id, offset=offset, limit=limit, broader=broader)
             page["items"] = [{**item, "face": asdict(item["face"])} for item in page["items"]]
             return page
 
@@ -920,16 +923,16 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
 
     @app.get("/api/people/{person_id}/suggestions")
     def person_suggestions(person_id: str, after: str = Query("", max_length=64),
-                           limit: int = Query(50, ge=1, le=50)):
+                           limit: int = Query(50, ge=1, le=50), broader: bool = False):
         with face_access() as store:
-            page = store.person_suggestions(person_id, after=after, limit=limit)
+            page = store.person_suggestions(person_id, after=after, limit=limit, broader=broader)
             page["items"] = [{**item, "face": asdict(item["face"])} for item in page["items"]]
             return page
 
     @app.post("/api/faces/{face_id}/suggestion/decision")
     def face_suggestion_decision(face_id: str, body: FaceSuggestionDecisionBody):
         with face_access() as store:
-            store.decide_suggestion(face_id, body.person_id, accept=body.accept)
+            store.decide_suggestion(face_id, body.person_id, accept=body.accept, broader=body.broader)
             return {"ok": True}
 
     @app.get("/api/images/{image_id}/faces")
@@ -940,9 +943,9 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             return {"faces": [asdict(face) for face in store.faces_for_image(image_id)]}
 
     @app.get("/api/faces/{face_id}/suggestion")
-    def face_suggestion(face_id: str):
+    def face_suggestion(face_id: str, broader: bool = False):
         with face_access() as store:
-            suggestion = store.suggest(face_id)
+            suggestion = store.suggest(face_id, broader=broader)
             return {"suggestion": asdict(suggestion) if suggestion else None}
 
     @app.put("/api/faces/{face_id}/assignment")

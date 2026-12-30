@@ -955,6 +955,11 @@ _STRONG_MARGIN = 0.10
 _TENTATIVE_SIMILARITY = 0.78
 _TENTATIVE_LOWER_QUALITY_SIMILARITY = 0.82
 _TENTATIVE_MARGIN = 0.15
+# Explicit expanded-review mode only; not a new identity threshold.
+_BROADER_SIMILARITY = 0.72
+_BROADER_LOWER_QUALITY_SIMILARITY = 0.82
+_BROADER_MARGIN = 0.18
+
 
 
 def _stored_face_vector(row: sqlite3.Row) -> np.ndarray | None:
@@ -1257,7 +1262,7 @@ class FaceStore:
             raise ValueError("Aktuelles Gesicht nicht gefunden")
         return row
 
-    def suggest(self, face_id: str) -> Suggestion | None:
+    def suggest(self, face_id: str, *, broader: bool = False) -> Suggestion | None:
         """Local review proposals from the best confirmed example, never an identity inference.
 
         The original strong band remains unchanged. Two distinct, current,
@@ -1303,7 +1308,11 @@ class FaceStore:
                                else _TENTATIVE_LOWER_QUALITY_SIMILARITY)
         tentative = (references >= 2 and similarity >= tentative_threshold
                      and (margin is None or margin >= _TENTATIVE_MARGIN))
-        if not strong and not tentative:
+        broader_threshold = (_BROADER_SIMILARITY if candidate["quality"] >= _REFERENCE_QUALITY
+                             else _BROADER_LOWER_QUALITY_SIMILARITY)
+        expanded = (broader and similarity >= broader_threshold
+                    and (margin is None or margin >= _BROADER_MARGIN))
+        if not strong and not tentative and not expanded:
             return None
         # A rejected winner must not promote a weaker, ambiguous runner-up.
         if c.execute("SELECT 1 FROM face_suggestion_rejections WHERE face_id=? AND person_id=?",
@@ -1315,9 +1324,11 @@ class FaceStore:
                      WHERE image_id=? AND person_id=? AND state='assigned'""",
                      (candidate["image_id"], person)).fetchone():
             return None
-        return Suggestion(person, similarity, margin, "strong" if strong else "tentative", references)
+        return Suggestion(person, similarity, margin,
+                          "strong" if strong else "tentative" if tentative else "broader", references)
 
-    def person_suggestions(self, person_id: str, *, after: str = "", limit: int = 50) -> dict:
+    def person_suggestions(self, person_id: str, *, after: str = "", limit: int = 50,
+                           broader: bool = False) -> dict:
         """Review a bounded window of current, unreviewed candidates (not a complete ranking)."""
         self._check_model()
         if not 1 <= limit <= 50 or len(after) > 64:
@@ -1343,14 +1354,15 @@ class FaceStore:
             ORDER BY d.id LIMIT ?""", (after, _MIN_SUGGESTION_QUALITY, self.model_hash, person_id, limit + 1)).fetchall()
         items = []
         for row in rows[:limit]:
-            suggestion = self.suggest(row["id"])
+            suggestion = self.suggest(row["id"], broader=broader)
             if suggestion is not None and suggestion.person_id == person_id:
                 items.append({"face": _face(row), "image": {"id": row["image_id"],
                               "width": row["width"], "height": row["height"]},
                               "similarity": suggestion.similarity, "tier": suggestion.tier,
                               "reference_count": suggestion.reference_count})
         # Rank the bounded page without changing its cursor or skipping candidates.
-        items.sort(key=lambda item: (item["tier"] != "strong", -item["similarity"], item["face"].id))
+        items.sort(key=lambda item: ({"strong": 0, "tentative": 1, "broader": 2}[item["tier"]],
+                                    -item["similarity"], item["face"].id))
         return {"items": items, "references": references, "confirmed": confirmed, "examined": min(len(rows), limit),
                 "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
 
@@ -1374,7 +1386,7 @@ class FaceStore:
                           "image_ids": [r["image_id"] for r in sample]})
         return {"items": items, "next_offset": offset + limit if len(people) > limit else None}
 
-    def _global_unnamed_groups(self) -> dict:
+    def _global_unnamed_groups(self, *, broader: bool = False) -> dict:
         """Group the complete current index, within explicit resource limits.
 
         Membership is temporary, conservative complete-link similarity, not
@@ -1401,6 +1413,7 @@ class FaceStore:
         # Fingerprint includes vector bytes and current metadata. No grouping,
         # vector or inferred identity is persisted; cache is process-local.
         digest = hashlib.sha256()
+        digest.update(b"broader" if broader else b"standard")
         for row in rows:
             digest.update(repr(tuple(row)[:-1]).encode("utf-8"))
             digest.update(row["vector"] or b"")
@@ -1410,18 +1423,13 @@ class FaceStore:
             return cached[1]
         self._unnamed_groups_cache = None
         by_dim: dict[int, list[tuple[sqlite3.Row, np.ndarray]]] = {}
-        groups: list[list[sqlite3.Row]] = []
+        groups: list[tuple[list[sqlite3.Row], str]] = []
         for row in rows:
-            vector = None
-            blob = row["vector"]
-            if row["state"] == "unreviewed" and row["quality"] >= 0.8 and blob and len(blob) % 4 == 0:
-                v = np.frombuffer(blob, dtype="<f4")
-                if v.size == row["dim"] and np.isfinite(v).all():
-                    norm = float(np.linalg.norm(v.astype(np.float64)))
-                    if 0.99 <= norm <= 1.01:
-                        vector = np.asarray(v / norm, dtype=np.float32)
+            minimum_quality = _MIN_SUGGESTION_QUALITY if broader else _REFERENCE_QUALITY
+            vector = (_stored_face_vector(row) if row["state"] == "unreviewed"
+                      and row["quality"] >= minimum_quality else None)
             if vector is None:
-                groups.append([row])
+                groups.append(([row], "standard"))
             else:
                 by_dim.setdefault(vector.size, []).append((row, vector))
         work = sum(len(entries) ** 2 * dim for dim, entries in by_dim.items())
@@ -1432,51 +1440,91 @@ class FaceStore:
             vectors = np.stack([v for _, v in entries])
             similarity = vectors @ vectors.T
             image_ids = np.array([row["image_id"] for row, _ in entries], dtype=np.int64)
-            remaining = np.ones(len(entries), dtype=bool)
-            while remaining.any():
-                seed = int(np.flatnonzero(remaining)[0])
-                remaining[seed] = False
-                members = [seed]
-                eligible = remaining & (similarity[seed] >= 0.85) & (image_ids != image_ids[seed])
-                while eligible.any():
-                    idx = int(np.flatnonzero(eligible)[0])
-                    remaining[idx] = False
-                    members.append(idx)
-                    # Complete-link: every new member must match every prior
-                    # member and must be from a different image.
-                    eligible &= remaining & (similarity[idx] >= 0.85) & (image_ids != image_ids[idx])
-                groups.append([entries[idx][0] for idx in members])
+            good = np.array([row["quality"] >= _REFERENCE_QUALITY for row, _ in entries])
+            n = len(entries)
+
+            def add_standard(indices: np.ndarray) -> None:
+                remaining = np.zeros(n, dtype=bool)
+                remaining[indices] = True
+                while remaining.any():
+                    seed = int(np.flatnonzero(remaining)[0])
+                    remaining[seed] = False
+                    members = [seed]
+                    eligible = (remaining & good & good[seed] &
+                                (similarity[seed] >= _STRONG_SIMILARITY) &
+                                (image_ids != image_ids[seed]))
+                    while eligible.any():
+                        idx = int(np.flatnonzero(eligible)[0])
+                        remaining[idx] = False
+                        members.append(idx)
+                        eligible &= (remaining & (similarity[idx] >= _STRONG_SIMILARITY)
+                                     & (image_ids != image_ids[idx]))
+                    groups.append(([entries[idx][0] for idx in members], "standard"))
+
+            if not broader:
+                add_standard(np.arange(n))
+            else:
+                def compatible(index: int) -> np.ndarray:
+                    thresholds = np.where(good[index] & good, _BROADER_SIMILARITY,
+                                          _BROADER_LOWER_QUALITY_SIMILARITY)
+                    return (similarity[index] >= thresholds) & (image_ids != image_ids[index])
+
+                # A broad connected component is accepted only if it is a
+                # complete clique with at most one face from every image.
+                # A chain or a face linking incompatible alternatives is
+                # ambiguous: retain only the original strict grouping there.
+                remaining = np.ones(n, dtype=bool)
+                while remaining.any():
+                    seed = int(np.flatnonzero(remaining)[0])
+                    remaining[seed] = False
+                    component = [seed]
+                    for index in component:
+                        neighbors = np.flatnonzero(remaining & compatible(index))
+                        remaining[neighbors] = False
+                        component.extend(int(i) for i in neighbors)
+                    indices = np.array(sorted(component), dtype=np.int64)
+                    complete = (len(set(image_ids[indices])) == len(indices)
+                                and all(np.count_nonzero(compatible(int(i))[indices]) == len(indices) - 1
+                                        for i in indices))
+                    if not complete:
+                        add_standard(indices)
+                        continue
+                    strict = (bool(good[indices].all())
+                              and bool(np.all(similarity[np.ix_(indices, indices)] >= _STRONG_SIMILARITY)))
+                    tier = "broader" if len(indices) > 1 and not strict else "standard"
+                    groups.append(([entries[int(i)][0] for i in indices], tier))
             del similarity
-        groups.sort(key=lambda group: group[0]["id"])
+        groups.sort(key=lambda group: group[0][0]["id"])
         items = []
         ordinal = 0
-        for members in groups:
+        for members, tier in groups:
             unknown = members[0]["state"] == "unknown"
             if not unknown:
                 ordinal += 1
             items.append({"group_id": members[0]["id"], "kind": "unknown" if unknown else "tentative",
-                          "ordinal": None if unknown else ordinal,
+                          "tier": tier, "ordinal": None if unknown else ordinal,
                           "faces": [{"face": _face(r), "image": {"id": r["image_id"],
                                      "width": r["width"], "height": r["height"]}} for r in members]})
         result = {"status": "ok", "total_faces": total, "groups": items, "message": None}
         self._unnamed_groups_cache = (key, result)
         return result
 
-    def unnamed_stacks(self, *, after: str = "", limit: int = 100) -> dict:
+    def unnamed_stacks(self, *, after: str = "", limit: int = 100, broader: bool = False) -> dict:
         """Page groups after the full collection has been grouped; preview at most three faces."""
         if len(after) > 64 or not 1 <= limit <= 100:
             raise ValueError("Ungültiger Seitenbereich")
-        result = self._global_unnamed_groups()
+        result = self._global_unnamed_groups(broader=broader)
         groups = [g for g in result["groups"] if g["group_id"] > after]
         page = [{**g, "face_count": len(g["faces"]), "faces": g["faces"][:3]} for g in groups[:limit]]
         return {"items": page, "status": result["status"], "message": result["message"],
                 "examined": result["total_faces"], "total_groups": len(result["groups"]),
                 "next_after": page[-1]["group_id"] if len(groups) > limit else None}
 
-    def unnamed_stack_members(self, group_id: str, *, offset: int = 0, limit: int = 30) -> dict:
+    def unnamed_stack_members(self, group_id: str, *, offset: int = 0, limit: int = 30,
+                              broader: bool = False) -> dict:
         if not group_id or len(group_id) > 64 or offset < 0 or not 1 <= limit <= 50:
             raise ValueError("Ungültiger Seitenbereich")
-        result = self._global_unnamed_groups()
+        result = self._global_unnamed_groups(broader=broader)
         group = next((g for g in result["groups"] if g["group_id"] == group_id), None)
         if group is None:
             return {"status": "changed", "items": [], "total": 0, "next_offset": None,
@@ -1542,10 +1590,10 @@ class FaceStore:
                       (face_id, person_id))
         return person_id
 
-    def decide_suggestion(self, face_id: str, person_id: str, *, accept: bool) -> None:
+    def decide_suggestion(self, face_id: str, person_id: str, *, accept: bool, broader: bool = False) -> None:
         """Explicit decision on a still-current suggestion; never overwrite another assignment."""
         with self.repo.db.tx() as c:
-            suggestion = self.suggest(face_id)
+            suggestion = self.suggest(face_id, broader=broader)
             if suggestion is None or suggestion.person_id != person_id:
                 raise ValueError("Vorschlag nicht mehr aktuell")
             if accept:
