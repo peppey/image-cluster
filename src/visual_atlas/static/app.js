@@ -227,9 +227,10 @@ let refreshPersonSuggestions = null;
 let refreshPersonStacks = null;
 function namedStackHtml(item) {
   const photos = item.image_ids.map(id => `<img alt="" loading="lazy" src="/api/images/${encodeURIComponent(id)}/thumbnail">`).join("");
-  return `<section class="stack-card" data-person="${esc(item.person_id)}"><button class="stack-button" data-person-action="images">
+  return `<section class="stack-card" data-person="${esc(item.person_id)}"><button class="stack-button" data-person-action="suggestions">
     <span class="photo-stack">${photos || '<span class="stack-placeholder">Noch keine Fotos</span>'}</span>
-    <strong>${esc(item.name)}</strong><span class="small muted">${esc(item.image_count)} bestätigte Fotos</span></button></section>`;
+    <strong>${esc(item.name)}</strong><span class="small muted">${esc(item.image_count)} bestätigte Fotos · Vorschläge prüfen</span></button>
+    <button class="secondary" data-person-action="images">Bestätigte Fotos ansehen</button></section>`;
 }
 function unnamedStackHtml(group, index) {
   const unknown = group.kind === "unknown", count = group.face_count ?? group.faces.length;
@@ -269,7 +270,7 @@ function personSuggestionPageHtml(page) {
 }
 // One candidate window at a time; stop on a handful of proposals, exhaustion,
 // or a cancelled/stale view. The next batch will resume from the cursor.
-async function scanPersonSuggestionPages({cursor, active, load, onPage, target = 5}) {
+async function scanPersonSuggestionPages({cursor, active, load, onPage, target = 5, through = ""}) {
   let found = 0;
   do {
     if (!active()) return;
@@ -278,11 +279,30 @@ async function scanPersonSuggestionPages({cursor, active, load, onPage, target =
     const next = page.next_after || "";
     if (next && next === cursor) throw new Error("Die Vorschlagssuche konnte nicht fortgesetzt werden.");
     found += (page.items || []).length;
-    const continuing = Boolean(next && found < target);
+    const continuing = Boolean(next && (found < target || (through && next < through)));
     onPage(page, next, continuing);
     cursor = next;
     if (!continuing) break;
   } while (active());
+}
+// Keep a visible review card (or the section itself) fixed relative to the
+// viewport when a stack or suggestions grid changes above/around it.
+function keepSuggestionPosition(section, mutate, preferred = null) {
+  const visible = node => {
+    if (!node?.isConnected) return false;
+    const rect = node.getBoundingClientRect();
+    return rect.bottom > 0 && rect.top < window.innerHeight;
+  };
+  const cards = () => section ? [...section.querySelectorAll("[data-suggestion-face]")] : [];
+  const anchor = visible(preferred) ? preferred : cards().find(visible) || (visible(section) ? section : null);
+  const id = anchor?.dataset?.suggestionFace;
+  const y = anchor?.getBoundingClientRect().top;
+  mutate();
+  const current = anchor?.isConnected ? anchor : id ? cards().find(card => card.dataset.suggestionFace === id) : null;
+  if (current && Number.isFinite(y)) {
+    const delta = current.getBoundingClientRect().top - y;
+    if (Math.abs(delta) > 1) window.scrollBy(0, delta);
+  }
 }
 views.persons = async (el) => {
   if (!canManageFaces()) { el.textContent = "Personenverwaltung ist nur lokal auf dem Host verfügbar."; return; }
@@ -309,7 +329,8 @@ views.persons = async (el) => {
     <div class="person-cards">${people.map(p => `<section class="person-card" data-person="${esc(p.id)}">
       <h2>${esc(p.name)}</h2><label>Name <input type="text" class="person-name" value="${esc(p.name)}" maxlength="200"></label>
       <div class="face-actions"><button data-person-action="rename">Umbenennen</button>
-      <button class="secondary" data-person-action="images">Bilder anzeigen</button></div>
+      <button class="secondary" data-person-action="images">Bilder anzeigen</button>
+      <button class="secondary" data-person-action="suggestions">Vorschläge prüfen</button></div>
       <div class="face-actions"><label>Zusammenführen mit <select class="person-target">
         <option value="">Zielperson wählen</option>${personOptions(people.filter(other => other.id !== p.id))}</select></label>
         <button class="secondary" data-person-action="merge" ${people.length < 2 ? "disabled" : ""}>Zusammenführen</button>
@@ -343,6 +364,7 @@ views.persons = async (el) => {
       imagePersonFilter.personIds = [id]; imagePersonFilter.personMode = "and";
       location.hash = "#images"; return;
     }
+    if (action === "suggestions") { refreshPersonSuggestions?.(id, true); return; }
     if (!person) return;
     if (action === "rename") {
       const name = $(".person-name", card).value.trim();
@@ -366,37 +388,50 @@ views.persons = async (el) => {
   const namedMore = $("#named-stack-more", overview), unnamedMore = $("#unnamed-stack-more", overview);
   let namedOffset = 0, unnamedAfter = "", unnamedGroups = [], generation = 0;
   let namedBusy = false, unnamedBusy = false;
-  async function loadNamed() {
+  async function loadNamed(reset = false) {
     if (namedBusy) return;
     const token = generation; namedBusy = true; namedMore.disabled = true;
     try {
-      const page = await api(`/people/stacks?offset=${namedOffset}&limit=30`);
+      const offset = reset ? 0 : namedOffset;
+      const page = await api(`/people/stacks?offset=${offset}&limit=30`);
       if (token !== generation || !overview.isConnected) return;
-      namedGrid.insertAdjacentHTML("beforeend", page.items.map(namedStackHtml).join(""));
-      namedStatus.textContent = !namedOffset && !page.items.length ? "Noch keine benannten Personen." : "";
-      namedOffset += page.items.length; namedMore.hidden = page.next_offset == null;
+      keepSuggestionPosition($("#person-suggestions", el), () => {
+        const html = page.items.map(namedStackHtml).join("");
+        if (reset) namedGrid.innerHTML = html; else namedGrid.insertAdjacentHTML("beforeend", html);
+        namedStatus.textContent = !offset && !page.items.length ? "Noch keine benannten Personen." : "";
+        namedOffset = offset + page.items.length; namedMore.hidden = page.next_offset == null;
+      });
     } catch { if (token === generation) namedStatus.textContent = "Benannte Personen konnten nicht geladen werden."; }
     finally { if (token === generation) { namedBusy = false; namedMore.disabled = false; } }
   }
-  async function loadUnnamed() {
+  async function loadUnnamed(reset = false) {
     if (unnamedBusy) return;
     const token = generation; unnamedBusy = true; unnamedMore.disabled = true;
     unnamedStatus.textContent = "Gesichter werden lokal geprüft …";
     try {
-      const page = await api(`/faces/unnamed-stacks?after=${encodeURIComponent(unnamedAfter)}&limit=100`);
+      const after = reset ? "" : unnamedAfter;
+      const page = await api(`/faces/unnamed-stacks?after=${encodeURIComponent(after)}&limit=100`);
       if (token !== generation || !overview.isConnected) return;
       if (page.status !== "ok") {
-        unnamedStatus.textContent = page.message || "Die vollständige Gruppierung ist momentan nicht verfügbar.";
-        unnamedMore.hidden = true; return;
+        keepSuggestionPosition($("#person-suggestions", el), () => {
+          if (reset) { unnamedGrid.innerHTML = ""; unnamedGroups = []; unnamedAfter = ""; }
+          unnamedStatus.textContent = page.message || "Die vollständige Gruppierung ist momentan nicht verfügbar.";
+          unnamedMore.hidden = true;
+        });
+        return;
       }
-      const offset = unnamedGroups.length; unnamedGroups.push(...page.items);
-      unnamedGrid.insertAdjacentHTML("beforeend", page.items.map((g, i) => unnamedStackHtml(g, offset + i)).join(""));
-      unnamedAfter = page.next_after || ""; unnamedMore.hidden = !unnamedAfter;
-      unnamedStatus.textContent = unnamedGroups.length ? `${page.examined} Gesichter in der gesamten lokalen Sammlung berücksichtigt · ${unnamedGroups.length} von ${page.total_groups} Stapeln angezeigt.` : "Keine nicht zugeordneten Gesichter. Falls noch kein Gesichtsindex vorhanden ist, bitte Fotos aktualisieren.";
+      keepSuggestionPosition($("#person-suggestions", el), () => {
+        if (reset) unnamedGroups = [];
+        const offset = unnamedGroups.length; unnamedGroups.push(...page.items);
+        const html = page.items.map((g, i) => unnamedStackHtml(g, offset + i)).join("");
+        if (reset) unnamedGrid.innerHTML = html; else unnamedGrid.insertAdjacentHTML("beforeend", html);
+        unnamedAfter = page.next_after || ""; unnamedMore.hidden = !unnamedAfter;
+        unnamedStatus.textContent = unnamedGroups.length ? `${page.examined} Gesichter in der gesamten lokalen Sammlung berücksichtigt · ${unnamedGroups.length} von ${page.total_groups} Stapeln angezeigt.` : "Keine nicht zugeordneten Gesichter. Falls noch kein Gesichtsindex vorhanden ist, bitte Fotos aktualisieren.";
+      });
     } catch { if (token === generation) unnamedStatus.textContent = "Gesichter konnten nicht geladen werden."; }
     finally { if (token === generation) { unnamedBusy = false; unnamedMore.disabled = false; } }
   }
-  namedMore.onclick = loadNamed; unnamedMore.onclick = loadUnnamed;
+  namedMore.onclick = () => loadNamed(); unnamedMore.onclick = () => loadUnnamed();
   async function loadUnnamedMembers(group, index, panel, reset = false) {
     if (group.reviewLoading) return;
     if (reset) { group.reviewFaces = []; group.reviewNext = 0; }
@@ -463,10 +498,10 @@ views.persons = async (el) => {
   refreshPersonStacks = (newPerson = "") => {
     if (!overview.isConnected) return;
     if (newPerson && !people.some(p => p.id === newPerson)) { void views.persons(el); return; }
-    generation++; namedBusy = unnamedBusy = false; namedOffset = 0; unnamedAfter = ""; unnamedGroups = [];
-    namedGrid.innerHTML = unnamedGrid.innerHTML = "";
-    namedMore.hidden = unnamedMore.hidden = true;
-    void loadNamed(); void loadUnnamed();
+    // Keep existing stacks in place until their updated page arrives, so
+    // reviewing a face further down never collapses the page height.
+    generation++; namedBusy = unnamedBusy = false;
+    void loadNamed(true); void loadUnnamed(true);
   };
   void loadNamed(); void loadUnnamed();
   if (people.length) {
@@ -474,33 +509,74 @@ views.persons = async (el) => {
     const results = $("#suggestion-items", suggestions), status = $("#suggestion-status", suggestions);
     const more = $("#suggestion-more", suggestions);
     const stop = $("#suggestion-stop", suggestions);
-    let cursor = "", request = 0, examined = 0, shown = 0, queued = Promise.resolve();
-    function search(reset = false) {
+    let cursor = "", request = 0, examined = 0, shown = 0, queued = Promise.resolve(), deciding = false;
+    let displayed = [], preserveInterrupted = false;
+    const cards = () => [...results.querySelectorAll("[data-suggestion-face]")];
+    const setFocus = (id, index = 0, action = "accept") => {
+      const current = cards();
+      const card = current.find(c => c.dataset.suggestionFace === id) || current[Math.min(index, current.length - 1)];
+      const button = card && ($(`[data-suggestion-action="${action}"]`,card) || $("button",card));
+      (button || (more.hidden ? $("#suggestion-refresh", suggestions) : more))?.focus({preventScroll:true});
+    };
+    function search(reset = false, preserve = false) {
       const token = ++request, person = select.value;
+      preserveInterrupted = preserve;
       lastSuggestionPerson = person;
-      if (reset) { cursor = ""; examined = 0; shown = 0; results.innerHTML = ""; }
+      const oldOrder = preserve ? displayed.map(item => item.face.id) : [];
+      const through = oldOrder.reduce((max,id) => id > max ? id : max, "");
+      const previous = [...displayed];
+      if (reset) {
+        cursor = ""; examined = 0; shown = 0;
+        if (!preserve) { displayed = []; results.innerHTML = ""; results.style.minHeight = ""; }
+        else results.style.minHeight = `${results.getBoundingClientRect().height}px`;
+      }
       status.textContent = "Mögliche Gesichter werden lokal geprüft …";
       more.hidden = true; more.disabled = true; stop.hidden = false;
       const active = () => token === request && suggestions.isConnected;
-      // Queue after any previous in-flight request. Older batches notice the
-      // generation change and will not fetch more or render stale results.
       queued = queued.catch(() => {}).then(async () => {
         if (!active()) return;
+        const collected = new Map(); let lastPage = null;
         try {
-          await scanPersonSuggestionPages({cursor, active, target: 10,
+          await scanPersonSuggestionPages({cursor, active, target: 10, through,
             load: after => api(`/people/${encodeURIComponent(person)}/suggestions?limit=50&after=${encodeURIComponent(after)}`),
             onPage: (page, next, continuing) => {
+              lastPage = page;
               const items = page.items || [];
-              shown += items.length;
-              if (items.length || (!continuing && !shown)) {
-                results.insertAdjacentHTML("beforeend", personSuggestionPageHtml(page));
+              for (const item of items) collected.set(item.face.id,item);
+              if (!preserve) {
+                const prior = new Set(displayed.map(item=>item.face.id));
+                const additions = items.filter(item=>!prior.has(item.face.id));
+                if (!prior.size && additions.length) results.innerHTML = "";
+                displayed.push(...additions);
+                if (additions.length || (!continuing && !displayed.length)) {
+                  if (!displayed.length) results.innerHTML = personSuggestionPageHtml(page);
+                  else results.insertAdjacentHTML("beforeend", personSuggestionPageHtml({...page,items:additions}));
+                }
               }
+              shown = preserve ? collected.size : displayed.length;
               examined += page.examined; cursor = next;
               status.textContent = `${page.confirmed} bestätigte Gesichter · ${page.references} geeignete Beispielfotos · ${examined} Kandidaten geprüft · ${shown} Vorschläge${continuing ? " · Suche läuft …" : cursor ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
             }});
-          if (active()) more.hidden = !cursor;
+          if (!active()) return;
+          if (preserve && lastPage) {
+            // Old surviving candidates retain their familiar order. New
+            // reference matches join after them; stale ones are removed.
+            const old = oldOrder.filter(id=>collected.has(id));
+            const oldSet = new Set(old);
+            displayed = [...old.map(id=>collected.get(id)),...Array.from(collected.values()).filter(item=>!oldSet.has(item.face.id))];
+            const activeCard = document.activeElement?.closest?.("[data-suggestion-face]");
+            const activeIndex = cards().indexOf(activeCard), activeFace = activeCard?.dataset.suggestionFace;
+            const activeAction = document.activeElement?.dataset.suggestionAction;
+            keepSuggestionPosition(suggestions, () => {
+              results.innerHTML = personSuggestionPageHtml({...lastPage,items:displayed});
+              results.style.minHeight = "";
+            }, activeCard);
+            if (activeCard) setFocus(activeFace, activeIndex, activeAction);
+          }
+          more.hidden = !cursor; preserveInterrupted = false;
         } catch (e) {
           if (active()) {
+            if (preserve) { displayed = previous; results.style.minHeight = ""; }
             status.textContent = "Vorschläge nicht verfügbar. Bitte später erneut prüfen.";
             more.hidden = !cursor;
           }
@@ -509,30 +585,45 @@ views.persons = async (el) => {
       return queued;
     }
     stop.onclick = () => {
-      request++;
-      status.textContent = `Suche gestoppt · ${examined} Kandidaten geprüft · ${shown} Vorschläge`;
+      request++; results.style.minHeight = "";
+      status.textContent = `Suche gestoppt · ${examined} Kandidaten geprüft · ${displayed.length} Vorschläge`;
       stop.hidden = true; more.hidden = false; more.disabled = false;
     };
     select.onchange = () => search(true);
-    $("#suggestion-refresh", suggestions).onclick = () => search(true);
-    more.onclick = () => search(false);
-    refreshPersonSuggestions = person => {
+    $("#suggestion-refresh", suggestions).onclick = () => search(true, true);
+    more.onclick = () => preserveInterrupted ? search(true, true) : search(false);
+    refreshPersonSuggestions = (person, reveal = false) => {
       if (!suggestions.isConnected || !people.some(p => p.id === person)) return;
-      select.value = person; void search(true);
+      const same = select.value === person;
+      select.value = person; void search(true, same);
+      if (reveal) {
+        suggestions.scrollIntoView({block:"start",behavior:"instant"});
+        select.focus({preventScroll:true});
+      }
     };
     results.onclick = guard(async e => {
       const button = e.target.closest("[data-suggestion-action]");
-      if (!button || button.disabled) return;
+      if (!button || button.disabled || deciding) return;
       const card = button.closest("[data-suggestion-face]"), person = select.value;
-      const accept = button.dataset.suggestionAction === "accept";
+      const id = card.dataset.suggestionFace, accept = button.dataset.suggestionAction === "accept";
+      const current = cards(), index = current.indexOf(card), next = current[index+1] || current[index-1];
+      deciding = true; request++;
       card.querySelectorAll("button").forEach(b => b.disabled = true);
       try {
-        await api(`/faces/${encodeURIComponent(card.dataset.suggestionFace)}/suggestion/decision`, {
+        await api(`/faces/${encodeURIComponent(id)}/suggestion/decision`, {
           method: "POST", body: { person_id: person, accept } });
         toast(accept ? "Zuordnung bestätigt." : "Vorschlag abgelehnt.");
+        if (suggestions.isConnected && select.value === person) {
+          results.style.minHeight = `${results.getBoundingClientRect().height}px`;
+          keepSuggestionPosition(suggestions, () => { card.remove(); displayed = displayed.filter(item=>item.face.id !== id); }, next);
+          setFocus(next?.dataset.suggestionFace, index, button.dataset.suggestionAction);
+          void search(true, true);
+        }
         if (accept) refreshPersonStacks?.();
-        if (suggestions.isConnected && select.value === person) await search(true);
-      } finally { card.querySelectorAll("button").forEach(b => b.disabled = false); }
+      } catch (error) {
+        if (suggestions.isConnected && select.value === person) void search(true, true);
+        throw error;
+      } finally { deciding = false; card.querySelectorAll("button").forEach(b => b.disabled = false); }
     });
     void search(true);
   }
