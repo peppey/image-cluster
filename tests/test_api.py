@@ -181,6 +181,8 @@ def test_semantic_clusters_are_cached_invalidated_and_year_filterable(client, ct
         "threshold", "margin", "no_candidates",
     }
     assert data["clusters"][0]["map_points"]
+    assert all(theme["preview"]["map_points"] for theme in data["metaclusters"])
+    assert all(len(theme["preview"]["map_points"]) <= 24 for theme in data["metaclusters"])
     first_page = client.get("/api/clusters?limit=2").json()
     second_page = client.get("/api/clusters?limit=2&offset=2").json()
     assert first_page["cluster_total"] == 3 and first_page["next_offset"] == 2
@@ -379,6 +381,9 @@ def test_cluster_geometry_paginates_beyond_500_and_can_be_loaded_by_theme(
     assert len(filtered["metaclusters"]) == cluster_count - 1
     assert filtered["metaclusters"][0]["layout_index"] == 1
     assert filtered["metaclusters"][0]["layout_total"] == cluster_count
+    assert (filtered["metaclusters"][0]["layout_x"], filtered["metaclusters"][0]["layout_y"]) == (
+        first["metaclusters"][1]["layout_x"], first["metaclusters"][1]["layout_y"])
+    assert len({round(theme["layout_y"], 4) for theme in first["metaclusters"]}) > 5
     unknown = client.get("/api/clusters?unknown_year=true").json()
     assert unknown["metaclusters"][0]["layout_index"] == 1
     assert unknown["metaclusters"][0]["layout_total"] == cluster_count

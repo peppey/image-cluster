@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import unicodedata
 
 import numpy as np
@@ -146,3 +147,57 @@ def build_cluster_hierarchy(clusters: list[dict],
             "children": child_summaries,
         })
     return sorted(result, key=lambda group: (group["name"].casefold(), group["id"]))
+
+
+def theme_layout(themes: list[dict], clusters: list[dict]) -> dict[str, tuple[float, float]]:
+    """Pack parent islands near their underlying semantic leaf coordinates.
+
+    Parent geometry is calculated on the complete, unfiltered hierarchy. A
+    fixed-size parent symbol keeps labels legible; collision resolution uses
+    a spatial hash and bounded local search, rather than a rectangular grid.
+    """
+    if not themes:
+        return {}
+    leaves = {str(c["id"]): c for c in clusters}
+    targets = np.asarray([
+        np.mean([[leaves[child["id"]]["x"], leaves[child["id"]]["y"]]
+                 for child in theme["children"]], axis=0)
+        for theme in themes
+    ], dtype=float)
+    targets -= np.mean(targets, axis=0)
+    extent = max(float(np.max(np.linalg.norm(targets, axis=1))), 1e-12)
+    targets *= 7.5 * math.sqrt(len(themes)) / extent
+    gap = 11.0
+    golden = math.pi * (3 - math.sqrt(5))
+    buckets: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    placed: dict[str, tuple[float, float]] = {}
+
+    def place(x: float, y: float) -> bool:
+        bx, by = math.floor(x / gap), math.floor(y / gap)
+        if any(math.hypot(x - px, y - py) < gap
+               for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+               for px, py in buckets.get((bx + dx, by + dy), [])):
+            return False
+        buckets.setdefault((bx, by), []).append((x, y))
+        return True
+
+    fallback = 0
+    for theme, (tx, ty) in zip(themes, targets):
+        phase = int(hashlib.sha256(theme["id"].encode()).hexdigest()[:8], 16) / 2**32 * 2 * math.pi
+        for attempt in range(129):
+            radius = 4.0 * math.sqrt(attempt)
+            angle = phase + attempt * golden
+            x, y = float(tx + radius * math.cos(angle)), float(ty + radius * math.sin(angle))
+            if place(x, y):
+                break
+        else:
+            # Search an expanding spiral over the whole map; the monotonic
+            # cursor prevents quadratic rescanning in dense, degenerate layouts.
+            while True:
+                fallback += 1
+                radius = 7.0 * math.sqrt(fallback)
+                x, y = radius * math.cos(fallback * golden), radius * math.sin(fallback * golden)
+                if place(x, y):
+                    break
+        placed[theme["id"]] = (x, y)
+    return placed
