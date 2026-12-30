@@ -1064,7 +1064,8 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                              "added_asc", "added_desc"] = "relevance",
                person_id: list[str] = Query(default=[]),
                person_name: list[str] = Query(default=[]),
-               person_mode: Literal["and", "or"] = "and"):
+               person_mode: Literal["and", "or"] = "and",
+               auto_person: bool = False):
         from .embeddings import resolve_model_key
 
         natural_person = re.search(r"(?:^|\s)mit\s+person\s+(.+?)\s*$", q, flags=re.IGNORECASE)
@@ -1074,25 +1075,48 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         if (len(person_id) + len(person_name) > 50
                 or any(not value.strip() or len(value) > 256 for value in person_id + person_name)):
             raise AtlasError("Ungültige Personenfilter.")
-        if (person_id or person_name) and not request.state.is_local:
+        if (person_id or person_name or auto_person) and not request.state.is_local:
             return JSONResponse({"error": {"code": "forbidden",
                                            "message": "Personensuche ist nur lokal verfügbar."}}, 403)
         model_id = resolve_model_key(ctx.config.model)
         with search_lock:
-            embedder = search_embedder(model_id, mode, q)
-            def run(adapter: PersonAdapter | None) -> dict:
+            def run(adapter: PersonAdapter | None, text: str = q, names: list[str] = person_name) -> dict:
                 return search_images(
-                    ctx.s.repo, q=q, mode=mode, year=year, unknown_year=unknown_year,
+                    ctx.s.repo, q=text, mode=mode, year=year, unknown_year=unknown_year,
                     offset=offset, limit=limit, sort=sort, person_ids=person_id,
-                    person_names=person_name, person_adapter=adapter,
-                    model_id=model_id, embedder=embedder, local=request.state.is_local,
-                    person_mode=person_mode, use_mtime_fallback=request.state.is_local)
+                    person_names=names, person_adapter=adapter,
+                    model_id=model_id, embedder=search_embedder(model_id, mode, text),
+                    local=request.state.is_local, person_mode=person_mode,
+                    use_mtime_fallback=request.state.is_local)
+
+            def exact_name(adapter: PersonAdapter) -> dict | None:
+                # Match the entire name; never infer a person from a partial name or motif.
+                if not adapter.resolve_name(q.strip()):
+                    return None
+                result = run(adapter, "", [q.strip()])
+                result["person_query"] = q.strip()
+                return result
 
             if person_id or person_name:
                 if person_adapter is not None:
                     return run(person_adapter)
                 with face_access() as store:
                     return run(ConfirmedPersonAdapter(store))
+            if auto_person and mode == "semantic" and q.strip() and len(q.strip()) <= 256:
+                # Main-search-only opt-in. If faces are disabled or temporarily unavailable,
+                # ordinary motif search must still work.
+                try:
+                    if person_adapter is not None:
+                        matched = exact_name(person_adapter)
+                    elif ctx.config.face_enabled:
+                        with face_access() as store:
+                            matched = exact_name(ConfirmedPersonAdapter(store))
+                    else:
+                        matched = None
+                except AtlasError:
+                    matched = None
+                if matched is not None:
+                    return matched
             return run(None)
 
     @app.get("/api/years")

@@ -38,16 +38,16 @@ function personOptions(persons, selected = "") {
   return persons.map(p => `<option value="${esc(p.id)}" ${String(p.id) === String(selected) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("");
 }
 function personFilterHtml(persons, filter, prefix, searchView = false) {
-  if (!persons.length) return "";
-  return `<fieldset class="person-filter"><legend>${searchView ? "Personen (optional)" : "Bestätigte Personen · über alle Cluster hinweg"}</legend>
-    ${searchView ? "" : `<label for="${prefix}-persons">Personen (Mehrfachauswahl)</label>`}
+  if (searchView || !persons.length) return "";
+  return `<fieldset class="person-filter"><legend>Bestätigte Personen · über alle Cluster hinweg</legend>
+    <label for="${prefix}-persons">Personen (Mehrfachauswahl)</label>
     <select id="${prefix}-persons" multiple aria-label="Personen für Bildfilter">${persons.map(p =>
       `<option value="${esc(p.id)}" ${filter.personIds.includes(String(p.id)) ? "selected" : ""}>${esc(p.name || "Unbenannte Person")}</option>`).join("")}</select>
     <label>Verknüpfung <select id="${prefix}-person-mode">
       <option value="and" ${filter.personMode === "and" ? "selected" : ""}>AND · alle Personen</option>
       <option value="or" ${filter.personMode === "or" ? "selected" : ""}>OR · mindestens eine</option>
     </select></label><button class="secondary" id="${prefix}-person-clear">Personenfilter löschen</button>
-    <span class="small muted">${searchView ? "Bestätigte Fotos und unsichere Vorschläge werden getrennt angezeigt." : "Nur bestätigte Zuordnungen zählen, keine automatischen Vorschläge."}</span></fieldset>`;
+    <span class="small muted">Nur bestätigte Zuordnungen zählen, keine automatischen Vorschläge.</span></fieldset>`;
 }
 function bindPersonFilter(root, filter, prefix, reload) {
   const select = $(`#${prefix}-persons`, root);
@@ -743,16 +743,17 @@ views.images = async (el, searchView = false) => {
   const savedSort = localStorage.getItem("image-sort");
   const gallerySort = sortOptions.includes(savedSort) ? savedSort : "date_desc";
   const F = { year: "", q: "", mode: "semantic", sort: gallerySort, gallerySort,
-    names: [], people: Object.create(null), ...imagePersonFilter };
+    names: [], directName: "", people: Object.create(null),
+    ...(searchView ? { personIds: [], personMode: "and" } : imagePersonFilter) };
   let active = true, generation = 0, timer, io;
   views.images.cleanup = () => { active = false; generation++; clearTimeout(timer); io?.disconnect(); };
   let offset = 0, total = 0, nextOffset = null, loading = null, items = [];
   const PAGE = 120;
   el.innerHTML = `<h1>${searchView ? "Suche in deinen Fotos" : "Deine Fotos"}</h1>
-    ${searchView ? `<p class="search-intro">Beschreibe ein Motiv oder suche nach einem Dateinamen.</p>` : ""}
+    ${searchView ? `<p class="search-intro">Beschreibe ein Motiv oder suche nach einem Dateinamen.${faces.enabled && canManageFaces() ? " Du kannst auch einen bekannten Namen eingeben, z. B. Anna oder Wald mit Person Anna. Bestätigte Fotos und mögliche Vorschläge bleiben getrennt." : ""}</p>` : ""}
     <div class="filters search-filters">
     <label class="search-query" for="q">${searchView ? "Wonach suchst du?" : "Fotos durchsuchen"}
-      <input type="text" id="q" placeholder="Zum Beispiel: Strand, Geburtstag …" autocomplete="off"></label>
+      <input type="text" id="q" placeholder="${searchView && faces.enabled && canManageFaces() ? "Zum Beispiel: Strand, Anna, Wald mit Person Anna …" : "Zum Beispiel: Strand, Geburtstag …"}" autocomplete="off"></label>
     ${!searchView && faces.enabled && canManageFaces() ? `<label class="search-query" for="person-names">Bestätigte Personen (optional)
       <input type="text" id="person-names" placeholder="Namen, durch Komma getrennt" autocomplete="off"></label>` : ""}
     <label>Ergebnisse <select id="search-mode"><option value="semantic">Ähnliche Motive</option><option value="filename">Dateiname</option></select></label>
@@ -770,7 +771,7 @@ views.images = async (el, searchView = false) => {
       ? "Erstellungsdatum: Aufnahmedatum, sonst Dateiänderungsdatum."
       : "Erstellungsdatum: Aufnahmedatum; unbekannte Daten nach Dateiname."} Der Jahresfilter nutzt EXIF.</span>
     ${personFilterHtml(faces.people, F, "image", searchView)}</div>
-    ${faces.error ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
+    ${faces.error && !searchView ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
     <div id="search-people"></div>
     <p class="muted search-status" id="count" role="status" aria-live="polite"></p>
     <div class="search-result-columns"><div class="search-confirmed-results"><div id="confirmed-heading" hidden><h2>Bestätigte Fotos</h2></div>
@@ -834,8 +835,8 @@ views.images = async (el, searchView = false) => {
     if (loading || !active) return loading;
     const request = generation, requestOffset = offset;
     const naturalPerson = F.q.match(/(?:^|\s)mit\s+person\s+(.+?)\s*$/i);
-    const query = naturalPerson ? F.q.slice(0, naturalPerson.index).trim() : F.q;
-    const names = [...new Set([...F.names, ...(naturalPerson ? [naturalPerson[1].trim()] : [])])];
+    const query = naturalPerson ? F.q.slice(0, naturalPerson.index).trim() : F.directName && F.mode === "semantic" ? "" : F.q;
+    const names = [...new Set([...F.names, ...(naturalPerson ? [naturalPerson[1].trim()] : []), ...(F.directName && F.mode === "semantic" ? [F.directName] : [])])];
     const search = !!query || names.length > 0;
     const useSearch = search || F.personIds.length > 0;
     count.textContent = search ? "Suche läuft …" : "Bilder werden geladen …";
@@ -848,13 +849,21 @@ views.images = async (el, searchView = false) => {
           if (Object.hasOwn(F.people, name)) p.append("person_id", F.people[name]);
           else p.append("person_name", name);
         });
-        appendPersonFilter(p, F);
+        if (!searchView) appendPersonFilter(p, F);
+        if (searchView && faces.enabled && canManageFaces() && F.mode === "semantic" && query && !names.length) p.set("auto_person", "true");
       } else {
         p.set("sort", F.sort === "relevance" || F.sort === "filename" ? F.gallerySort : F.sort);
       }
       try {
         const r = await api((useSearch ? "/search?" : "/images?") + p);
         if (!active || request !== generation) return;
+        // Future pages and tentative search must use exactly the same person filter.
+        if (searchView && r.person_query && p.has("auto_person")) {
+          F.directName = r.person_query;
+          p.set("q", "");
+          p.delete("auto_person");
+          p.append("person_name", F.directName);
+        }
         total = r.total;
         const base = items.length; items.push(...r.items);
         nextOffset = useSearch ? r.next_offset :
@@ -881,7 +890,7 @@ views.images = async (el, searchView = false) => {
           void possibleSearch();
         }
         if (r.status === "ambiguous" && Array.isArray(r.people)) {
-          F.names = [...new Set([...F.names, ...r.people.map(group => group.name)])];
+          if (!searchView) F.names = [...new Set([...F.names, ...r.people.map(group => group.name)])];
           const nameInput = $("#person-names", el);
           if (nameInput) nameInput.value = F.names.join(", ");
           people.className = "search-people";
@@ -927,7 +936,7 @@ views.images = async (el, searchView = false) => {
   $("#q", el).oninput = e => {
     const hadQuery = !!F.q;
     F.q = e.target.value.trim();
-    if (searchView) { F.names = []; F.people = Object.create(null); }
+    if (searchView) { F.names = []; F.directName = ""; F.people = Object.create(null); }
     if (!hadQuery && F.q) F.sort = "relevance";
     else if (hadQuery && !F.q) F.sort = F.gallerySort;
     sort.value = F.sort;
@@ -939,8 +948,8 @@ views.images = async (el, searchView = false) => {
     F.people = Object.create(null); reset(250);
   };
   $("#year", el).onchange = e => { F.year = e.target.value; reset(); };
-  $("#search-mode", el).onchange = e => { F.mode = e.target.value; reset(); };
-  bindPersonFilter(el, F, "image", () => {
+  $("#search-mode", el).onchange = e => { F.mode = e.target.value; if (searchView) { F.directName = ""; F.people = Object.create(null); } reset(); };
+  if (!searchView) bindPersonFilter(el, F, "image", () => {
     imagePersonFilter.personIds = [...F.personIds]; imagePersonFilter.personMode = F.personMode;
     reset();
   });

@@ -336,3 +336,83 @@ def test_synthetic_dashboard_actions_in_browser(tmp_path):
     assert all("error" not in row for row in rows), rows
     assert sorted(row["width"] for row in rows) == [320, 390, 1280], rows
     assert all(not row["overflow"] for row in rows), rows
+
+
+def test_main_search_direct_name_and_ambiguity_keep_possible_results_separate():
+    run_ui_script(r"""
+const view = element("#view"), requests = [];
+sessionInfo = {local:true,admin:true};
+imagePersonFilter.personIds = ["old-gallery-filter"];
+const people = element("#search-people");
+const possible = element("#possible-results");
+possible.isConnected = true;
+const possibleGrid = element("#possible-grid");
+possibleGrid.insertAdjacentHTML = (position,html) => { possibleGrid.innerHTML += html; };
+const found = {id:11,filename:"confirmed.jpg"};
+const result = {total:1,items:[found],status:"ok",next_offset:null};
+let ambiguous = false;
+fetch = async path => {
+  const url = new URL(path,"http://testserver"), p = url.searchParams;
+  requests.push(url);
+  if (url.pathname === "/api/years") return {ok:true,json:async()=>({years:[],unknown:0})};
+  if (url.pathname === "/api/faces/settings") return {ok:true,json:async()=>({enabled:true})};
+  if (url.pathname === "/api/people") return {ok:true,json:async()=>({people:[{id:"p1",name:"Anna"}]})};
+  if (url.pathname === "/api/images") return {ok:true,json:async()=>({total:0,items:[]})};
+  if (url.pathname === "/api/search") {
+    if (p.get("auto_person") === "true" && p.get("q") === "Anna") {
+      const data = ambiguous ? {person_query:"Anna",status:"ambiguous",items:[],total:0,next_offset:null,
+        people:[{name:"Anna",candidates:[{id:"p1",name:"Anna"},{id:"p2",name:"Anna"}]}]} : {...result,person_query:"Anna"};
+      return {ok:true,json:async()=>data};
+    }
+    return {ok:true,json:async()=>result};
+  }
+  if (url.pathname === "/api/faces/possible-search") return {ok:true,json:async()=>({status:"ok",
+    items:[{id:12,filename:"candidate.jpg"}],examined:1,next_after:null})};
+  throw Error(path);
+};
+const delay = () => new Promise(resolve=>setTimeout(resolve,330));
+await views.search(view);
+assert(!view.innerHTML.includes("Personen (optional)"));
+assert(!view.innerHTML.includes("Personenfilter löschen"));
+assert(!view.innerHTML.includes('id="image-person-mode"'));
+assert(view.innerHTML.includes("Wald mit Person Anna"));
+assert(!requests.some(r=>r.searchParams.has("person_id")));
+element("#q").oninput({target:{value:"Anna"}}); await delay();
+let search = requests.filter(r=>r.pathname==="/api/search").at(-1);
+assert.equal(search.searchParams.get("q"),"Anna");
+assert.equal(search.searchParams.get("auto_person"),"true");
+let tentative = requests.filter(r=>r.pathname==="/api/faces/possible-search").at(-1);
+assert.equal(tentative.searchParams.get("q"),"");
+assert.equal(tentative.searchParams.get("person_name"),"Anna");
+assert(!tentative.searchParams.has("auto_person"));
+assert.equal(element("#confirmed-heading").hidden,false);
+assert(possibleGrid.innerHTML.includes("Unbestätigter Vorschlag"));
+assert(possibleGrid.innerHTML.includes("candidate.jpg"));
+assert(!possibleGrid.innerHTML.includes("confirmed.jpg"));
+element("#q").oninput({target:{value:"Wald mit Person Anna"}}); await delay();
+search = requests.filter(r=>r.pathname==="/api/search").at(-1);
+assert.equal(search.searchParams.get("q"),"Wald");
+assert.equal(search.searchParams.get("person_name"),"Anna");
+tentative = requests.filter(r=>r.pathname==="/api/faces/possible-search").at(-1);
+assert.equal(tentative.searchParams.get("q"),"Wald");
+assert.equal(tentative.searchParams.get("person_name"),"Anna");
+ambiguous = true;
+const before = requests.filter(r=>r.pathname==="/api/faces/possible-search").length;
+element("#q").oninput({target:{value:"Anna"}}); await delay();
+assert(people.innerHTML.includes("Bitte für jeden Namen eine Person auswählen"));
+assert.equal(requests.filter(r=>r.pathname==="/api/faces/possible-search").length,before);
+people.querySelectorAll = () => [{value:"p2",dataset:{personGroup:"0"}}];
+element("#apply-people").onclick(); await delay();
+search = requests.filter(r=>r.pathname==="/api/search").at(-1);
+assert.equal(search.searchParams.get("q"),"");
+assert.equal(search.searchParams.get("person_id"),"p2");
+tentative = requests.filter(r=>r.pathname==="/api/faces/possible-search").at(-1);
+assert.equal(tentative.searchParams.get("person_id"),"p2");
+element("#search-mode").onchange({target:{value:"filename"}}); await delay();
+search = requests.filter(r=>r.pathname==="/api/search").at(-1);
+assert.equal(search.searchParams.get("q"),"Anna");
+assert.equal(search.searchParams.get("mode"),"filename");
+assert(!search.searchParams.has("person_id") && !search.searchParams.has("auto_person"));
+assert(element("#confirmed-heading").hidden);
+views.images.cleanup();
+""")
