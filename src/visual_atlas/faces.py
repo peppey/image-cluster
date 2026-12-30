@@ -82,6 +82,11 @@ _SCHEMA = (
         person_id TEXT REFERENCES face_people(id),
         CHECK ((state = 'assigned') = (person_id IS NOT NULL))
     )""",
+    """CREATE TABLE IF NOT EXISTS face_suggestion_rejections (
+        face_id TEXT NOT NULL REFERENCES face_detections(id) ON DELETE CASCADE,
+        person_id TEXT NOT NULL REFERENCES face_people(id) ON DELETE CASCADE,
+        PRIMARY KEY(face_id, person_id)
+    )""",
     "CREATE INDEX IF NOT EXISTS face_detections_image ON face_detections(image_id)",
     "CREATE INDEX IF NOT EXISTS face_detections_person ON face_detections(person_id)",
     """CREATE TRIGGER IF NOT EXISTS face_image_changed AFTER UPDATE OF sha256 ON images
@@ -1176,6 +1181,9 @@ class FaceStore:
                          (source_id, target_id)).fetchone()[0] != 2:
                 raise ValueError("Person nicht gefunden")
             c.execute("UPDATE face_detections SET person_id=? WHERE person_id=?", (target_id, source_id))
+            c.execute("""INSERT OR IGNORE INTO face_suggestion_rejections(face_id, person_id)
+                         SELECT face_id, ? FROM face_suggestion_rejections WHERE person_id=?""",
+                      (target_id, source_id))
             c.execute("DELETE FROM face_people WHERE id=?", (source_id,))
 
     def delete_person(self, person_id: str) -> None:
@@ -1199,6 +1207,8 @@ class FaceStore:
                 raise ValueError("Person nicht gefunden")
             c.execute("UPDATE face_detections SET person_id=?, state='assigned' WHERE id=?",
                       (person_id, face_id))
+            c.execute("DELETE FROM face_suggestion_rejections WHERE face_id=? AND person_id=?",
+                      (face_id, person_id))
 
     def mark_unknown(self, face_id: str) -> None:
         with self.repo.db.tx() as c:
@@ -1251,7 +1261,58 @@ class FaceStore:
         margin = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None
         if ranked[0][1] < 0.85 or (margin is not None and margin < 0.10):
             return None
+        # A rejected winner must not promote a weaker, ambiguous runner-up.
+        if c.execute("SELECT 1 FROM face_suggestion_rejections WHERE face_id=? AND person_id=?",
+                     (face_id, ranked[0][0])).fetchone():
+            return None
         return Suggestion(ranked[0][0], ranked[0][1], margin)
+
+    def person_suggestions(self, person_id: str, *, after: str = "", limit: int = 50) -> dict:
+        """Review a bounded window of current, unreviewed candidates (not a complete ranking)."""
+        self._check_model()
+        if not 1 <= limit <= 50 or len(after) > 64:
+            raise ValueError("Ungültiger Seitenbereich")
+        c = self.repo.db.conn()
+        if not c.execute("SELECT 1 FROM face_people WHERE id=?", (person_id,)).fetchone():
+            raise ValueError("Person nicht gefunden")
+        counts = c.execute("""SELECT COUNT(*) AS confirmed, SUM(CASE WHEN d.quality>=0.8 THEN 1 ELSE 0 END) AS references_count FROM face_detections d
+            JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
+            WHERE d.person_id=? AND d.state='assigned'
+              AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?""",
+            (person_id, self.model_hash)).fetchone()
+        references = counts["references_count"] or 0
+        confirmed = counts["confirmed"]
+        if not references:
+            return {"items": [], "references": 0, "confirmed": confirmed, "examined": 0, "next_after": None}
+        rows = c.execute("""SELECT d.*, i.width, i.height FROM face_detections d
+            JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
+            WHERE d.id>? AND d.state='unreviewed' AND d.quality>=0.8
+              AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
+              AND NOT EXISTS (SELECT 1 FROM face_suggestion_rejections r
+                              WHERE r.face_id=d.id AND r.person_id=?)
+            ORDER BY d.id LIMIT ?""", (after, self.model_hash, person_id, limit + 1)).fetchall()
+        items = []
+        for row in rows[:limit]:
+            suggestion = self.suggest(row["id"])
+            if suggestion is not None and suggestion.person_id == person_id:
+                items.append({"face": _face(row), "image": {"id": row["image_id"],
+                              "width": row["width"], "height": row["height"]},
+                              "similarity": suggestion.similarity})
+        return {"items": items, "references": references, "confirmed": confirmed, "examined": min(len(rows), limit),
+                "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
+
+    def decide_suggestion(self, face_id: str, person_id: str, *, accept: bool) -> None:
+        """Explicit decision on a still-current suggestion; never overwrite another assignment."""
+        with self.repo.db.tx() as c:
+            suggestion = self.suggest(face_id)
+            if suggestion is None or suggestion.person_id != person_id:
+                raise ValueError("Vorschlag nicht mehr aktuell")
+            if accept:
+                c.execute("UPDATE face_detections SET person_id=?, state='assigned' WHERE id=?",
+                          (person_id, face_id))
+            else:
+                c.execute("INSERT INTO face_suggestion_rejections VALUES (?, ?)",
+                          (face_id, person_id))
 
 
 def _name(name: str) -> str:

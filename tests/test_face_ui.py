@@ -40,6 +40,35 @@ vm.runInThisContext(source);
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_suggestion_scan_continues_empty_page_then_stops_and_cancels(self):
+        self.run_js(r"""
+(async () => {
+  const requests = [], statuses = [];
+  const pages = {
+    "": {items:[],examined:50,next_after:"cursor1"},
+    "cursor1": {items:[{face:{id:"1"}}],examined:50,next_after:"cursor2"},
+    "cursor2": {items:[1,2,3,4],examined:50,next_after:"cursor3"},
+  };
+  await scanPersonSuggestionPages({cursor:"",active:()=>true,
+    load:async cursor => { requests.push(cursor); return pages[cursor]; },
+    onPage:(page,next,continuing) => statuses.push([page.items.length,next,continuing])});
+  assert.deepEqual(requests,["","cursor1","cursor2"]);
+  assert.deepEqual(statuses,[[0,"cursor1",true],[1,"cursor2",true],[4,"cursor3",false]]);
+  // Continue the remaining page explicitly. Never show a stale response or fetch
+  // another page after switching person, cancelling or leaving the view.
+  let active = true, rendered = false;
+  await scanPersonSuggestionPages({cursor:"cursor3",active:()=>active,
+    load:async cursor => { assert.equal(cursor,"cursor3"); active=false; return {items:[1],next_after:"cursor4"}; },
+    onPage:()=>rendered=true});
+  assert.equal(rendered,false);
+  let emptyCalls = 0;
+  await scanPersonSuggestionPages({cursor:"",active:()=>true,
+    load:async () => ({items:[],examined:0,next_after:null}),
+    onPage:(page,next,continuing)=>{ emptyCalls++; assert.equal(continuing,false); }});
+  assert.equal(emptyCalls,1);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+""")
+
     def test_person_names_and_ids_are_escaped(self):
         self.run_js(r"""
 const malicious = {id: '"><img src=x onerror=alert(1)>', name: '<script>"&\'</script>'};
@@ -165,9 +194,12 @@ assert.equal(reloads, 3);
   const button = {disabled:false,dataset:{faceAction:"confirm",suggested:"p1"},
     closest:() => card};
   await panel.onclick({target:{closest:() => button}});
-  const assignment = requests.find(r => r.opts.method === "PUT");
-  assert.equal(assignment.path, "/api/faces/face%2F7/assignment");
-  assert.deepEqual(JSON.parse(assignment.opts.body), {person_id:"p1"});
+  const assignment = requests.find(r => r.opts.method === "POST" && r.path.endsWith("/suggestion/decision"));
+  assert.equal(assignment.path, "/api/faces/face%2F7/suggestion/decision");
+  assert.deepEqual(JSON.parse(assignment.opts.body), {person_id:"p1",accept:true});
+  button.dataset.faceAction = "reject";
+  await panel.onclick({target:{closest:() => button}});
+  assert(requests.some(r => r.path === "/api/faces/face%2F7/suggestion/decision" && JSON.parse(r.opts.body).accept === false));
   button.dataset.faceAction = "unknown";
   await panel.onclick({target:{closest:() => button}});
   assert(requests.some(r => r.path === "/api/faces/face%2F7/unknown" && r.opts.method === "POST"));
