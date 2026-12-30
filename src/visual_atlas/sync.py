@@ -13,7 +13,7 @@ from typing import Callable, Sequence
 
 from PIL import Image
 
-from .db import ImageRow, Repository
+from .db import ImageRow, Repository, image_source_filter
 from .embeddings import EmbeddingPipeline, ImageEmbedder
 from .errors import ConflictError, FaceImageError
 from .imaging import extract_metadata, sha256_file
@@ -138,17 +138,20 @@ class SyncService:
                        [s for s in self.repo.list_sources()
                         if source_ids is None or s["id"] in source_ids])
             job.source_total = len(sources)
+            # [] is the existing embeddings-only rebuild: no scan, process all pending.
+            # A nonempty selection scopes all phases to the selected sources.
+            scope = tuple(s["id"] for s in sources) if source_ids else None
             for index, s in enumerate(sources, 1):
                 if job.cancel.is_set():
                     break
                 job.source_index = index
-                self._sync_source(job, s["id"], s["path"])
+                self._sync_source(job, s["id"], s["path"], scope)
                 if not job.cancel.is_set():
                     job.sources_completed = index
             if embed and not job.cancel.is_set():
-                self._embed(job)
+                self._embed(job, scope)
             if self.face_factory and not job.cancel.is_set():
-                self._faces(job)
+                self._faces(job, scope)
             if job.cancel.is_set():
                 state = "cancelled"
         except FaceIndexError as exc:
@@ -177,7 +180,8 @@ class SyncService:
             job.state = "failed"
         return job
 
-    def _sync_source(self, job: SyncJob, source_id: int, root: str) -> None:
+    def _sync_source(self, job: SyncJob, source_id: int, root: str,
+                     source_ids: Sequence[int] | None = None) -> None:
         st = job.stats
         job.phase, job.done, job.total, job.message = "scanning", 0, 0, f"Durchsuche {root}"
         scan = scan_source(root, job.cancel.is_set)
@@ -226,7 +230,7 @@ class SyncService:
                 results = list(pool.map(lambda t: self._analyze(t[0], t[1]), chunk))
                 with self.repo.db.tx() as c:
                     for (f, row), res in zip(chunk, results):
-                        self._apply(c, source_id, f, row, res, unseen_by_sha, st)
+                        self._apply(c, source_id, f, row, res, unseen_by_sha, st, source_ids)
                 job.done += len(chunk)
 
         # Erst nach vollständigem, unabgebrochenem Durchlauf als fehlend markieren
@@ -252,7 +256,8 @@ class SyncService:
             return _Analysis(error=f"{type(exc).__name__}: {exc}")
 
     def _apply(self, c, source_id: int, f: FoundFile, row: ImageRow | None, res: _Analysis,
-               unseen_by_sha: dict[str, list[ImageRow]], st: SyncStats) -> None:
+               unseen_by_sha: dict[str, list[ImageRow]], st: SyncStats,
+               source_ids: Sequence[int] | None = None) -> None:
         name = os.path.basename(f.path)
         if res.error:
             if row:
@@ -284,7 +289,7 @@ class SyncService:
         if cands:
             moved = cands.pop()
         else:
-            moved = self.repo.find_missing_by_sha(res.sha256)
+            moved = self.repo.find_missing_by_sha(res.sha256, source_ids)
         if moved:
             self.repo.update_image(c, moved.id, size=f.size, mtime_ns=f.mtime_ns, meta=res.meta,
                                    sha256=res.sha256, path=f.path, filename=name, source_id=source_id)
@@ -298,7 +303,7 @@ class SyncService:
             st.duplicates += 1
         st.new += 1
 
-    def _embed(self, job: SyncJob) -> None:
+    def _embed(self, job: SyncJob, source_ids: Sequence[int] | None = None) -> None:
         pipeline = EmbeddingPipeline(self.repo, self.embedder_factory(), self.batch_size, self.workers)
         if self.shared_cache_factory is not None:
             try:
@@ -314,7 +319,7 @@ class SyncService:
             job.done, job.total = done, total
             job.message = "Erzeuge Embeddings"
 
-        done, failed = pipeline.run(job.cancel.is_set, progress)
+        done, failed = pipeline.run(job.cancel.is_set, progress, source_ids)
         self.active_embedder = pipeline.embedder
         job.stats.embedded += done
         job.stats.failed += failed
@@ -336,7 +341,7 @@ class SyncService:
         except Exception:
             raise FaceIndexError("configuration") from None
 
-    def _faces(self, job: SyncJob) -> None:
+    def _faces(self, job: SyncJob, source_ids: Sequence[int] | None = None) -> None:
         try:
             store = self._checked_face_store()
             if store is None:
@@ -344,11 +349,12 @@ class SyncService:
             stats = job.stats.faces = FaceSyncStats()
             job.phase, job.done, job.total = "faces", 0, 0
             job.message = "Indexiere Gesichter"
+            scope, args = image_source_filter(source_ids)
             rows = self.repo.db.conn().execute(
                 """SELECT i.id FROM images i LEFT JOIN face_scans s ON s.image_id=i.id
                    WHERE i.status='available' AND i.sha256 IS NOT NULL
                      AND (s.image_id IS NULL OR s.image_sha<>i.sha256 OR s.model_hash<>?)
-                   ORDER BY i.id""", (store.model_hash,)).fetchall()
+                   """ + scope + " ORDER BY i.id", (store.model_hash, *args)).fetchall()
             stats.total = job.total = len(rows)
             for row in rows:
                 if job.cancel.is_set():
