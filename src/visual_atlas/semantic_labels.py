@@ -11,7 +11,7 @@ import numpy as np
 
 from .embeddings.base import ImageEmbedder, l2_normalize
 
-LABEL_VERSION = "4"
+LABEL_VERSION = "5"
 VOCABULARY_VERSION = "3"
 PROMPT_TEMPLATES = (
     "a photo of {topic}",
@@ -143,20 +143,20 @@ def _candidate_vectors(text_vectors: np.ndarray) -> np.ndarray:
 
 
 def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
-                 ordinal: int) -> str:
+                 ordinal: int) -> tuple[str, str]:
     fallback = f"Cluster {ordinal}"
     images = np.asarray(image_vectors, dtype=np.float64)
     if (images.ndim != 2 or not len(images) or images.shape[1] != text_vectors.shape[1]):
-        return fallback
+        return fallback, "invalid_or_missing_vectors"
     norms = np.linalg.norm(images, axis=1)
     valid = np.isfinite(images).all(axis=1) & np.isfinite(norms) & (norms > 1e-12)
     if not valid.any():
-        return fallback
+        return fallback, "invalid_or_missing_vectors"
     candidates = _candidate_vectors(text_vectors)
     images = images[valid] / norms[valid, None]
     similarities = images @ candidates.astype(np.float64).T
     if not np.isfinite(similarities).all():
-        return fallback
+        return fallback, "invalid_or_missing_vectors"
     scores = similarities.mean(axis=0)
     ranking = np.argsort(-similarities, axis=1, kind="stable")
     winners = ranking[:, 0]
@@ -169,6 +169,7 @@ def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
     best_index, second_index = int(order[0]), int(order[1])
     best_name = CANDIDATES[best_index][0]
     # Fixed conservative evidence gates, not calibrated model probabilities.
+    mixed = False
     supported_order = np.argsort(-winner_counts, kind="stable")
     first, second = int(supported_order[0]), int(supported_order[1])
     if (shares[first] >= 0.25 and shares[second] >= 0.25
@@ -176,12 +177,12 @@ def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
         pair = frozenset((CANDIDATES[first][0], CANDIDATES[second][0]))
         combined = COMPATIBLE_PAIRS.get(pair)
         if combined:
-            return combined
+            return combined, "compatible_motifs"
         if CANDIDATES[first][2] != CANDIDATES[second][2]:
-            return "Verschiedene Motive"
-    if (scores[best_index] >= 0.20 and shares[best_index] >= 0.70
+            mixed = True
+    if (not mixed and scores[best_index] >= 0.20 and shares[best_index] >= 0.70
             and scores[best_index] - scores[second_index] >= 0.025):
-        return best_name
+        return best_name, "dominant_motif"
 
     # Related candidates can compete without making a broader theme ambiguous.
     # Maxima, rather than sums, do not favor a family simply for having more labels.
@@ -200,9 +201,9 @@ def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
     means = family_scores.mean(axis=0)
     family_order = np.argsort(-means, kind="stable")
     best, second = int(family_order[0]), int(family_order[1])
-    if (len(family_indices[best]) >= 2 and means[best] >= 0.20
+    if (not mixed and len(family_indices[best]) >= 2 and means[best] >= 0.20
             and family_shares[best] >= 0.70 and means[best] - means[second] >= 0.025):
-        return FAMILY_NAMES[families[best]]
+        return FAMILY_NAMES[families[best]], "dominant_family"
 
     # A weaker but consistent *broad family* signal is useful as a suggestion,
     # not as an automatic name. Preserve the absolute similarity floor and
@@ -214,11 +215,74 @@ def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
     tentative_shares = np.bincount(family_winners[tentative_supported],
                                    minlength=len(families)) / len(image_vectors)
     conflicting_share = max((family_shares[i] for i in range(len(families)) if i != best), default=0.0)
-    if (len(images) >= 2 and len(images) / len(image_vectors) >= 0.80
+    if (not mixed and len(images) >= 2 and len(images) / len(image_vectors) >= 0.80
             and means[best] >= 0.20 and tentative_shares[best] >= 0.75
             and means[best] - means[second] >= 0.015 and conflicting_share < 0.20):
-        return f"Möglich: {FAMILY_NAMES[families[best]]}"
-    return fallback
+        return f"Möglich: {FAMILY_NAMES[families[best]]}", "tentative_family"
+    # An otherwise ambiguous group may contain two *different*, repeatedly
+    # supported motifs. Each image supplies at most one vote, so two labels
+    # that merely tie on every photo cannot become a combined suggestion.
+    # Require at least two photos for each motif and substantial joint
+    # coverage; neither the proposed pair nor its components are reliable
+    # hierarchy labels. Prefer specific repeated candidate evidence over an
+    # umbrella family when the candidate accounts for most family votes.
+    if len(images) >= 4 and len(images) / len(image_vectors) >= 0.80:
+        family_counts = np.bincount(family_winners[tentative_supported],
+                                    minlength=len(families))
+        def pair_indices(counts):
+            ranked = sorted(range(len(counts)), key=lambda i: (-counts[i], i))
+            a, b = ranked[:2]
+            total = len(image_vectors)
+            if (min(counts[a], counts[b]) >= 2
+                    and counts[b] / total >= 0.20
+                    and (counts[a] + counts[b]) / total >= 0.65
+                    and not any(counts[i] / total >= 0.20 for i in ranked[2:])):
+                return a, b
+            return None
+
+        def family_display(index):
+            key = families[index]
+            best_candidate = max(family_indices[index],
+                                 key=lambda i: (winner_counts[i], -i))
+            if (winner_counts[best_candidate] >= 2
+                    and winner_counts[best_candidate] >= 0.70 * family_counts[index]):
+                return CANDIDATES[best_candidate][0]
+            return FAMILY_NAMES[key]
+
+        family_pair = pair_indices(family_counts)
+        if family_pair is not None:
+            names = [family_display(i) for i in family_pair]
+            return "Möglich: " + " & ".join(sorted(names, key=str.casefold)), "tentative_motif_pair"
+
+        # A pair of strong candidate winners within one family can also
+        # describe a group whose remaining photos make the umbrella uncertain.
+        candidate_pair = pair_indices(winner_counts)
+        if (candidate_pair is not None
+                and CANDIDATES[candidate_pair[0]][2] == CANDIDATES[candidate_pair[1]][2]
+                and max((count for key, count in zip(families, family_counts)
+                         if key != CANDIDATES[candidate_pair[0]][2]), default=0) / len(image_vectors) < 0.20):
+            names = [CANDIDATES[i][0] for i in candidate_pair]
+            return "Möglich: " + " & ".join(sorted(names, key=str.casefold)), "tentative_motif_pair"
+
+        # A clear majority of discriminating votes can still be useful as an
+        # explicitly uncertain broad label when remaining images give little
+        # evidence, rather than a contradictory theme. Keep absolute score
+        # and separation requirements, and demand at least three votes.
+        if (not mixed and family_counts[best] >= 3 and tentative_shares[best] >= 0.60
+                and means[best] >= 0.20 and means[best] - means[second] >= 0.015
+                and max((tentative_shares[i] for i in range(len(families)) if i != best),
+                        default=0.0) < 0.20):
+            return f"Möglich: {FAMILY_NAMES[families[best]]}", "tentative_family"
+
+    if mixed:
+        return "Verschiedene Motive", "contradictory_motifs"
+    if len(images) < 2 or len(images) / len(image_vectors) < 0.80:
+        return fallback, "insufficient_valid_images"
+    if np.count_nonzero(family_scores[rows, family_winners] >= 0.20) / len(image_vectors) < 0.60:
+        return fallback, "weak_similarity"
+    if tentative_supported.sum() / len(image_vectors) < 0.60:
+        return fallback, "ambiguous_similarity"
+    return fallback, "dispersed_evidence"
 
 
 def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarray,
@@ -235,7 +299,7 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
     except Exception:
         for ordinal, cluster in enumerate(clusters, 1):
             cluster.update(name=f"Cluster {ordinal}", label_version=_label_version(),
-                           label_status="unavailable")
+                           label_status="unavailable", label_reason="text_model_unavailable")
         return False
 
     positions = {int(image_id): index for index, image_id in enumerate(image_ids)}
@@ -243,12 +307,14 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
         member_ids = cluster.get("member_ids", [])
         members = [positions[member] for member in member_ids
                    if member in positions]
-        name = (_assign_name(matrix[members], texts, ordinal)
-                if members and len(members) == len(member_ids) else f"Cluster {ordinal}")
+        name, reason = (_assign_name(matrix[members], texts, ordinal)
+                        if members and len(members) == len(member_ids)
+                        else (f"Cluster {ordinal}", "invalid_or_missing_vectors"))
         status = ("uncertain" if name == f"Cluster {ordinal}" else
                   "mixed" if name == "Verschiedene Motive" else
                   "tentative" if name.startswith("Möglich: ") else "automatic")
-        cluster.update(name=name, label_version=_label_version(), label_status=status)
+        cluster.update(name=name, label_version=_label_version(), label_status=status,
+                       label_reason=reason)
     return True
 
 

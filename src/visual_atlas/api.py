@@ -1310,7 +1310,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             model_id, limit=300, year_from=year_from, year_to=year_to, unknown_year=unknown_year)]
         next_offset = offset + len(selected_clusters) if offset + len(selected_clusters) < cluster_total else None
         public_clusters = [
-            {key: value for key, value in cluster.items() if key != "member_ids"}
+            {key: value for key, value in cluster.items() if key not in {"member_ids", "label_reason"}}
             for cluster in selected_clusters
         ]
         label_summary = {status: sum(cluster.get("label_status") == status for cluster in visible)
@@ -1327,7 +1327,11 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                     "manual_assignment_threshold": assignment_threshold or DEFAULT_ASSIGNMENT_THRESHOLD,
                     "computed_at": computed_at}
         if diagnostics:
-            response["diagnostics"] = layout_diagnostics
+            reasons = {}
+            for cluster in visible:
+                reason = cluster.get("label_reason", "unknown")
+                reasons[reason] = reasons.get(reason, 0) + 1
+            response["diagnostics"] = {**layout_diagnostics, "label_reasons": reasons}
         return response
 
     def cluster_result(**kwargs):

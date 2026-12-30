@@ -67,6 +67,11 @@ def test_tentative_api_label_cache_and_theme_remain_readable(ctx, photos, monkey
     repeat = client.get("/api/clusters").json()
     assert repeat["computed_at"] == first["computed_at"] and len(calls) == 1
     assert repeat["clusters"][0]["label_status"] == "tentative"
+    assert "label_reason" not in repeat["clusters"][0]
+    assert "diagnostics" not in repeat
+    diagnostic = client.get("/api/clusters?diagnostics=true").json()
+    assert diagnostic["diagnostics"]["label_reasons"] == {"tentative_family": 1}
+    assert diagnostic["computed_at"] == first["computed_at"] and len(calls) == 1
 
 
 def test_exact_tentative_labels_keep_possible_theme_and_never_join_automatic():
@@ -92,3 +97,97 @@ def test_exact_tentative_labels_keep_possible_theme_and_never_join_automatic():
     assert {c["id"] for c in group["children"]}=={"a","b"}
     assert len(result)==6
     assert all(r["cluster_count"]==1 for r in result if r!=group)
+
+
+def test_repeated_distinct_motifs_are_tentative_and_order_independent():
+    forest = candidate_vector("Wald")
+    docs = candidate_vector("Dokumente")
+    images = [forest] * 3 + [docs] * 3 + [forest + docs] * 2
+    for order in (images, images[::-1]):
+        group, _ = label_for(order)
+        assert group["name"] == "Möglich: Dokumente & Wald"
+        assert group["label_status"] == "tentative"
+
+    # Near ties may contribute weaker, broad-family votes, but not a specific
+    # candidate name unless repeated strong per-image evidence supports one.
+    weak_forest = forest + .975 * docs
+    weak_docs = docs + .975 * forest
+    weak, _ = label_for([weak_forest] * 3 + [weak_docs] * 3)
+    assert weak["name"] == "Möglich: Dokumente & Draußen und Natur"
+    assert weak["label_status"] == "tentative"
+
+
+def test_repeated_motifs_require_two_votes_and_adequate_coverage():
+    forest = candidate_vector("Wald")
+    docs = candidate_vector("Dokumente")
+    food = candidate_vector("Essen")
+    for images in ([forest + docs] * 6,
+                   [forest] + [docs] + [forest + docs] * 4,
+                   [forest] * 2 + [docs] * 2 + [food] * 2,
+                   [forest] * 2 + [docs] * 2 + [forest + docs] * 4,
+                   [forest] * 2 + [docs] * 2 + [np.zeros_like(forest)] * 2):
+        group, _ = label_for(images)
+        assert group["label_status"] in {"mixed", "uncertain"}
+    one_each, _ = label_for([forest] + [docs])
+    assert one_each["name"] == "Verschiedene Motive"
+    assert one_each["label_status"] == "mixed"
+
+
+def test_clear_majority_with_ambiguous_remainder_is_tentative():
+    forest = candidate_vector("Wald")
+    docs = candidate_vector("Dokumente")
+    group, _ = label_for([forest] * 3 + [forest + docs] * 2)
+    assert group["name"] == "Möglich: Draußen und Natur"
+    assert group["label_status"] == "tentative"
+
+
+def test_mixed_motif_cache_refresh_reuses_existing_prompt_vectors(tmp_path, monkeypatch):
+    from visual_atlas import semantic_labels as labels
+    forest = candidate_vector("Wald")
+    docs = candidate_vector("Dokumente")
+    vectors = np.asarray([forest] * 3 + [docs] * 3)
+    cache_seed = SyntheticTextEmbedder()
+    current_version = labels.LABEL_VERSION
+    monkeypatch.setattr(labels, "LABEL_VERSION", "4")
+    old, _ = label_for(vectors, cache_seed, tmp_path)
+    assert cache_seed.calls > 0
+    monkeypatch.setattr(labels, "LABEL_VERSION", current_version)
+    assert not cached_labels_are_current([old], True)
+    new_embedder = SyntheticTextEmbedder()
+    new, _ = label_for(vectors, new_embedder, tmp_path)
+    assert new_embedder.calls == 0
+    assert new["label_status"] == "tentative"
+    assert cached_labels_are_current([new], True)
+
+
+def test_label_diagnostics_distinguish_ambiguous_scattered_and_weak_evidence():
+    forest = candidate_vector("Wald")
+    docs = candidate_vector("Dokumente")
+    food = candidate_vector("Essen")
+    for images, reason in (
+        ([forest + docs] * 4, "ambiguous_similarity"),
+        ([forest] * 2 + [docs] * 2 + [food] * 2, "dispersed_evidence"),
+        ([-forest] * 4, "weak_similarity"),
+        ([forest, np.zeros_like(forest)], "insufficient_valid_images"),
+    ):
+        group, _ = label_for(images)
+        assert group["label_status"] == "uncertain"
+        assert group["label_reason"] == reason
+
+
+def test_composite_tentative_label_does_not_force_hierarchy_merge():
+    from visual_atlas.cluster_hierarchy import build_cluster_hierarchy
+    from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
+    version = f"{LABEL_VERSION}:{VOCABULARY_VERSION}"
+    groups = [{"id":name,"name":label,"label_status":status,"label_version":version,
+               "count":3,"representatives":[]} for name,label,status in (
+        ("a","Möglich: Dokumente & Wald","tentative"),
+        ("b","Möglich: Dokumente & Wald","tentative"),
+        ("c","Dokumente","automatic"),
+        ("d","Möglich: Dokumente","tentative"),
+    )]
+    centroids = {group["id"]: np.array([1.,0.]) for group in groups}
+    themes = build_cluster_hierarchy(groups, centroids)
+    assert len(themes) == 4 and all(theme["cluster_count"] == 1 for theme in themes)
+    assert len([theme for theme in themes if theme["name"] == "Möglich: Dokumente & Wald"
+                and theme["label_status"] == "tentative"]) == 2

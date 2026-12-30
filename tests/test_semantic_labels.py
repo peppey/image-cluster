@@ -96,7 +96,8 @@ def test_unrelated_mixed_and_uncertain_clusters_use_safe_names():
         candidate_vector("Dokumente"),
     ])
     cluster, _ = label_for(mixed)
-    assert cluster["name"] == "Verschiedene Motive"
+    assert cluster["name"] == "Möglich: Dokumente & Familienfeiern"
+    assert cluster["label_status"] == "tentative"
 
     uncertain, _ = label_for(np.zeros((3, len(CANDIDATES)), dtype=np.float32))
     assert uncertain["name"] == "Cluster 1"
@@ -290,6 +291,6 @@ def test_same_family_split_is_broadly_named_but_unrelated_split_remains_mixed():
     assert groups["name"] == "Menschen"
     mixed, _ = label_for([candidate_vector("Porträts")] * 2 +
                          [candidate_vector("Dokumente")] * 2)
-    assert mixed["name"] == "Verschiedene Motive"
-    assert mixed["label_status"] == "mixed"
+    assert mixed["name"] == "Möglich: Dokumente & Porträts"
+    assert mixed["label_status"] == "tentative"
     assert cached_labels_are_current([mixed], True)

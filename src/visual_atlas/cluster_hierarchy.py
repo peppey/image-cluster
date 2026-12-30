@@ -135,6 +135,13 @@ def build_cluster_hierarchy(clusters: list[dict],
         tentative_labels = [items[index][3] for index in group]
         all_labels_reliable = all(label is not None for label in labels)
         all_tentative = all(label is not None for label in tentative_labels)
+        # Composite tentative suggestions remain standalone: they are not
+        # vocabulary labels and therefore cannot drive a same-name merge.
+        # Nevertheless preserve the uncertainty marker in their parent summary.
+        single_tentative = (len(children) == 1
+                            and children[0].get("label_status") == "tentative"
+                            and children[0].get("label_version") == f"{LABEL_VERSION}:{VOCABULARY_VERSION}"
+                            and _normalize_label(children[0].get("name", "")).startswith("möglich:"))
         family = labels[0][1] if all_labels_reliable else None
         names = {item[0] for item in labels if item}
         if all_tentative:
@@ -165,7 +172,7 @@ def build_cluster_hierarchy(clusters: list[dict],
             "count": sum(child["count"] for child in child_summaries),
             "cluster_count": len(child_summaries),
             "children": child_summaries,
-            **({"label_status": "tentative"} if all_tentative else {}),
+            **({"label_status": "tentative"} if all_tentative or single_tentative else {}),
         })
     return sorted(result, key=lambda group: (group["name"].casefold(), group["id"]))
 
