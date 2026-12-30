@@ -139,6 +139,14 @@ geringerer Qualität; konkurrierende Personen müssen mindestens 0,15 Abstand ha
 Der bisherige strengere Bereich (mindestens 0,85/Abstand 0,10) bleibt erhalten. Alle
 Vorschläge erfordern dieselbe ausdrückliche menschliche Entscheidung; sie sind nicht kalibriert,
 kein Identitätsbeweis und keine automatisch bestätigte Zuordnung.
+Optional kann in der Personenübersicht „Mehr unsichere Ähnlichkeitstreffer prüfen“ aktiviert werden.
+Dann erscheinen zusätzliche, besonders unsichere Einzelvorschläge bereits ab einem bestätigten
+Beispielfoto (Ähnlichkeit mindestens 0,72 bei guter Qualität, 0,82 bei leicht geringerer Qualität;
+Abstand zu konkurrierenden Personen mindestens 0,18). In unbenannten Stapeln wird dieselbe breitere
+Ähnlichkeit nur für vollständige, nicht mehrdeutige Gruppen zugelassen: Alle Paarvergleiche müssen
+bestehen, höchstens ein Gesicht pro Bild, keine transitive Kettenbildung. Bei mehrdeutigen
+Verbindungen bleibt es bei der bisherigen strengen Gruppierung. Der erweiterte Modus ist
+nicht standardmäßig aktiv, nicht kalibriert und ändert nie bestätigte Personen oder Zuordnungen.
 Unbekannte Gesichter erhalten keine gemeinsame künstliche Identität. Die Verwaltung bleibt auf dem Host.
 Für die optionale Personenähnlichkeit zählen nur bestätigte Zuordnungen; ohne sichere Personeninformation
 bleibt die Bildähnlichkeit semantisch.

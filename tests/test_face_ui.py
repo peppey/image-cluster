@@ -80,6 +80,14 @@ const tentative = unnamedStackHtml(group,0);
 assert(tentative.includes("Möglicherweise dieselbe Person"));
 assert(tentative.includes("unsicherer Vorschlag"));
 assert(!tentative.includes("bestätigte Fotos"));
+const broader = {...group,tier:"broader"};
+assert(unnamedStackHtml(broader,0).includes("besonders unsicherer Vorschlag"));
+assert(unnamedStackReviewHtml(broader,0).includes("Erweiterter Prüfstapel"));
+const broadSuggestion = personSuggestionPageHtml({references:1,items:[{...item,tier:"broader",reference_count:1}]});
+assert(broadSuggestion.includes("Besonders unsicherer Zusatzvorschlag"));
+assert(broadSuggestion.includes("einem bestätigten Beispielfoto"));
+assert(broadSuggestion.includes('data-suggestion-broader="true"'));
+
 const detail = unnamedStackReviewHtml(group,0);
 assert(detail.includes("einzeln")); assert(detail.includes("kein Identitätsnachweis"));
 assert(detail.includes("Namen bestätigen")); assert(detail.includes("Bild ansehen / Zuordnung prüfen"));

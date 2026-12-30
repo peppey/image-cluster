@@ -93,3 +93,58 @@ def test_direct_name_atomic_unique_reuse_and_ambiguity(setup):
     assert len(store.people()) == 2 and store.faces_for_image(faces[3].image_id)[0].person_id is None
     store.mark_unknown(faces[4].id)
     assert store.name_unnamed_face(faces[4].id,"Other") in {person_id for person_id,_ in store.people()}
+
+
+def test_expanded_review_groups_only_unambiguous_complete_moderate_matches(setup):
+    import numpy as np
+    repo, store, backend, add_image, _ = setup
+    # Distinct synthetic directions whose every pair matches moderately
+    # (.75), beneath the original strong threshold of .85.
+    gram = np.full((3, 3), .75)
+    np.fill_diagonal(gram, 1)
+    vectors = np.linalg.cholesky(gram)
+    faces = []
+    for i, vector in enumerate(vectors):
+        backend.vectors = [vector]
+        image_id = add_image(f"moderate-{i}.png", color=(10+i, 60, 90))
+        store.index_image(image_id)
+        faces.append(store.faces_for_image(image_id)[0])
+    standard = store.unnamed_stacks()
+    assert [g["face_count"] for g in standard["items"]] == [1, 1, 1]
+    expanded = store.unnamed_stacks(broader=True, limit=1)
+    assert expanded["total_groups"] == 1
+    group = expanded["items"][0]
+    assert group["tier"] == "broader" and group["face_count"] == 3
+    assert {item["face"].id for item in group["faces"]} == {face.id for face in faces}
+    assert all(item["face"].state == "unreviewed" and item["face"].person_id is None
+               for item in group["faces"])
+    assert store.unnamed_stack_members(group["group_id"], limit=1, broader=True)["total"] == 3
+    assert store.unnamed_stack_members(group["group_id"], limit=1)["total"] == 1
+    assert store.unnamed_stacks() == standard  # cache is mode-specific
+    # A reviewed unknown and stale photo do not participate in extended groups.
+    store.mark_unknown(faces[0].id)
+    with repo.db.tx() as c:
+        c.execute("UPDATE images SET status='missing' WHERE id=?", (faces[1].image_id,))
+    updated = store.unnamed_stacks(broader=True)
+    assert sorted(g["face_count"] for g in updated["items"]) == [1, 1]
+    assert any(g["kind"] == "unknown" for g in updated["items"])
+    assert store.people() == []
+
+
+def test_expanded_review_does_not_chain_or_group_same_photo(setup):
+    import math
+    _, store, backend, add_image, _ = setup
+    # Consecutive pairs have cos(.6) = .825, endpoints only cos(1.2).
+    # An ambiguous component is not a provisional stack.
+    for i, theta in enumerate((0., .6, 1.2)):
+        backend.vectors = [[math.cos(theta), math.sin(theta), 0, 0]]
+        store.index_image(add_image(f"moderate-chain-{i}.png", color=(20+i, 60, 90)))
+    assert all(g["face_count"] == 1 for g in store.unnamed_stacks(broader=True)["items"])
+    # Two indistinguishable faces in one photo compete for another photo;
+    # neither receives an extended grouped match.
+    backend.vectors = [[0, 0, 1, 0], [0, 0, 1, 0]]
+    first = add_image("same-photo.png", color=(30, 60, 90)); store.index_image(first)
+    backend.vectors = [[0, 0, .75, math.sqrt(1-.75**2)]]
+    other = add_image("other-photo.png", color=(31, 60, 90)); store.index_image(other)
+    groups = store.unnamed_stacks(broader=True)["items"]
+    assert all(g["face_count"] == 1 for g in groups)
