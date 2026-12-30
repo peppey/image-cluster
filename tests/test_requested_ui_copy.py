@@ -133,12 +133,14 @@ assert(element("#view").innerHTML.includes("Der Jahresfilter nutzt EXIF."));
 def test_primary_navigation_and_first_run_use_friendly_photo_language():
     nav = INDEX_HTML.read_text(encoding="utf-8")
     for label, route in [
-        ("Fotos", "images"), ("Suche", "search"), ("Fotos nach Themen", "clusters"),
+        ("Start", "dashboard"), ("Suche", "search"), ("Fotos nach Themen", "clusters"),
         ("Einstellungen", "settings"),
     ]:
         assert f'href="#{route}" data-view="{route}"' in nav
         assert f">{label}</a>" in nav
     assert "data-view=\"search\"" in nav
+    assert 'data-view="images"' not in nav
+    assert '>Fotos</a>' not in nav
     run_ui_script(r"""
 const view = element("#view");
 let previewRequests = 0, photoCount = 0;
@@ -159,6 +161,7 @@ fetch = async path => ({ok:true,json:async()=> {
 await views.dashboard(view);
 assert(view.innerHTML.includes("Deine Fotos, ganz einfach zu finden."));
 assert(view.innerHTML.includes("Ein Foto suchen"));
+assert(view.innerHTML.includes('href="#images"'));
 assert(view.innerHTML.includes("Fotos nach Themen"));
 assert(view.innerHTML.includes("Dein Fotoatlas ist noch leer."));
 assert(view.innerHTML.includes("Fotos hinzufügen"));
@@ -177,6 +180,36 @@ assert(view.innerHTML.includes("Suche in deinen Fotos"));
 assert(view.innerHTML.includes("Wonach suchst du?"));
 assert(view.innerHTML.includes("Ähnliche Motive"));
 assert(view.innerHTML.includes("Zum Beispiel: Strand, Geburtstag"));
+""")
+
+
+def test_gallery_deep_link_and_confirmed_person_navigation_remain_available():
+    run_ui_script(r"""
+const links = ["dashboard","search","persons","clusters"].map(view=>({dataset:{view},active:false,
+  classList:{toggle(name,on){if(name==="active") links.find(a=>a.dataset.view===view).active=on}}}));
+document.querySelectorAll = selector => selector==="#nav a" ? links : [];
+const requests=[];
+fetch=async path=>{
+  requests.push(path);
+  const data = path==="/api/years"?{years:[],unknown:0}:path==="/api/faces/settings"?{enabled:true}:
+    path==="/api/people"?{people:[{id:"p1",name:"Synthetic"}]}:
+    path.startsWith("/api/search?")||path.startsWith("/api/images?")?{total:0,items:[],status:"ok",next_offset:null}:{};
+  return {ok:true,json:async()=>data};
+};
+sessionInfo={local:true,admin:true}; state={configured:true};
+imagePersonFilter.personIds=["p1"]; location.hash="#images";
+await route();
+assert(location.hash==="#images" && element("#view").innerHTML.includes("Deine Fotos"));
+assert.equal(links.find(a=>a.active)?.dataset.view,"persons");
+assert(requests.some(p=>p.startsWith("/api/search?")&&p.includes("person_id=p1")));
+assert(!requests.some(p=>p.startsWith("/api/faces/possible-search")));
+imagePersonFilter.personIds=[];
+await route();
+assert.equal(links.find(a=>a.active)?.dataset.view,"dashboard");
+assert(requests.some(p=>p.startsWith("/api/images?")));
+location.hash="#search"; await route();
+assert.equal(links.find(a=>a.active)?.dataset.view,"search");
+assert(element("#view").innerHTML.includes("Suche in deinen Fotos"));
 """)
 
 
