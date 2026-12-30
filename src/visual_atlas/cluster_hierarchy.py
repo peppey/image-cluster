@@ -148,12 +148,18 @@ def build_cluster_hierarchy(clusters: list[dict],
     return sorted(result, key=lambda group: (group["name"].casefold(), group["id"]))
 
 
+def theme_radius(count: int, maximum: int) -> float:
+    """Display area grows with photo count, with a legible minimum hit target."""
+    share = max(0.0, min(1.0, count / max(1, maximum)))
+    return math.sqrt(1.8 ** 2 + (5.0 ** 2 - 1.8 ** 2) * share)
+
+
 def theme_layout(themes: list[dict], clusters: list[dict]) -> dict[str, tuple[float, float]]:
     """Pack parent islands near their underlying semantic leaf coordinates.
 
-    Parent geometry is calculated on the complete, unfiltered hierarchy. A
-    fixed-size parent symbol keeps labels legible; collision resolution uses
-    a spatial hash and bounded local search, rather than a rectangular grid.
+    Parent geometry is calculated on the complete, unfiltered hierarchy.
+    The circle area reflects image count above a minimum hit-target area;
+    collision resolution uses a spatial hash and bounded local search.
     """
     if not themes:
         return {}
@@ -165,29 +171,32 @@ def theme_layout(themes: list[dict], clusters: list[dict]) -> dict[str, tuple[fl
     ], dtype=float)
     targets -= np.mean(targets, axis=0)
     extent = max(float(np.max(np.linalg.norm(targets, axis=1))), 1e-12)
-    targets *= 7.5 * math.sqrt(len(themes)) / extent
-    gap = 11.0
+    max_count = max(int(theme.get("count", 1)) for theme in themes)
+    radii = [theme_radius(int(theme.get("count", 1)), max_count) for theme in themes]
+    targets *= max(3.0, 1.5 * float(np.mean(radii))) * math.sqrt(len(themes)) / extent
+    gap = 1.0
+    cell_size = 2 * max(radii) + gap
     golden = math.pi * (3 - math.sqrt(5))
-    buckets: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    buckets: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
     placed: dict[str, tuple[float, float]] = {}
 
-    def place(x: float, y: float) -> bool:
-        bx, by = math.floor(x / gap), math.floor(y / gap)
-        if any(math.hypot(x - px, y - py) < gap
+    def place(x: float, y: float, island_radius: float) -> bool:
+        bx, by = math.floor(x / cell_size), math.floor(y / cell_size)
+        if any(math.hypot(x - px, y - py) < island_radius + previous_radius + gap
                for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-               for px, py in buckets.get((bx + dx, by + dy), [])):
+               for px, py, previous_radius in buckets.get((bx + dx, by + dy), [])):
             return False
-        buckets.setdefault((bx, by), []).append((x, y))
+        buckets.setdefault((bx, by), []).append((x, y, island_radius))
         return True
 
     fallback = 0
-    for theme, (tx, ty) in zip(themes, targets):
+    for theme, (tx, ty), island_radius in zip(themes, targets, radii):
         phase = int(hashlib.sha256(theme["id"].encode()).hexdigest()[:8], 16) / 2**32 * 2 * math.pi
         for attempt in range(129):
             radius = 4.0 * math.sqrt(attempt)
             angle = phase + attempt * golden
             x, y = float(tx + radius * math.cos(angle)), float(ty + radius * math.sin(angle))
-            if place(x, y):
+            if place(x, y, island_radius):
                 break
         else:
             # Search an expanding spiral over the whole map; the monotonic
@@ -196,7 +205,7 @@ def theme_layout(themes: list[dict], clusters: list[dict]) -> dict[str, tuple[fl
                 fallback += 1
                 radius = 7.0 * math.sqrt(fallback)
                 x, y = radius * math.cos(fallback * golden), radius * math.sin(fallback * golden)
-                if place(x, y):
+                if place(x, y, island_radius):
                     break
         placed[theme["id"]] = (x, y)
     return placed

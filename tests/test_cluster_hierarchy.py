@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from visual_atlas.cluster_hierarchy import build_cluster_hierarchy, theme_layout
+from visual_atlas.cluster_hierarchy import build_cluster_hierarchy, theme_layout, theme_radius
 from visual_atlas.clustering import layout_embeddings
 from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
 
@@ -197,3 +197,29 @@ def test_broad_family_label_is_recognized_but_not_treated_as_specific_match():
                "3": np.array([0.7, np.sqrt(1 - .7**2)])}
     themes = build_cluster_hierarchy(leaves, vectors)
     assert sorted(theme["cluster_count"] for theme in themes) == [1, 2]
+
+
+def test_theme_area_increases_with_count_and_respects_minimum_hit_target():
+    counts = [1, 4, 20, 200, 1_000_000]
+    radii = [theme_radius(count, counts[-1]) for count in counts]
+    assert all(1.8 <= r <= 5.0 for r in radii)
+    assert radii == sorted(set(radii))
+    assert radii[-1] == 5.0
+    # Above the baseline area, twice the image count means twice the area.
+    baseline = theme_radius(0, 100) ** 2
+    assert math.isclose(theme_radius(20, 100) ** 2 - baseline,
+                        2 * (theme_radius(10, 100) ** 2 - baseline))
+
+
+def test_variable_size_theme_layout_keeps_all_coincident_centers_separate():
+    counts = [1, 2, 20, 400, 1_000_000] * 25
+    leaves = [{"id": str(i), "x": 0.0, "y": 0.0} for i in range(len(counts))]
+    themes = [{"id": str(i), "count": count, "children": [{"id": str(i)}]}
+              for i, count in enumerate(counts)]
+    positions = theme_layout(themes, leaves)
+    radii = {theme["id"]: theme_radius(theme["count"], max(counts)) for theme in themes}
+    for i, a in enumerate(themes):
+        for b in themes[i + 1:]:
+            assert math.dist(positions[a["id"]], positions[b["id"]]) >= (
+                radii[a["id"]] + radii[b["id"]] + 1 - 1e-10)
+    assert positions == theme_layout(themes, list(reversed(leaves)))

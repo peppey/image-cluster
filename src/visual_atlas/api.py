@@ -28,7 +28,7 @@ from .app import AppContext
 from .auth import hash_password, verify_password
 from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
                          embedding_fingerprint, layout_embeddings)
-from .cluster_hierarchy import build_cluster_hierarchy, theme_layout
+from .cluster_hierarchy import build_cluster_hierarchy, theme_layout, theme_radius
 from .embeddings import openclip
 from .embeddings.base import ImageEmbedder
 from .errors import AtlasError, ConflictError, NotFoundError
@@ -1220,10 +1220,12 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         }
         layout_total = len(layout_themes)
         positions = theme_layout(layout_themes, clusters)
+        max_theme_count = max((theme["count"] for theme in layout_themes), default=1)
         for theme in metaclusters:
             theme["layout_index"] = theme_positions[theme["id"]]
             theme["layout_total"] = layout_total
             theme["layout_x"], theme["layout_y"] = positions[theme["id"]]
+            theme["layout_radius"] = theme_radius(theme["count"], max_theme_count)
         if filtered:
             # Cached representatives are unfiltered image IDs; only paged leaf
             # geometry below receives representatives queried under this filter.
