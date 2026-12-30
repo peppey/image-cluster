@@ -129,7 +129,7 @@ const small = [{id:"small-leaf", name:"Klein", count:1, representative:777}];
 const data = {
   semantic:true, clusters:[], metaclusters:[
     {id:"large",name:"Groß",count:1010,cluster_count:505,children,layout_index:3,layout_total:10},
-    {id:"small",name:"Klein",count:1,cluster_count:1,children:small,layout_index:7,layout_total:10},
+    {id:"small",name:"Klein",count:1,cluster_count:1,children:small,layout_index:7,layout_total:10,preview:{x:1,y:2,radius:.5,map_points:[[1,2]]}},
   ], outliers:[{x:1,y:1}],outlier_count:1,initial_outlier_count:1,
   assigned_count:0,core_count:1011,cluster_total:506,next_offset:1,
 };
@@ -164,8 +164,8 @@ global.fetch = async path => {
     }
     const items = q.get("metacluster_id") === "large" ? children : small;
     const offset = Number(q.get("offset")), limit = Number(q.get("limit"));
-    const clusters = items.slice(offset, offset + limit).map(c => ({
-      ...c, representatives: [q.has("year") || q.has("unknown_year") ? 9000 : c.representative]
+    const clusters = items.slice(offset, offset + limit).map((c, i) => ({
+      ...c, x:offset+i*2, y:i%3, radius:.5, map_points:[[offset+i*2-.2, i%3+.1],[offset+i*2+.2, i%3-.1]], representatives: [q.has("year") || q.has("unknown_year") ? 9000 : c.representative]
     }));
     return response({...data, metaclusters:[], clusters, cluster_total:items.length,
       next_offset:offset + clusters.length < items.length ? offset + clusters.length : null});
@@ -189,6 +189,7 @@ const activate = (kind, id) => svg.onclick({target:target(kind, id)});
   assert(svg.innerHTML.includes('data-theme="large"'));
   const position = svg.innerHTML.match(/data-theme-group="large"[\s\S]*?<circle class="cluster-theme-background" cx="([^"]+)" cy="([^"]+)"/).slice(1);
   assert(!svg.innerHTML.includes('data-cluster="leaf-'));
+  assert(svg.innerHTML.includes('class="cluster-theme-point"'));
   assert.equal(requests.filter(path => path.includes("metacluster_id")).length, 0);
 
   svg.onkeydown({key:"Enter", target:target("theme","large"), preventDefault(){}});
@@ -197,6 +198,7 @@ const activate = (kind, id) => svg.onclick({target:target(kind, id)});
   assert(groups.get("large").querySelector(".cluster-leaves").innerHTML.includes('data-cluster="leaf-29"'));
   assert(!groups.get("large").querySelector(".cluster-leaves").innerHTML.includes('data-cluster="leaf-30"'));
   assert(groups.get("large").querySelector(".cluster-leaves").innerHTML.includes("2 Bilder"));
+  assert.equal((groups.get("large").querySelector(".cluster-leaves").innerHTML.match(/class="cluster-image-point"/g) || []).length, 60);
   assert.equal(groups.get("small").querySelector(".cluster-leaves").innerHTML, "");
   for (let i = 0; i < 16; i++) { element("#cluster-page-next").onclick(); await tick(); }
   assert(element("#cluster-level").textContent.includes("481–505 von 505"));

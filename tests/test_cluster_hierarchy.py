@@ -1,6 +1,8 @@
+import math
+
 import numpy as np
 
-from visual_atlas.cluster_hierarchy import build_cluster_hierarchy
+from visual_atlas.cluster_hierarchy import build_cluster_hierarchy, theme_layout
 from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
 
 
@@ -123,3 +125,16 @@ def test_empty_and_larger_synthetic_sets_are_deterministic():
 
     assert len(first) == 1 and first[0]["cluster_count"] == 400
     assert first == second
+
+
+def test_theme_layout_is_deterministic_and_nonoverlapping_with_coincident_centers():
+    leaves = [{"id": str(i), "x": 0.0, "y": 0.0} for i in range(120)]
+    themes = [{"id": leaf["id"], "children": [{"id": leaf["id"]}]} for leaf in leaves]
+    positions = theme_layout(themes, leaves)
+    assert positions == theme_layout(themes, list(reversed(leaves)))
+    points = list(positions.values())
+    assert len(points) == len(themes)
+    assert all(math.isfinite(x) and math.isfinite(y) for x, y in points)
+    assert all(math.dist(a, b) >= 11 - 1e-10 for i, a in enumerate(points)
+               for b in points[i + 1:])
+    assert len({round(y, 3) for _, y in points}) > 50

@@ -699,7 +699,7 @@ views.clusters = async (el) => {
       </section>
       <section id="cluster-detail" aria-live="polite"></section>
       <details class="technical-details"><summary>Mehr zur Themenkarte</summary>
-        <p class="small muted">Die Positionen zeigen eine visuelle Anordnung und keine exakte Nähe zwischen den Themen. Bis zu 300 Fotos ohne passendes Thema werden am Kartenrand angezeigt.</p>
+        <p class="small muted">Die Positionen zeigen eine visuelle Anordnung und keine exakte Nähe zwischen den Themen. Beim Öffnen eines Themas zeigen kleine Punkte bis zu 24 Fotos pro Untercluster. Bis zu 300 Fotos ohne passendes Thema werden am Kartenrand angezeigt.</p>
       </details>
       `;
     bindYear(yearFocused);
@@ -711,24 +711,45 @@ views.clusters = async (el) => {
     const svg = $("#cluster-map");
     const palette = ["#5798ff", "#ab7cff", "#39b99a", "#f0a45e", "#e278a6", "#58b8ca"];
     // The overview contains only parent islands. Leaf geometry is fetched one page at a time.
-    const layoutTotal = data.metaclusters.reduce((total, theme) =>
-      Math.max(total, Number.isInteger(theme.layout_total) ? theme.layout_total : 0), data.metaclusters.length);
-    const columns = Math.max(1, Math.ceil(Math.sqrt(layoutTotal * 1.5)));
-    const radius = 5, gap = 11;
+    const radius = 5, golden = Math.PI * (3 - Math.sqrt(5));
     const layouts = data.metaclusters.map((theme, fallbackIndex) => {
       const index = Number.isInteger(theme.layout_index) ? theme.layout_index : fallbackIndex;
-      return { theme, index, x: (index % columns) * gap + radius,
-        y: Math.floor(index / columns) * gap + radius };
+      // Older API responses can still be displayed on a deterministic spiral.
+      const distance = 7 * Math.sqrt(index), angle = index * golden;
+      return { theme, index,
+        x: Number.isFinite(theme.layout_x) ? theme.layout_x : distance * Math.cos(angle),
+        y: Number.isFinite(theme.layout_y) ? theme.layout_y : distance * Math.sin(angle) };
     });
     const layoutById = new Map(layouts.map(item => [item.theme.id, item]));
-    const width = Math.max(10, Math.min(columns, layoutTotal) * gap);
-    const outlierY = Math.ceil(layoutTotal / columns) * gap;
-    const outlierColumns = Math.max(1, Math.ceil(Math.sqrt(data.outliers.length)));
-    const outlierHeight = data.outlier_count ? Math.max(2, Math.ceil(data.outliers.length / outlierColumns) * .18 + 1) : 0;
-    const home = { x: -0.5, y: -0.5, w: width + 1, h: Math.max(10, outlierY + outlierHeight) + 1 };
+    const minX = layouts.reduce((v, item) => Math.min(v, item.x - radius), Infinity);
+    const maxX = layouts.reduce((v, item) => Math.max(v, item.x + radius), -Infinity);
+    const minY = layouts.reduce((v, item) => Math.min(v, item.y - radius), Infinity);
+    const maxY = layouts.reduce((v, item) => Math.max(v, item.y + radius), -Infinity);
+    const outlierX = layouts.length ? maxX + 2.4 : 0;
+    const outlierY = layouts.length ? minY + 2 : 0;
+    const outlierRadius = Math.max(.6, Math.sqrt(data.outliers.length) * .17);
+    const left = layouts.length ? minX : -outlierRadius;
+    const top = Math.min(layouts.length ? minY : -outlierRadius, outlierY - outlierRadius - 1);
+    const right = data.outlier_count ? outlierX + outlierRadius : layouts.length ? maxX : 5;
+    const bottom = Math.max(layouts.length ? maxY : 5, outlierY + outlierRadius);
+    const home = { x: left - .6, y: top - .6, w: Math.max(10, right - left + 1.2), h: Math.max(10, bottom - top + 1.2) };
     let box = { ...home }, themeRequest = 0, pageOffset = 0, nextOffset = null;
     const pageSize = 30;
     const shorten = (name, length = 20) => name.length > length ? name.slice(0, length - 1) + "…" : name;
+    const projectedDots = (geometry, x, y, r, color, className = "cluster-image-point") => {
+      const points = (geometry?.map_points || []).filter(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
+      const sourceRadius = Number.isFinite(geometry?.radius) && geometry.radius > 0 ? geometry.radius : 1;
+      const sourceX = Number.isFinite(geometry?.x) ? geometry.x : 0;
+      const sourceY = Number.isFinite(geometry?.y) ? geometry.y : 0;
+      return points.map(([px, py], j) => {
+        const dx = (px - sourceX) / sourceRadius, dy = (py - sourceY) / sourceRadius;
+        const scale = r * .8 / Math.max(1, Math.hypot(dx, dy));
+        // A tiny deterministic spread makes collocated photos visible without
+        // replacing their semantic projection by an artificial grid.
+        const jitter = r * .035 * Math.sqrt(j + 1), a = j * golden;
+        return `<circle class="${className}" cx="${x + dx * scale + Math.cos(a) * jitter}" cy="${y + dy * scale + Math.sin(a) * jitter}" r="${r * .045}" fill="${color}" aria-hidden="true" pointer-events="none"/>`;
+      }).join("");
+    };
     svg.innerHTML = `<defs>${layouts.map(({ index, x, y }) => `<clipPath id="theme-cover-${index}"><circle cx="${x}" cy="${y - .45}" r="1.8"/></clipPath>`).join("")}</defs>` +
       layouts.map(({ theme, index, x, y }) => {
         const color = palette[index % palette.length];
@@ -738,14 +759,18 @@ views.clusters = async (el) => {
             aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
             <title>${esc(theme.name)} · ${theme.cluster_count} Untercluster · ${theme.count} Bilder</title>
             <circle class="cluster-theme-background" cx="${x}" cy="${y}" r="${radius}" fill="${color}" fill-opacity=".16" stroke="${color}" stroke-width=".1"/>
-            ${representative ? `<image class="cluster-theme-cover" data-src="/api/images/${encodeURIComponent(representative)}/thumbnail"
+            ${theme.preview ? projectedDots(theme.preview, x, y - .6, 3.5, color, "cluster-theme-point") : ""}
+            ${!theme.preview && representative ? `<image class="cluster-theme-cover" data-src="/api/images/${encodeURIComponent(representative)}/thumbnail"
               x="${x - 1.8}" y="${y - 2.25}" width="3.6" height="3.6" preserveAspectRatio="xMidYMid slice" clip-path="url(#theme-cover-${index})"/>` : ""}
             <text class="cluster-theme-label" x="${x}" y="${y + 2.25}" style="font-size:.52px">${esc(shorten(theme.name))}</text>
             <text class="cluster-theme-label" x="${x}" y="${y + 2.95}" style="font-size:.35px">${theme.cluster_count} Untercluster · ${theme.count} Bilder</text>
           </g><g class="cluster-leaves"></g></g>`;
       }).join("") + (data.outlier_count ? `<g aria-label="${data.outlier_count} Ausreißer">
-        <text class="cluster-outlier-label" x=".3" y="${outlierY + .55}" style="font-size:.45px">${data.outlier_count} Ausreißer</text>
-        ${data.outliers.map((point, i) => `<circle class="cluster-point" cx="${.4 + (i % outlierColumns) * .18}" cy="${outlierY + .9 + Math.floor(i / outlierColumns) * .18}" r=".05"/>`).join("")}</g>` : "");
+        <text class="cluster-outlier-label" x="${outlierX - outlierRadius}" y="${outlierY - outlierRadius - .4}" style="font-size:.45px">${data.outlier_count} Ausreißer</text>
+        ${data.outliers.map((point, i) => {
+          const distance = .17 * Math.sqrt(i + .5), angle = i * golden;
+          return `<circle class="cluster-point" cx="${outlierX + Math.cos(angle) * distance}" cy="${outlierY + Math.sin(angle) * distance}" r=".065"/>`;
+        }).join("")}</g>` : "");
     const groupFor = id => [...svg.querySelectorAll("[data-theme-group]")].find(group => group.dataset.themeGroup === id);
     const setBox = next => {
       box = next; svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
@@ -797,15 +822,26 @@ views.clusters = async (el) => {
         if (!isActive() || request !== themeRequest || theme !== selectedMeta || year !== filter.year) return;
         nextOffset = result.next_offset;
         const item = layoutById.get(theme.id), count = result.clusters.length;
-        const r = Math.min(1.05, 2.5 / Math.sqrt(Math.max(1, count)));
+        const fallbackR = Math.min(1.05, 2.5 / Math.sqrt(Math.max(1, count)));
+        const semanticGeometry = count && result.clusters.every(c =>
+          Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.radius) && c.radius > 0);
+        const centerX = semanticGeometry ? result.clusters.reduce((sum, c) => sum + c.x, 0) / count : 0;
+        const centerY = semanticGeometry ? result.clusters.reduce((sum, c) => sum + c.y, 0) / count : 0;
+        const geometryScale = semanticGeometry ? 4.3 / Math.max(...result.clusters.map(c =>
+          Math.hypot(c.x - centerX, c.y - centerY) + c.radius)) : 0;
         group.querySelector(".cluster-leaves").innerHTML = result.clusters.map((child, i) => {
-          const angle = i * 2.399963, distance = count === 1 ? 0 : 3.65 * Math.sqrt((i + .5) / count);
-          const x = item.x + Math.cos(angle) * distance, y = item.y + Math.sin(angle) * distance;
-          const image = child.representatives?.[0], color = palette[item.index % palette.length];
+          const angle = i * golden, distance = count === 1 ? 0 : 3.65 * Math.sqrt((i + .5) / count);
+          const r = semanticGeometry ? child.radius * geometryScale : fallbackR;
+          const x = item.x + (semanticGeometry ? (child.x - centerX) * geometryScale : Math.cos(angle) * distance);
+          const y = item.y + (semanticGeometry ? (child.y - centerY) * geometryScale : Math.sin(angle) * distance);
+          const color = palette[(item.index + offset + i) % palette.length];
+          const image = child.representatives?.[0];
+          const dots = projectedDots(child, x, y, r, color);
           return `<g class="cluster-leaf" tabindex="0" role="button" data-cluster="${esc(child.id)}"
             aria-label="${esc(child.name)}, ${child.count} Bilder"><title>${esc(child.name)} · ${child.count} Bilder</title>
-            <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" stroke="#fff" stroke-width="${r * .05}"/>
-            ${image ? `<image href="/api/images/${encodeURIComponent(image)}/thumbnail" x="${x - r * .5}" y="${y - r * .8}" width="${r}" height="${r}" preserveAspectRatio="xMidYMid slice"/>` : ""}
+            <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" fill-opacity=".20" stroke="${color}" stroke-width="${r * .05}"/>
+            ${dots}
+            ${image ? `<image href="/api/images/${encodeURIComponent(image)}/thumbnail" x="${x - r * .25}" y="${y - r * .62}" width="${r * .5}" height="${r * .5}" preserveAspectRatio="xMidYMid slice"/>` : ""}
             <text class="cluster-svg-label" x="${x}" y="${y + r * .48}" style="font-size:${r * .25}px">${esc(shorten(child.name, 12))}</text>
             <text class="cluster-svg-label" x="${x}" y="${y + r * .78}" style="font-size:${r * .23}px">${child.count} Bilder</text></g>`;
         }).join("");

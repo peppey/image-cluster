@@ -28,7 +28,7 @@ from .app import AppContext
 from .auth import hash_password, verify_password
 from .clustering import (ASSIGNMENT_MARGIN, DEFAULT_ASSIGNMENT_THRESHOLD,
                          embedding_fingerprint, layout_embeddings)
-from .cluster_hierarchy import build_cluster_hierarchy
+from .cluster_hierarchy import build_cluster_hierarchy, theme_layout
 from .embeddings import openclip
 from .embeddings.base import ImageEmbedder
 from .errors import AtlasError, ConflictError, NotFoundError
@@ -1125,15 +1125,33 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             theme["id"]: index for index, theme in enumerate(layout_themes)
         }
         layout_total = len(layout_themes)
+        positions = theme_layout(layout_themes, clusters)
         for theme in metaclusters:
             theme["layout_index"] = theme_positions[theme["id"]]
             theme["layout_total"] = layout_total
+            theme["layout_x"], theme["layout_y"] = positions[theme["id"]]
         if filtered:
             # Cached representatives are unfiltered image IDs; only paged leaf
             # geometry below receives representatives queried under this filter.
             for theme in metaclusters:
                 for child in theme["children"]:
                     child["representative"] = None
+        if metacluster_id is None and len(layout_themes) <= 16:
+            # Small collections can show leaf image points directly in a
+            # one-group theme; large collections retain the parent-only view.
+            singles = [theme for theme in metaclusters if theme["cluster_count"] == 1]
+            single_ids = [theme["children"][0]["id"] for theme in singles]
+            previews = repo.cluster_preview_points(
+                model_id, single_ids, year_from=year_from, year_to=year_to,
+                unknown_year=unknown_year)
+            geometry = {cluster["id"]: cluster for cluster in visible}
+            for theme in singles:
+                child_id = theme["children"][0]["id"]
+                child = geometry[child_id]
+                theme["preview"] = {
+                    "x": child["x"], "y": child["y"], "radius": child["radius"],
+                    "map_points": previews.get(child_id, []),
+                }
         if metacluster_id is not None:
             selected_theme = next(
                 (theme for theme in metaclusters if theme["id"] == metacluster_id), None)

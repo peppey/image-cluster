@@ -64,7 +64,7 @@ details > summary { cursor:pointer; font-weight:600; }
 .cluster-theme [role=button]:focus, .cluster-leaf:focus { outline:none; }
 .cluster-theme [data-theme]:focus-visible .cluster-theme-background,
 .cluster-leaf:focus-visible circle { stroke:#fff; stroke-width:.13; }
-.cluster-theme.expanded .cluster-theme-cover, .cluster-theme.expanded .cluster-theme-label { visibility:hidden; }
+.cluster-theme.expanded .cluster-theme-point, .cluster-theme.expanded .cluster-theme-cover, .cluster-theme.expanded .cluster-theme-label { visibility:hidden; }
 .cluster-theme-label { fill:var(--text); text-anchor:middle; pointer-events:none; }
 .cluster-outlier-label { fill:var(--text); }
 .cluster-grid { margin-top:18px; }
