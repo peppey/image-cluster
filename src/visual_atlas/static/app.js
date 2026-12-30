@@ -359,6 +359,141 @@ function keepSuggestionPosition(section, mutate, preferred = null) {
     if (Math.abs(delta) > 1) window.scrollBy(0, delta);
   }
 }
+// A review panel for the single, currently filtered person in the confirmed
+// photo gallery. It uses the same local suggestion/decision API as Personen.
+function bindGalleryPersonSuggestions(section, isActive, onConfirmed) {
+  const title = $("#gallery-suggestion-title", section);
+  const results = $("#gallery-suggestion-items", section), status = $("#gallery-suggestion-status", section);
+  const refresh = $("#gallery-suggestion-refresh", section), more = $("#gallery-suggestion-more", section);
+  const stop = $("#gallery-suggestion-stop", section);
+  let person = null, request = 0, cursor = "", examined = 0, displayed = [];
+  let queue = Promise.resolve(), deciding = false, interrupted = false;
+  const cards = () => [...results.querySelectorAll("[data-suggestion-face]")];
+  const setFocus = (id, index, action = "accept") => {
+    const current = cards();
+    const card = current.find(c => c.dataset.suggestionFace === id) || current[Math.min(index, current.length - 1)];
+    const button = card && ($(`[data-suggestion-action="${action}"]`, card) || $("button", card));
+    (button || (more.hidden ? refresh : more))?.focus({preventScroll:true});
+  };
+  function scan(reset = false, preserve = false) {
+    if (!person || !isActive()) return Promise.resolve();
+    const token = ++request, selected = person.id, broader = broaderFaceReview;
+    const valid = () => isActive() && section.isConnected && person?.id === selected && token === request;
+    const previous = [...displayed], order = preserve ? previous.map(item => item.face.id) : [];
+    const through = order.reduce((max, id) => id > max ? id : max, "");
+    if (reset) {
+      cursor = ""; examined = 0;
+      if (!preserve) { displayed = []; results.innerHTML = ""; }
+      else results.style.minHeight = `${results.getBoundingClientRect().height}px`;
+    }
+    interrupted = preserve;
+    status.textContent = "Mögliche Gesichter werden lokal geprüft …";
+    more.hidden = true; more.disabled = true; stop.hidden = false;
+    queue = queue.catch(() => {}).then(async () => {
+      if (!valid()) return;
+      const collected = new Map(); let lastPage = null;
+      try {
+        await scanPersonSuggestionPages({
+          cursor, active: valid, target: 5, through,
+          load: after => api(`/people/${encodeURIComponent(selected)}/suggestions?limit=50&after=${encodeURIComponent(after)}${broader ? "&broader=true" : ""}`),
+          onPage: (page, next, continuing) => {
+            lastPage = page;
+            for (const item of page.items || []) collected.set(item.face.id, item);
+            if (!preserve) {
+              const known = new Set(displayed.map(item => item.face.id));
+              const additions = (page.items || []).filter(item => !known.has(item.face.id));
+              if (!known.size && additions.length) results.innerHTML = "";
+              displayed.push(...additions);
+              if (additions.length) results.insertAdjacentHTML("beforeend", personSuggestionPageHtml({...page,items:additions}));
+              else if (!continuing && !displayed.length) results.innerHTML = personSuggestionPageHtml(page);
+            }
+            cursor = next; examined += page.examined;
+            status.textContent = `${preserve ? collected.size : displayed.length} Vorschläge · ${examined} Kandidaten geprüft${continuing ? " · Suche läuft …" : cursor ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
+          }
+        });
+        if (!valid()) return;
+        if (preserve && lastPage) {
+          const retained = order.filter(id => collected.has(id));
+          const retainedIds = new Set(retained);
+          displayed = [...retained.map(id => collected.get(id)),
+            ...Array.from(collected.values()).filter(item => !retainedIds.has(item.face.id))];
+          const focused = document.activeElement?.closest?.("[data-suggestion-face]");
+          const focusedIndex = cards().indexOf(focused);
+          const focusedAction = document.activeElement?.dataset.suggestionAction;
+          keepSuggestionPosition(section, () => {
+            results.innerHTML = personSuggestionPageHtml({...lastPage,items:displayed});
+            results.style.minHeight = "";
+          }, focused);
+          if (focused && focusedIndex >= 0) setFocus(focused.dataset.suggestionFace, focusedIndex, focusedAction);
+        }
+        interrupted = false; more.hidden = !cursor;
+      } catch {
+        if (valid()) {
+          if (preserve) displayed = previous;
+          results.style.minHeight = "";
+          status.textContent = "Vorschläge nicht verfügbar. Bitte erneut prüfen.";
+          more.hidden = !cursor;
+        }
+      } finally {
+        if (valid()) { more.disabled = false; stop.hidden = true; }
+      }
+    });
+    return queue;
+  }
+  refresh.onclick = () => scan(true, true);
+  more.onclick = () => interrupted ? scan(true, true) : scan(false);
+  stop.onclick = () => {
+    request++; results.style.minHeight = ""; stop.hidden = true;
+    more.hidden = false; more.disabled = false;
+    status.textContent = `Suche gestoppt · ${displayed.length} Vorschläge`;
+  };
+  results.onclick = guard(async e => {
+    const button = e.target.closest("[data-suggestion-action]");
+    if (!button || button.disabled || deciding || !person || !isActive()) return;
+    const card = button.closest("[data-suggestion-face]");
+    const id = card.dataset.suggestionFace, selected = person.id;
+    if (!displayed.some(item => item.face.id === id)) return;
+    const accept = button.dataset.suggestionAction === "accept";
+    const current = cards(), index = current.indexOf(card), next = current[index + 1] || current[index - 1];
+    const valid = () => isActive() && section.isConnected && person?.id === selected;
+    deciding = true; request++;
+    card.querySelectorAll("button").forEach(b => b.disabled = true);
+    try {
+      await api(`/faces/${encodeURIComponent(id)}/suggestion/decision`, {
+        method:"POST", body:{person_id:selected, accept,
+          ...(card.dataset.suggestionBroader === "true" ? {broader:true} : {})}
+      });
+      toast(accept ? "Zuordnung bestätigt." : "Vorschlag abgelehnt.");
+      if (!valid()) return;
+      results.style.minHeight = `${results.getBoundingClientRect().height}px`;
+      keepSuggestionPosition(section, () => {
+        card.remove(); displayed = displayed.filter(item => item.face.id !== id);
+      }, next);
+      setFocus(next?.dataset.suggestionFace, index, button.dataset.suggestionAction);
+      if (accept) void onConfirmed();
+      void scan(true, true);
+    } catch (error) {
+      if (valid()) void scan(true, true);
+      throw error;
+    } finally {
+      deciding = false; card.querySelectorAll("button").forEach(b => b.disabled = false);
+    }
+  });
+  return {
+    setPerson(nextPerson) {
+      if (nextPerson?.id === person?.id) return;
+      request++; person = nextPerson;
+      section.hidden = !person; results.innerHTML = ""; results.style.minHeight = "";
+      displayed = []; cursor = ""; examined = 0; interrupted = false;
+      more.hidden = true; stop.hidden = true;
+      if (person) {
+        title.textContent = `Weitere mögliche Fotos von ${person.name}`;
+        void scan(true);
+      }
+    },
+    cancel() { request++; person = null; }
+  };
+}
 views.persons = async (el) => {
   if (!canManageFaces()) { el.textContent = "Personenverwaltung ist nur lokal auf dem Host verfügbar."; return; }
   refreshPersonSuggestions = null;
@@ -905,9 +1040,9 @@ views.images = async (el, searchView = false) => {
   const F = { year: "", q: "", mode: "semantic", sort: gallerySort, gallerySort,
     names: [], directName: "", people: Object.create(null),
     ...(searchView ? { personIds: [], personMode: "and" } : imagePersonFilter) };
-  let active = true, generation = 0, timer, io;
-  views.images.cleanup = () => { active = false; generation++; clearTimeout(timer); io?.disconnect(); };
-  let offset = 0, total = 0, nextOffset = null, loading = null, items = [];
+  let active = true, generation = 0, timer, io, gallerySuggestions;
+  views.images.cleanup = () => { active = false; generation++; clearTimeout(timer); io?.disconnect(); gallerySuggestions?.cancel(); };
+  let offset = 0, total = 0, nextOffset = null, loading = null, items = [], replaceGallery = false;
   const PAGE = 120;
   el.innerHTML = `<h1>${searchView ? "Suche in deinen Fotos" : "Deine Fotos"}</h1>
     ${searchView ? `<p class="search-intro">Beschreibe ein Motiv oder suche nach einem Dateinamen.${faces.enabled && canManageFaces() ? " Du kannst auch einen bekannten Namen eingeben, z. B. Anna oder Wald mit Person Anna. Bestätigte Fotos und mögliche Vorschläge bleiben getrennt." : ""}</p>` : ""}
@@ -933,6 +1068,15 @@ views.images = async (el, searchView = false) => {
     ${personFilterHtml(faces.people, F, "image", searchView)}</div>
     ${faces.error && !searchView ? `<p class="small err">Personenfilter nicht verfügbar: ${esc(faces.error)}</p>` : ""}
     <div id="search-people"></div>
+    ${!searchView && faces.enabled && canManageFaces() ? `<section class="panel" id="gallery-person-suggestions" hidden>
+      <h2 id="gallery-suggestion-title">Weitere mögliche Fotos</h2>
+      <p class="small muted">Unbestätigte Ähnlichkeitsvorschläge aus der gesamten Sammlung. Bitte jedes Gesicht selbst prüfen; es wird nichts automatisch zugeordnet. Die Filter gelten weiterhin für die bestätigten Fotos darunter.</p>
+      <div class="row"><button type="button" class="secondary" id="gallery-suggestion-refresh">Neu prüfen</button>
+        <button type="button" class="secondary" id="gallery-suggestion-stop" hidden>Suche stoppen</button></div>
+      <div class="person-cards" id="gallery-suggestion-items"></div>
+      <p class="small muted" id="gallery-suggestion-status" role="status" aria-live="polite"></p>
+      <button type="button" class="secondary" id="gallery-suggestion-more" hidden>Weitere Bilder prüfen</button>
+    </section>` : ""}
     <p class="muted search-status" id="count" role="status" aria-live="polite"></p>
     <div class="search-result-columns"><div class="search-confirmed-results"><div id="confirmed-heading" hidden><h2>Bestätigte Fotos</h2></div>
     <div class="grid" id="grid"></div><div id="sentinel" style="height:40px"></div></div>
@@ -944,6 +1088,18 @@ views.images = async (el, searchView = false) => {
   const grid = $("#grid", el), count = $("#count", el), sentinel = $("#sentinel", el);
   const people = $("#search-people", el), sort = $("#sort", el);
   const possible = $("#possible-results", el), confirmedHeading = $("#confirmed-heading", el);
+  if (!searchView && faces.enabled && canManageFaces()) {
+    const section = $("#gallery-person-suggestions", el);
+    if (section) gallerySuggestions = bindGalleryPersonSuggestions(section, () => active, () => reset(0, true));
+  }
+  function updateGalleryPerson() {
+    if (!gallerySuggestions) return;
+    const selected = F.personIds.length === 1 && !F.names.length && !/(?:^|\s)mit\s+person\s+/i.test(F.q)
+      ? faces.people.find(p => String(p.id) === String(F.personIds[0])) : null;
+    gallerySuggestions.setPerson(selected);
+    confirmedHeading.hidden = !selected;
+    if (selected) confirmedHeading.innerHTML = `<h2>Bestätigte Fotos von ${esc(selected.name)}</h2>`;
+  }
   let possibleParams = null, possibleItems = [], possibleAfter = 0, possibleExamined = 0;
   let possibleRequest = 0, possibleQueued = Promise.resolve();
   const possibleGrid = possible && $("#possible-grid", possible);
@@ -999,7 +1155,7 @@ views.images = async (el, searchView = false) => {
     const names = [...new Set([...F.names, ...(naturalPerson ? [naturalPerson[1].trim()] : []), ...(F.directName && F.mode === "semantic" ? [F.directName] : [])])];
     const search = !!query || names.length > 0;
     const useSearch = search || F.personIds.length > 0;
-    count.textContent = search ? "Suche läuft …" : "Bilder werden geladen …";
+    if (!replaceGallery) count.textContent = search ? "Suche läuft …" : "Bilder werden geladen …";
     const run = async () => {
       const p = new URLSearchParams({ offset: requestOffset, limit: PAGE });
       if (F.year === "unknown") p.set("unknown_year", "true"); else if (F.year) p.set("year", F.year);
@@ -1023,6 +1179,10 @@ views.images = async (el, searchView = false) => {
           p.set("q", "");
           p.delete("auto_person");
           p.append("person_name", F.directName);
+        }
+        if (replaceGallery && requestOffset === 0) {
+          items = []; grid.innerHTML = ""; replaceGallery = false;
+          grid.inert = false; grid.setAttribute("aria-busy","false");
         }
         total = r.total;
         const base = items.length; items.push(...r.items);
@@ -1068,6 +1228,7 @@ views.images = async (el, searchView = false) => {
       } catch (e) {
         if (active && request === generation) {
           nextOffset = null;
+          replaceGallery = false; grid.inert = false; grid.setAttribute("aria-busy","false");
           count.textContent = `Suche nicht verfügbar: ${e.message}`;
         }
       } finally {
@@ -1080,16 +1241,22 @@ views.images = async (el, searchView = false) => {
     loading = run();
     return loading;
   };
-  const reset = (delay = 0) => {
+  const reset = (delay = 0, keepGallery = false) => {
     generation++; clearTimeout(timer); loading = null; offset = 0; total = 0; nextOffset = null;
-    items = []; grid.innerHTML = ""; people.innerHTML = "";
+    // Do not collapse the confirmed-photo grid while a manual acceptance
+    // refreshes the same filter. Replace it atomically when its page arrives.
+    replaceGallery = keepGallery;
+    grid.inert = keepGallery; grid.setAttribute("aria-busy", String(keepGallery));
+    if (!keepGallery) { items = []; grid.innerHTML = ""; }
+    people.innerHTML = "";
     possibleRequest++; possibleParams = null; possibleItems = []; possibleAfter = 0; possibleExamined = 0;
     if (possible) { possible.hidden = true; possibleGrid.innerHTML = ""; possibleStatus.textContent = ""; }
     confirmedHeading.hidden = true;
+    updateGalleryPerson();
     $("#lightbox").hidden = true;
-    count.textContent = F.q || F.names.length || F.personIds.length
+    if (!keepGallery) count.textContent = F.q || F.names.length || F.personIds.length
       ? "Suche läuft …" : "Bilder werden geladen …";
-    if (delay) timer = setTimeout(load, delay); else load();
+    if (delay) timer = setTimeout(load, delay); else return load();
   };
   io = new IntersectionObserver(es => { if (es[0].isIntersecting && nextOffset != null) load(); }, { rootMargin: "800px" });
   io.observe(sentinel);
@@ -1132,6 +1299,7 @@ views.images = async (el, searchView = false) => {
     e.preventDefault();
     openLightbox(items, +t.dataset.i, () => nextOffset != null ? load() : null, t);
   };
+  updateGalleryPerson();
   await load();
 };
 

@@ -189,10 +189,14 @@ const links = ["dashboard","search","persons","clusters"].map(view=>({dataset:{v
   classList:{toggle(name,on){if(name==="active") links.find(a=>a.dataset.view===view).active=on}}}));
 document.querySelectorAll = selector => selector==="#nav a" ? links : [];
 const requests=[];
+const galleryResults=element("#gallery-suggestion-items");
+galleryResults.style={}; galleryResults.getBoundingClientRect=()=>({top:0,bottom:0,height:0});
+element("#gallery-person-suggestions").isConnected=true;
 fetch=async path=>{
   requests.push(path);
   const data = path==="/api/years"?{years:[],unknown:0}:path==="/api/faces/settings"?{enabled:true}:
     path==="/api/people"?{people:[{id:"p1",name:"Synthetic"}]}:
+    path.startsWith("/api/people/p1/suggestions?")?{items:[],references:1,examined:0,next_after:null}:
     path.startsWith("/api/search?")||path.startsWith("/api/images?")?{total:0,items:[],status:"ok",next_offset:null}:{};
   return {ok:true,json:async()=>data};
 };
@@ -203,6 +207,7 @@ assert(location.hash==="#images" && element("#view").innerHTML.includes("Deine F
 assert.equal(links.find(a=>a.active)?.dataset.view,"persons");
 assert(requests.some(p=>p.startsWith("/api/search?")&&p.includes("person_id=p1")));
 assert(!requests.some(p=>p.startsWith("/api/faces/possible-search")));
+assert(requests.some(p=>p.startsWith("/api/people/p1/suggestions?")));
 imagePersonFilter.personIds=[];
 await route();
 assert.equal(links.find(a=>a.active)?.dataset.view,"dashboard");
