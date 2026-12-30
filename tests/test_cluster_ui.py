@@ -132,7 +132,7 @@ const data = {
     {id:"small",name:"Klein",count:1,cluster_count:1,children:small,layout_index:7,layout_total:10,preview:{x:1,y:2,radius:.5,map_points:[[1,2]]}},
   ], outliers:[{x:1,y:1}],outlier_count:1,initial_outlier_count:1,
   assigned_count:0,core_count:1011,cluster_total:506,next_offset:1,
-  label_summary:{automatic:503,uncertain:1,mixed:1,unavailable:1},
+  label_summary:{automatic:502,tentative:1,uncertain:1,mixed:1,unavailable:1},
 };
 let overview = data;
 const requests = [];
@@ -189,6 +189,9 @@ const activate = (kind, id) => svg.onclick({target:target(kind, id)});
   assert(svg.innerHTML.includes("1 Ausreißer"));
   assert(element("#view").innerHTML.includes("das lokale Textmodell nicht verfügbar"));
   assert(element("#view").innerHTML.includes("2 Gruppen haben noch keinen eindeutigen Namen"));
+  assert(element("#view").innerHTML.includes("1 mögliches Thema"));
+  assert(clusterReadableName("Möglich: Draußen und Natur",true,12).startsWith("? Draußen"));
+  assert.equal(clusterReadableName("Cluster 4"),"Ähnliche Motive · Gruppe 4");
   assert(svg.innerHTML.includes('data-theme="large"'));
   const position = svg.innerHTML.match(/data-theme-group="large"[\s\S]*?<circle class="cluster-theme-background" cx="([^"]+)" cy="([^"]+)"/).slice(1);
   assert(!svg.innerHTML.includes('data-cluster="leaf-'));

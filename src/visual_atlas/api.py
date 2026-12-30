@@ -1168,14 +1168,23 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         cached_clusters = json.loads(cached["clusters_json"]) if cached else None
         text_encoder_available = openclip.is_available()
         def refresh_labels(groups):
-            try:
-                embedder = ctx.s.sync.embedder_factory()
-            except Exception:
-                # The local image vectors remain usable even when the optional
-                # text encoder cannot be constructed.
-                embedder = None
-            label_clusters(groups, ids, matrix, model_id, model["version"], embedder,
-                           ctx.s.root / "models")
+            def local_encoder():
+                # Read cached prompt vectors first. On a cache miss, only an
+                # already local compatible text model may be opened; viewing
+                # the map must not initiate a model download.
+                try:
+                    active = ctx.s.sync.active_embedder if not ctx.s.sync.running else None
+                    embedder = active if active and active.info.id == model_id else offline_text_model(
+                        model_id, ctx.config.device, ctx.s.root)
+                    info = embedder.info
+                    if (not info.semantic or info.id != model_id or info.version != model["version"]
+                            or (info.dim is not None and info.dim != matrix.shape[1])):
+                        return None
+                    return embedder
+                except Exception:
+                    return None
+            label_clusters(groups, ids, matrix, model_id, model["version"], None,
+                           ctx.s.root / "models", embedder_loader=local_encoder)
 
         if cached_clusters is not None:
             clusters = cached_clusters
@@ -1302,7 +1311,7 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
             for cluster in selected_clusters
         ]
         label_summary = {status: sum(cluster.get("label_status") == status for cluster in visible)
-                         for status in ("automatic", "uncertain", "mixed", "unavailable")}
+                         for status in ("automatic", "tentative", "uncertain", "mixed", "unavailable")}
         response = {"semantic": True, "model_id": model_id, "clusters": public_clusters,
                     "label_summary": label_summary,
                     "metaclusters": [] if metacluster_id is not None else metaclusters,

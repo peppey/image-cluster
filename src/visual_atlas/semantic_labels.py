@@ -5,13 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
 from .embeddings.base import ImageEmbedder, l2_normalize
 
-LABEL_VERSION = "3"
+LABEL_VERSION = "4"
 VOCABULARY_VERSION = "3"
 PROMPT_TEMPLATES = (
     "a photo of {topic}",
@@ -93,7 +93,8 @@ def _label_version() -> str:
 
 
 def _text_embeddings(embedder: ImageEmbedder | None, model_id: str, model_version: str,
-                     cache_dir: Path | None) -> np.ndarray:
+                     cache_dir: Path | None,
+                     embedder_loader: Callable[[], ImageEmbedder | None] | None = None) -> np.ndarray:
     prompts = [template.format(topic=topic) for _, topic, _ in CANDIDATES
                for template in PROMPT_TEMPLATES]
     cache_key = hashlib.sha256(json.dumps(
@@ -111,6 +112,8 @@ def _text_embeddings(embedder: ImageEmbedder | None, model_id: str, model_versio
         except Exception:
             pass
 
+    if embedder is None and embedder_loader is not None:
+        embedder = embedder_loader()
     if embedder is None:
         raise ValueError("Textmodell lokal nicht verfügbar.")
     vectors = np.asarray(embedder.embed_texts(prompts), dtype=np.float32)
@@ -200,17 +203,33 @@ def _assign_name(image_vectors: np.ndarray, text_vectors: np.ndarray,
     if (len(family_indices[best]) >= 2 and means[best] >= 0.20
             and family_shares[best] >= 0.70 and means[best] - means[second] >= 0.025):
         return FAMILY_NAMES[families[best]]
+
+    # A weaker but consistent *broad family* signal is useful as a suggestion,
+    # not as an automatic name. Preserve the absolute similarity floor and
+    # require at least two valid images, a clear majority, and no strong
+    # contradictory family. Exact/near ties and sparse evidence remain neutral.
+    tentative_supported = ((family_scores[rows, family_winners] >= 0.20) &
+        (family_scores[rows, family_winners] -
+         family_scores[rows, family_ranking[:, 1]] >= 0.012))
+    tentative_shares = np.bincount(family_winners[tentative_supported],
+                                   minlength=len(families)) / len(image_vectors)
+    conflicting_share = max((family_shares[i] for i in range(len(families)) if i != best), default=0.0)
+    if (len(images) >= 2 and len(images) / len(image_vectors) >= 0.80
+            and means[best] >= 0.20 and tentative_shares[best] >= 0.75
+            and means[best] - means[second] >= 0.015 and conflicting_share < 0.20):
+        return f"Möglich: {FAMILY_NAMES[families[best]]}"
     return fallback
 
 
 def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarray,
                    model_id: str, model_version: str, embedder: ImageEmbedder | None,
-                   cache_dir: Path | None = None) -> bool:
+                   cache_dir: Path | None = None, *,
+                   embedder_loader: Callable[[], ImageEmbedder | None] | None = None) -> bool:
     """Setze deterministische Namen aus allen Cluster-Mitgliedern; False ohne Text-Encoder."""
     if not clusters:
         return True
     try:
-        texts = _text_embeddings(embedder, model_id, model_version, cache_dir)
+        texts = _text_embeddings(embedder, model_id, model_version, cache_dir, embedder_loader)
         if matrix.ndim != 2 or matrix.shape[1] != texts.shape[1]:
             raise ValueError("Text- und Bildvektoren sind nicht kompatibel.")
     except Exception:
@@ -227,13 +246,14 @@ def label_clusters(clusters: list[dict], image_ids: np.ndarray, matrix: np.ndarr
         name = (_assign_name(matrix[members], texts, ordinal)
                 if members and len(members) == len(member_ids) else f"Cluster {ordinal}")
         status = ("uncertain" if name == f"Cluster {ordinal}" else
-                  "mixed" if name == "Verschiedene Motive" else "automatic")
+                  "mixed" if name == "Verschiedene Motive" else
+                  "tentative" if name.startswith("Möglich: ") else "automatic")
         cluster.update(name=name, label_version=_label_version(), label_status=status)
     return True
 
 
 def cached_labels_are_current(clusters: Sequence[dict], text_encoder_available: bool) -> bool:
     return all(cluster.get("label_version") == _label_version() and
-               (cluster.get("label_status") in {"automatic", "uncertain", "mixed"} or
+               (cluster.get("label_status") in {"automatic", "tentative", "uncertain", "mixed"} or
                 (cluster.get("label_status") == "unavailable" and not text_encoder_available))
                for cluster in clusters)

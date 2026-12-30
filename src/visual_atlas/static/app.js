@@ -980,6 +980,13 @@ views.search = async (el) => {
   $("#q", el)?.focus?.();
 };
 
+function clusterReadableName(name, compact = false, limit = 20) {
+  const plain = String(name || "Ähnliche Motive");
+  const neutral = plain.match(/^Cluster (\d+)$/);
+  const label = neutral ? (compact ? `Gruppe ${neutral[1]}` : `Ähnliche Motive · Gruppe ${neutral[1]}`) :
+    (compact && plain.startsWith("Möglich: ") ? "? " + plain.slice(9) : plain);
+  return compact && label.length > limit ? label.slice(0, limit - 1) + "…" : label;
+}
 views.clusters = async (el) => {
   let active = true;
   const generation = routeGeneration;
@@ -1046,6 +1053,8 @@ views.clusters = async (el) => {
     el.innerHTML = `<div class="row"><h1 class="grow">Fotos nach Themen</h1>
         ${sessionInfo.admin ? `<button class="secondary" id="cluster-rebuild">Layout neu berechnen</button>` : ""}</div>
       <p class="search-intro">Entdecke deine Fotos, automatisch nach ähnlichen Motiven gruppiert.</p>
+      ${data.label_summary && data.cluster_total ? `<p class="small muted">${data.label_summary.automatic || 0} automatisch benannt · ${data.label_summary.tentative || 0} ${(data.label_summary.tentative || 0) === 1 ? "mögliches Thema" : "mögliche Themen"}</p>` : ""}
+      ${data.label_summary?.tentative ? `<p class="small muted">Ein „?“ kennzeichnet ein vorsichtig vorgeschlagenes Oberthema, keinen eindeutigen Namen.</p>` : ""}
       ${data.label_summary?.unavailable ? `<p class="small muted">Für ${data.label_summary.unavailable} Gruppen ist das lokale Textmodell nicht verfügbar. Deine Fotos bleiben trotzdem gruppiert.</p>` : ""}
       ${data.label_summary?.uncertain || data.label_summary?.mixed ? `<p class="small muted">${(data.label_summary.uncertain || 0) + (data.label_summary.mixed || 0)} Gruppen haben noch keinen eindeutigen Namen. Neutrale Bezeichnungen vermeiden falsche Vermutungen.</p>` : ""}
       <div class="filters">${yearSelect()}
@@ -1113,7 +1122,6 @@ views.clusters = async (el) => {
     const home = { x: left - .6, y: top - .6, w: Math.max(10, right - left + 1.2), h: Math.max(10, bottom - top + 1.2) };
     let box = { ...home }, themeRequest = 0, pageOffset = 0, nextOffset = null;
     const pageSize = 30;
-    const shorten = (name, length = 20) => name.length > length ? name.slice(0, length - 1) + "…" : name;
     const projectedDots = (geometry, x, y, r, color, className = "cluster-image-point") => {
       const points = (geometry?.map_points || []).filter(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
       const sourceRadius = Number.isFinite(geometry?.radius) && geometry.radius > 0 ? geometry.radius : 1;
@@ -1134,13 +1142,13 @@ views.clusters = async (el) => {
         const representative = !filter.year && theme.children.find(child => child.representative)?.representative;
         return `<g class="cluster-theme" data-theme-group="${esc(theme.id)}">
           <g data-theme="${esc(theme.id)}" role="button" tabindex="0" aria-expanded="false"
-            aria-label="${esc(theme.name)}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
-            <title>${esc(theme.name)} · ${theme.cluster_count} Untercluster · ${theme.count} Bilder</title>
+            aria-label="${esc(clusterReadableName(theme.name))}, ${theme.cluster_count} Untercluster, ${theme.count} Bilder">
+            <title>${esc(clusterReadableName(theme.name))} · ${theme.cluster_count} Untercluster · ${theme.count} Bilder</title>
             <circle class="cluster-theme-background" cx="${x}" cy="${y}" r="${r}" fill="${color}" fill-opacity=".16" stroke="${color}" stroke-width="${r * .02}"/>
             ${theme.preview ? projectedDots(theme.preview, x, y - r * .12, r * .7, color, "cluster-theme-point") : ""}
             ${!theme.preview && representative ? `<image class="cluster-theme-cover" data-src="/api/images/${encodeURIComponent(representative)}/thumbnail"
               x="${x - r * .36}" y="${y - r * .45}" width="${r * .72}" height="${r * .72}" preserveAspectRatio="xMidYMid slice" clip-path="url(#theme-cover-${index})"/>` : ""}
-            <text class="cluster-theme-label" x="${x}" y="${y + r * .45}" style="font-size:${Math.max(.36, r * .104)}px">${esc(shorten(theme.name, Math.max(8, Math.floor(r * 4))))}</text>
+            <text class="cluster-theme-label" x="${x}" y="${y + r * .45}" style="font-size:${Math.max(.36, r * .104)}px">${esc(clusterReadableName(theme.name, true, Math.max(8, Math.floor(r * 4))))}</text>
             <text class="cluster-theme-label" x="${x}" y="${y + r * .68}" style="font-size:${Math.max(.26, r * .07)}px">${r < 3 ? `${theme.count} Bilder` : `${theme.cluster_count} Untercluster · ${theme.count} Bilder`}</text>
           </g><g class="cluster-leaves"></g></g>`;
       }).join("") + (data.outlier_count ? `<g aria-label="${data.outlier_count} Ausreißer">
@@ -1197,7 +1205,7 @@ views.clusters = async (el) => {
         y: (clientY - rect.top - (rect.height - reference.h * scale) / 2) / scale, scale };
     };
     const updatePageControls = (status = "") => {
-      $("#cluster-level").textContent = selectedMeta ? `${selectedMeta.name} · ${status}` : "Alle Themen";
+      $("#cluster-level").textContent = selectedMeta ? `${clusterReadableName(selectedMeta.name)} · ${status}` : "Alle Themen";
       const prev = $("#cluster-page-prev"), next = $("#cluster-page-next");
       prev.hidden = !selectedMeta || pageOffset === 0;
       next.hidden = !selectedMeta || nextOffset === null;
@@ -1295,11 +1303,11 @@ views.clusters = async (el) => {
           const countSize = Math.max(r * .23, item.r * .04);
           return `<g class="cluster-leaf" tabindex="0" role="button" data-cluster="${esc(child.id)}"
             style="--leaf-origin-x:${x}px;--leaf-origin-y:${y}px;--leaf-shift-x:${item.x - x}px;--leaf-shift-y:${item.y - y}px"
-            aria-label="${esc(child.name)}, ${child.count} Bilder"><title>${esc(child.name)} · ${child.count} Bilder</title>
+            aria-label="${esc(clusterReadableName(child.name))}, ${child.count} Bilder"><title>${esc(clusterReadableName(child.name))} · ${child.count} Bilder</title>
             <circle cx="${x}" cy="${y}" r="${r}" fill="${color}" fill-opacity=".20" stroke="${color}" stroke-width="${r * .05}"/>
             ${dots}
             ${image ? `<image href="/api/images/${encodeURIComponent(image)}/thumbnail" x="${x - r * .25}" y="${y - r * .62}" width="${r * .5}" height="${r * .5}" preserveAspectRatio="xMidYMid slice"/>` : ""}
-            <text class="cluster-svg-label" x="${x}" y="${small ? y + r + nameSize * 1.15 : y + r * .48}" style="font-size:${nameSize}px">${esc(shorten(child.name, 12))}</text>
+            <text class="cluster-svg-label" x="${x}" y="${small ? y + r + nameSize * 1.15 : y + r * .48}" style="font-size:${nameSize}px">${esc(clusterReadableName(child.name, true, 12))}</text>
             <text class="cluster-svg-label" x="${x}" y="${small ? y + r + nameSize * 1.15 + countSize * 1.15 : y + r * .78}" style="font-size:${countSize}px">${child.count} Bilder</text></g>`;
         }).join("");
         group.classList.add("expanded");
@@ -1382,8 +1390,8 @@ views.clusters = async (el) => {
       const selectedCluster = data.metaclusters.flatMap(theme => theme.children)
         .find(cluster => cluster.id === selected);
       detail.innerHTML = `<div class="row"><button class="secondary" id="cluster-back-themes">Alle Themen</button>
-        ${selectedMeta ? `<span class="muted" aria-current="location">${esc(selectedMeta.name)}</span>` : ""}
-        <h2 class="grow" id="cluster-detail-title" tabindex="-1">${esc(selectedCluster?.name || "Cluster")} · ${memberTotal} Bilder</h2>
+        ${selectedMeta ? `<span class="muted" aria-current="location">${esc(clusterReadableName(selectedMeta.name))}</span>` : ""}
+        <h2 class="grow" id="cluster-detail-title" tabindex="-1">${esc(clusterReadableName(selectedCluster?.name))} · ${memberTotal} Bilder</h2>
         <button class="secondary" id="cluster-close">Zurück zu Unterclustern</button></div>
         <div class="grid" id="cluster-grid">${memberItems.map((item, i) => `<div class="tile" tabindex="0" data-member="${i}">
           <div class="thumb"><img loading="lazy" decoding="async" alt="" src="/api/images/${item.id}/thumbnail"></div>

@@ -404,8 +404,11 @@ def test_api_real_density_layout_groups_related_leaves_at_parent_level(
     from visual_atlas.semantic_labels import label_clusters as real_labeler
     monkeypatch.setattr("visual_atlas.api.label_clusters", real_labeler)
     def unavailable_factory():
-        raise RuntimeError("local encoder missing")
+        raise AssertionError("Opening the map must not invoke the sync model loader")
     monkeypatch.setattr(ctx.s.sync, "embedder_factory", unavailable_factory)
+    def unavailable_offline(self):
+        raise RuntimeError("local encoder missing")
+    monkeypatch.setattr("visual_atlas.embeddings.openclip.OpenClipEmbedder.load_offline", unavailable_offline)
     renewed = ctx.s.repo.get_latest_cluster_layout(model_id)
     stale = json.loads(renewed["clusters_json"])
     for group in stale:
