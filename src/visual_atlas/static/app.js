@@ -798,6 +798,10 @@ views.dashboard = async (el) => {
     el.onclick = e => {
       const preview = e.target.closest("[data-preview]");
       if (preview) openLightbox(previewItems, Number(preview.dataset.preview), null, preview);
+      // Dashboard links explicitly mean all photos, not the last person's gallery.
+      if (e.target.closest('a[href="#images"]')) {
+        imagePersonFilter.personIds = []; imagePersonFilter.personMode = "and";
+      }
     };
     if (sessionInfo.admin) {
       $("#sync").onclick = guard(() => startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw()));
@@ -1107,7 +1111,7 @@ views.images = async (el, searchView = false) => {
   $("#search-mode", el).onchange = e => { F.mode = e.target.value; if (searchView) { F.directName = ""; F.people = Object.create(null); } reset(); };
   if (!searchView) bindPersonFilter(el, F, "image", () => {
     imagePersonFilter.personIds = [...F.personIds]; imagePersonFilter.personMode = F.personMode;
-    reset();
+    updatePrimaryNavigation("images"); reset();
   });
   $("#sort").onchange = e => {
     F.sort = e.target.value;
@@ -2157,6 +2161,16 @@ Daten übertragen. Der Anbieter sieht die Download-Anfrage. Gesichtserkennung wi
 let state = null;
 let sessionInfo = { local: true, admin: true, lan_enabled: false };
 let routeGeneration = 0;
+function primaryNavigationView(name) {
+  // The standalone gallery remains available by deep link and for confirmed
+  // person photos, despite no longer having a separate navigation tab.
+  if (name === "images") return canManageFaces() && imagePersonFilter.personIds.length ? "persons" : "dashboard";
+  return name;
+}
+function updatePrimaryNavigation(name) {
+  const active = primaryNavigationView(name);
+  document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("active", a.dataset.view === active));
+}
 async function route() {
   const generation = ++routeGeneration;
   stopFaceDownloadPolling();
@@ -2173,11 +2187,15 @@ async function route() {
   document.querySelectorAll("[data-admin-only]").forEach(a => { a.hidden = !sessionInfo.admin; });
   document.querySelectorAll("[data-local-admin-only]").forEach(a => { a.hidden = !canManageFaces(); });
   $("#logout").hidden = !sessionInfo.lan_enabled || sessionInfo.local;
-  document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("active", a.dataset.view === name));
+  updatePrimaryNavigation(name);
   $("#nav").classList.remove("expanded"); $("#nav-toggle").setAttribute("aria-expanded", "false");
   $("#nav-toggle").setAttribute("aria-label", "Navigation öffnen");
   el.onclick = null;
-  try { await views[name](el); } catch (e) {
+  try {
+    await views[name](el);
+    // The gallery may clear a stale person filter when face opt-in is off.
+    if (generation === routeGeneration && name === "images") updatePrimaryNavigation(name);
+  } catch (e) {
     if (generation === routeGeneration) el.innerHTML = `<div class="panel err">${esc(e.message)}</div>`;
   }
 }
