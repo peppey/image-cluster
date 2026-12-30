@@ -69,6 +69,23 @@ vm.runInThisContext(source);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """)
 
+    def test_person_stack_markup_and_review_are_distinct(self):
+        self.run_js(r"""
+const named = namedStackHtml({person_id:"p",name:"<script>",image_count:2,image_ids:[1,2]});
+assert(named.includes("2 bestätigte Fotos")); assert(named.includes("&lt;script&gt;"));
+assert(named.includes('data-person-action="images"'));
+const item = {face:{id:"x",box:[0,0,10,10]},image:{id:5,width:20,height:20}};
+const group = {kind:"tentative",faces:[item,item]};
+const tentative = unnamedStackHtml(group,0);
+assert(tentative.includes("Möglicherweise dieselbe Person"));
+assert(tentative.includes("unsicherer Vorschlag"));
+assert(!tentative.includes("bestätigte Fotos"));
+const detail = unnamedStackReviewHtml(group,0);
+assert(detail.includes("einzeln")); assert(detail.includes("kein Identitätsnachweis"));
+assert(detail.includes("prüfen und zuordnen"));
+assert(unnamedStackHtml({kind:"unknown",faces:[item]},1).includes("Unbekannt gelassen"));
+""")
+
     def test_person_names_and_ids_are_escaped(self):
         self.run_js(r"""
 const malicious = {id: '"><img src=x onerror=alert(1)>', name: '<script>"&\'</script>'};

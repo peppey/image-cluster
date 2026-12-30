@@ -1301,6 +1301,67 @@ class FaceStore:
         return {"items": items, "references": references, "confirmed": confirmed, "examined": min(len(rows), limit),
                 "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
 
+    def named_stacks(self, *, offset: int = 0, limit: int = 30) -> dict:
+        """Photo stacks contain only current, explicitly confirmed assignments."""
+        self._check_model()
+        if offset < 0 or not 1 <= limit <= 30:
+            raise ValueError("Ungültiger Seitenbereich")
+        c = self.repo.db.conn()
+        people = c.execute("SELECT id, name FROM face_people ORDER BY name, id LIMIT ? OFFSET ?",
+                           (limit + 1, offset)).fetchall()
+        items = []
+        for p in people[:limit]:
+            clause = """FROM face_detections d JOIN face_scans s ON s.image_id=d.image_id
+                JOIN images i ON i.id=s.image_id WHERE d.person_id=? AND d.state='assigned'
+                AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?"""
+            args = (p["id"], self.model_hash)
+            count = c.execute("SELECT COUNT(DISTINCT d.image_id) " + clause, args).fetchone()[0]
+            sample = c.execute("SELECT DISTINCT d.image_id " + clause + " ORDER BY d.image_id LIMIT 3", args)
+            items.append({"person_id": p["id"], "name": p["name"], "image_count": count,
+                          "image_ids": [r["image_id"] for r in sample]})
+        return {"items": items, "next_offset": offset + limit if len(people) > limit else None}
+
+    def unnamed_stacks(self, *, after: str = "", limit: int = 100) -> dict:
+        """Tentative complete-link groups within a bounded local window, never assignments.
+
+        Only sufficiently clear, unreviewed faces from different photos may
+        join a group. Explicitly unknown and lower-quality faces remain single
+        review items. Grouping is not calibrated and may split across pages.
+        """
+        self._check_model()
+        if len(after) > 64 or not 1 <= limit <= 100:
+            raise ValueError("Ungültiger Seitenbereich")
+        c = self.repo.db.conn()
+        rows = c.execute("""SELECT d.*, i.width, i.height FROM face_detections d
+            JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
+            WHERE d.id>? AND d.state IN ('unreviewed', 'unknown')
+            AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
+            ORDER BY d.id LIMIT ?""", (after, self.model_hash, limit + 1)).fetchall()
+        groups: list[list[tuple[sqlite3.Row, np.ndarray | None]]] = []
+        for row in rows[:limit]:
+            vector = None
+            if row["state"] == "unreviewed" and row["quality"] >= 0.8:
+                v = np.frombuffer(row["vector"], dtype="<f4")
+                if v.size == row["dim"] and np.isfinite(v).all():
+                    vector = v
+            group = next((g for g in groups if vector is not None and
+                          all(ref is not None and ref.size == vector.size
+                              and r["image_id"] != row["image_id"]
+                              and float(np.dot(vector, ref)) >= 0.85 for r, ref in g)), None)
+            if group is None:
+                groups.append([(row, vector)])
+            else:
+                group.append((row, vector))
+        items = []
+        for members in groups:
+            # Never include vectors or paths in the response; group IDs are
+            # not persistent identity labels and do not write to the index.
+            items.append({"kind": "unknown" if members[0][0]["state"] == "unknown" else "tentative",
+                          "faces": [{"face": _face(r), "image": {"id": r["image_id"],
+                                     "width": r["width"], "height": r["height"]}} for r, _ in members]})
+        return {"items": items, "examined": min(len(rows), limit),
+                "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
+
     def decide_suggestion(self, face_id: str, person_id: str, *, accept: bool) -> None:
         """Explicit decision on a still-current suggestion; never overwrite another assignment."""
         with self.repo.db.tx() as c:

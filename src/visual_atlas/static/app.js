@@ -224,6 +224,29 @@ const views = {};
 
 let lastSuggestionPerson = "";
 let refreshPersonSuggestions = null;
+let refreshPersonStacks = null;
+function namedStackHtml(item) {
+  const photos = item.image_ids.map(id => `<img alt="" loading="lazy" src="/api/images/${encodeURIComponent(id)}/thumbnail">`).join("");
+  return `<section class="stack-card" data-person="${esc(item.person_id)}"><button class="stack-button" data-person-action="images">
+    <span class="photo-stack">${photos || '<span class="stack-placeholder">Noch keine Fotos</span>'}</span>
+    <strong>${esc(item.name)}</strong><span class="small muted">${esc(item.image_count)} bestätigte Fotos</span></button></section>`;
+}
+function unnamedStackHtml(group, index) {
+  const unknown = group.kind === "unknown";
+  const sample = group.faces.slice(0, 3).map(item => faceCrop(item.face, item.image) ||
+    `<img alt="" loading="lazy" src="/api/images/${encodeURIComponent(item.image.id)}/thumbnail">`).join("");
+  return `<section class="stack-card"><button class="stack-button" data-stack-index="${index}" aria-expanded="false">
+    <span class="photo-stack">${sample}</span>
+    <strong>${unknown ? "Unbekannt gelassen" : group.faces.length > 1 ? "Möglicherweise dieselbe Person" : "Noch nicht zugeordnet"}</strong>
+    <span class="small muted">${esc(group.faces.length)} ${group.faces.length === 1 ? "Gesicht" : "Gesichter"} · ${unknown ? "manuell prüfen" : "unsicherer Vorschlag"}</span></button>
+    <div class="stack-review" hidden></div></section>`;
+}
+function unnamedStackReviewHtml(group, index) {
+  return `<p class="small muted">Bitte jedes Gesicht selbst prüfen und einzeln einer Person zuordnen. Der Stapel ist kein Identitätsnachweis.</p>
+    <div class="stack-review-grid">${group.faces.map((item, n) => `<button class="secondary stack-review-button" data-review-stack="${index}" data-review-face="${n}">
+      ${faceCrop(item.face, item.image) || `<img alt="" loading="lazy" src="/api/images/${encodeURIComponent(item.image.id)}/thumbnail">`}
+      <span>Bild ${esc(item.image.id)} prüfen und zuordnen</span></button>`).join("")}</div>`;
+}
 function personSuggestionPageHtml(page) {
   const items = page.items || [];
   if (!page.references) return `<p class="muted">Zuerst ein ausreichend gut erkanntes Gesicht dieser Person selbst zuordnen.</p>`;
@@ -254,15 +277,23 @@ async function scanPersonSuggestionPages({cursor, active, load, onPage, target =
 views.persons = async (el) => {
   if (!canManageFaces()) { el.textContent = "Personenverwaltung ist nur lokal auf dem Host verfügbar."; return; }
   refreshPersonSuggestions = null;
+  refreshPersonStacks = null;
   const context = await faceContext();
-  el.innerHTML = `<h1>Personen und Gesichtskorrektur</h1>${faceNotice}`;
+  el.innerHTML = `<h1>Personen</h1>${faceNotice}`;
   if (!context.available || !context.enabled) {
     el.insertAdjacentHTML("beforeend", `<div class="panel"><p>${esc(context.error || "Gesichtserkennung ist ausgeschaltet.")}</p>
       <a href="#settings">Lokale Gesichtseinstellungen öffnen</a></div>`);
     return;
   }
   const people = context.people;
-  el.insertAdjacentHTML("beforeend", `<div class="panel"><form id="person-add" class="row">
+  el.insertAdjacentHTML("beforeend", `<section id="person-stack-overview" class="panel">
+    <h2>Benannte Personen</h2><p class="small muted">Nur Fotos mit bestätigten Zuordnungen.</p>
+    <div class="person-stack-grid" id="named-stacks"></div><p id="named-stack-status" class="small muted" role="status">Personen werden geladen …</p>
+    <button class="secondary" id="named-stack-more" hidden>Weitere Personen</button>
+    <h2>Noch nicht zugeordnete Gesichter</h2><p class="small muted">Ähnlich aussehende Gesichter werden innerhalb eines Abschnitts unverbindlich gruppiert. Es können dieselbe oder unterschiedliche Personen sein; Vorschläge sind keine Zuordnungen.</p>
+    <div class="person-stack-grid" id="unnamed-stacks"></div><p id="unnamed-stack-status" class="small muted" role="status">Gesichter werden geladen …</p>
+    <button class="secondary" id="unnamed-stack-more" hidden>Weitere Gesichter prüfen</button></section>
+    <details class="panel" id="person-management"><summary>Personen verwalten</summary><div class="panel"><form id="person-add" class="row">
     <label class="grow">Neue Person <input id="person-name" type="text" required maxlength="200" autocomplete="off"></label>
     <button>Person anlegen</button></form></div>
     <div class="person-cards">${people.map(p => `<section class="person-card" data-person="${esc(p.id)}">
@@ -273,7 +304,7 @@ views.persons = async (el) => {
         <option value="">Zielperson wählen</option>${personOptions(people.filter(other => other.id !== p.id))}</select></label>
         <button class="secondary" data-person-action="merge" ${people.length < 2 ? "disabled" : ""}>Zusammenführen</button>
         <button class="danger" data-person-action="delete">Person löschen</button></div></section>`).join("") ||
-      `<div class="panel muted">Noch keine Personen. Namen erst nach eigener Prüfung zuordnen.</div>`}</div>
+      `<div class="panel muted">Noch keine Personen. Namen erst nach eigener Prüfung zuordnen.</div>`}</div></details>
     ${people.length ? `<section class="panel" id="person-suggestions"><h2>Weitere mögliche Gesichter</h2>
       <p class="small muted">Nur bestätigte Beispiele werden als Referenz verwendet. Prüfe jeden Vorschlag selbst. Abgelehnte Vorschläge dieser Person werden nicht erneut gezeigt. Falsche Zuordnungen kannst du unter „Bilder anzeigen“ im jeweiligen Bild korrigieren.</p>
       <div class="row"><label class="grow">Person <select id="suggestion-person">${personOptions(people, lastSuggestionPerson || people[0].id)}</select></label>
@@ -281,10 +312,10 @@ views.persons = async (el) => {
         <button class="secondary" id="suggestion-stop" hidden>Suche stoppen</button></div>
       <div id="suggestion-items" class="person-cards"></div><p id="suggestion-status" class="small muted" role="status"></p>
       <button class="secondary" id="suggestion-more" hidden>Weitere Bilder prüfen</button></section>` : ""}
-    <h2>Indexierte Bilder zur Prüfung</h2><p class="small muted">Nach Aktivierung werden Gesichter bei der nächsten
+    <details class="panel" id="face-image-details"><summary>Alle indexierten Bilder zur Prüfung</summary><p class="small muted">Nach Aktivierung werden Gesichter bei der nächsten
       <a href="#dashboard">Synchronisation</a> lokal indexiert. Jedes Bild kann mehrere Gesichter enthalten.</p>
     <div class="grid" id="face-image-grid"></div><div class="row"><span id="face-image-count" class="muted"></span>
-      <button class="secondary" id="face-image-more">Weitere Bilder laden</button></div>`);
+      <button class="secondary" id="face-image-more">Weitere Bilder laden</button></div></details>`);
   $("#person-add").onsubmit = guard(async e => {
     e.preventDefault();
     const name = $("#person-name").value.trim();
@@ -297,12 +328,12 @@ views.persons = async (el) => {
     if (!button || button.disabled) return;
     const card = button.closest("[data-person]"), id = card.dataset.person;
     const person = people.find(p => String(p.id) === id);
-    if (!person) return;
     const action = button.dataset.personAction;
     if (action === "images") {
       imagePersonFilter.personIds = [id]; imagePersonFilter.personMode = "and";
       location.hash = "#images"; return;
     }
+    if (!person) return;
     if (action === "rename") {
       const name = $(".person-name", card).value.trim();
       if (!name) return toast("Bitte einen Namen eingeben.", true);
@@ -319,6 +350,65 @@ views.persons = async (el) => {
     } else return;
     toast("Personenverwaltung aktualisiert."); await views.persons(el);
   });
+  const overview = $("#person-stack-overview", el);
+  const namedGrid = $("#named-stacks", overview), unnamedGrid = $("#unnamed-stacks", overview);
+  const namedStatus = $("#named-stack-status", overview), unnamedStatus = $("#unnamed-stack-status", overview);
+  const namedMore = $("#named-stack-more", overview), unnamedMore = $("#unnamed-stack-more", overview);
+  let namedOffset = 0, unnamedAfter = "", unnamedGroups = [], generation = 0;
+  let namedBusy = false, unnamedBusy = false;
+  async function loadNamed() {
+    if (namedBusy) return;
+    const token = generation; namedBusy = true; namedMore.disabled = true;
+    try {
+      const page = await api(`/people/stacks?offset=${namedOffset}&limit=30`);
+      if (token !== generation || !overview.isConnected) return;
+      namedGrid.insertAdjacentHTML("beforeend", page.items.map(namedStackHtml).join(""));
+      namedStatus.textContent = !namedOffset && !page.items.length ? "Noch keine benannten Personen." : "";
+      namedOffset += page.items.length; namedMore.hidden = page.next_offset == null;
+    } catch { if (token === generation) namedStatus.textContent = "Benannte Personen konnten nicht geladen werden."; }
+    finally { if (token === generation) { namedBusy = false; namedMore.disabled = false; } }
+  }
+  async function loadUnnamed() {
+    if (unnamedBusy) return;
+    const token = generation; unnamedBusy = true; unnamedMore.disabled = true;
+    unnamedStatus.textContent = "Gesichter werden lokal geprüft …";
+    try {
+      const page = await api(`/faces/unnamed-stacks?after=${encodeURIComponent(unnamedAfter)}&limit=100`);
+      if (token !== generation || !overview.isConnected) return;
+      const offset = unnamedGroups.length; unnamedGroups.push(...page.items);
+      unnamedGrid.insertAdjacentHTML("beforeend", page.items.map((g, i) => unnamedStackHtml(g, offset + i)).join(""));
+      unnamedAfter = page.next_after || ""; unnamedMore.hidden = !unnamedAfter;
+      unnamedStatus.textContent = unnamedGroups.length ? (unnamedAfter ? "Weitere Abschnitte verfügbar." : "Alle aktuell verfügbaren, nicht zugeordneten Gesichter angezeigt.") : "Keine nicht zugeordneten Gesichter. Falls noch kein Gesichtsindex vorhanden ist, bitte Fotos aktualisieren.";
+    } catch { if (token === generation) unnamedStatus.textContent = "Gesichter konnten nicht geladen werden."; }
+    finally { if (token === generation) { unnamedBusy = false; unnamedMore.disabled = false; } }
+  }
+  namedMore.onclick = loadNamed; unnamedMore.onclick = loadUnnamed;
+  unnamedGrid.onclick = guard(async e => {
+    const review = e.target.closest("[data-review-stack]");
+    if (review) {
+      const item = unnamedGroups[Number(review.dataset.reviewStack)]?.faces[Number(review.dataset.reviewFace)];
+      if (!item) return;
+      const image = await api(`/images/${encodeURIComponent(item.image.id)}`);
+      if (!overview.isConnected) return;
+      openLightbox([image], 0, null, review); await inspectFaces(image); return;
+    }
+    const button = e.target.closest("[data-stack-index]");
+    if (!button) return;
+    const index = Number(button.dataset.stackIndex), group = unnamedGroups[index];
+    const panel = $(".stack-review", button.closest(".stack-card"));
+    if (!group || !panel) return;
+    panel.hidden = !panel.hidden; button.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) panel.innerHTML = unnamedStackReviewHtml(group, index);
+  });
+  refreshPersonStacks = (newPerson = "") => {
+    if (!overview.isConnected) return;
+    if (newPerson && !people.some(p => p.id === newPerson)) { void views.persons(el); return; }
+    generation++; namedBusy = unnamedBusy = false; namedOffset = 0; unnamedAfter = ""; unnamedGroups = [];
+    namedGrid.innerHTML = unnamedGrid.innerHTML = "";
+    namedMore.hidden = unnamedMore.hidden = true;
+    void loadNamed(); void loadUnnamed();
+  };
+  void loadNamed(); void loadUnnamed();
   if (people.length) {
     const suggestions = $("#person-suggestions", el), select = $("#suggestion-person", suggestions);
     const results = $("#suggestion-items", suggestions), status = $("#suggestion-status", suggestions);
@@ -380,6 +470,7 @@ views.persons = async (el) => {
         await api(`/faces/${encodeURIComponent(card.dataset.suggestionFace)}/suggestion/decision`, {
           method: "POST", body: { person_id: person, accept } });
         toast(accept ? "Zuordnung bestätigt." : "Vorschlag abgelehnt.");
+        if (accept) refreshPersonStacks?.();
         if (suggestions.isConnected && select.value === person) await search(true);
       } finally { card.querySelectorAll("button").forEach(b => b.disabled = false); }
     });
@@ -412,7 +503,10 @@ views.persons = async (el) => {
     openLightbox([image], 0, null, button);
     await inspectFaces(image);
   });
-  await load();
+  let allLoaded = false;
+  $("#face-image-details").ontoggle = async e => {
+    if (e.target.open && !allLoaded) { allLoaded = true; await load(); }
+  };
 };
 
 views.setup = async (el) => {
@@ -1174,6 +1268,7 @@ async function inspectFaces(image) {
           lastSuggestionPerson = person_id;
           await refreshPersonSuggestions?.(person_id);
         }
+        if (action !== "reject") refreshPersonStacks?.(action === "create" ? person_id : "");
         toast(action === "unknown" ? "Gesicht bleibt unbekannt." : action === "reject" ? "Vorschlag abgelehnt." : "Zuordnung bestätigt.");
         if (request === faceInspectionRequest) await inspectFaces(image);
       } finally { button.disabled = false; }
