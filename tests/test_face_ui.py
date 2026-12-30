@@ -82,8 +82,16 @@ assert(tentative.includes("unsicherer Vorschlag"));
 assert(!tentative.includes("bestätigte Fotos"));
 const detail = unnamedStackReviewHtml(group,0);
 assert(detail.includes("einzeln")); assert(detail.includes("kein Identitätsnachweis"));
-assert(detail.includes("prüfen und zuordnen"));
+assert(detail.includes("Namen bestätigen")); assert(detail.includes("Bild ansehen / Zuordnung prüfen"));
+assert(detail.includes('data-name-face="0"'));
+const noCrop = unnamedStackReviewHtml({faces:[{face:{id:"x",box:[0,0,10,10]},image:{id:5}}]},0);
+assert(!noCrop.includes("Namen bestätigen") && noCrop.includes("Bild ansehen"));
 assert(unnamedStackHtml({kind:"unknown",faces:[item]},1).includes("Unbekannt gelassen"));
+const globalFixture = {kind:"tentative",ordinal:7,face_count:125,group_id:"opaque",faces:[item],reviewFaces:[item,item],reviewNext:30};
+const globalCard = unnamedStackHtml(globalFixture,0);
+assert(globalCard.includes("Unbenannt 7") && globalCard.includes("125 Gesichter"));
+assert(unnamedStackReviewHtml(globalFixture,0).includes("Weitere Fotos im Stapel"));
+assert(unnamedStackReviewHtml(globalFixture,0).includes('data-review-face="1"'));
 """)
 
     def test_search_person_selector_single_label(self):

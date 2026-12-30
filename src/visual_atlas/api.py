@@ -906,6 +906,18 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
                 group["faces"] = [{**item, "face": asdict(item["face"])} for item in group["faces"]]
             return page
 
+    @app.get("/api/faces/unnamed-stacks/{group_id}/members")
+    def unnamed_stack_members(group_id: str, offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=50)):
+        with face_access() as store:
+            page = store.unnamed_stack_members(group_id, offset=offset, limit=limit)
+            page["items"] = [{**item, "face": asdict(item["face"])} for item in page["items"]]
+            return page
+
+    @app.post("/api/faces/{face_id}/name")
+    def name_unnamed_face(face_id: str, body: PersonBody):
+        with face_access() as store:
+            return {"person_id": store.name_unnamed_face(face_id, body.name)}
+
     @app.get("/api/people/{person_id}/suggestions")
     def person_suggestions(person_id: str, after: str = Query("", max_length=64),
                            limit: int = Query(50, ge=1, le=50)):

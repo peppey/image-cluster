@@ -230,3 +230,7 @@ details > summary { cursor:pointer; font-weight:600; }
   .search-result-columns:has(#possible-results:not([hidden])) { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:18px; align-items:start; }
 }
 #possible-grid .tile { text-align:left; color:inherit; padding:0; }
+
+.stack-review-face { border-top:1px solid var(--panel); padding:8px 0; display:grid; gap:7px; }
+.face-name-form { display:grid; gap:6px; }
+.face-name-form input { width:100%; min-width:0; box-sizing:border-box; }

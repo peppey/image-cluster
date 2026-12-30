@@ -49,7 +49,8 @@ def test_unnamed_groups_only_tentative_and_protect_unknown(setup):
     cursor = ""; seen = set()
     while True:
         page = store.unnamed_stacks(after=cursor,limit=2)
-        assert page["examined"] <= 2
+        assert page["examined"] == 6
+        assert len(page["items"]) <= 2
         for g in page["items"]:
             for item in g["faces"]:
                 assert item["face"].id not in seen; seen.add(item["face"].id)
@@ -69,14 +70,27 @@ def test_local_api_stacks_do_not_expose_vectors_or_paths(face_client, ctx, photo
     unnamed = face_client.get("/api/faces/unnamed-stacks")
     assert named.json()["items"][0]["image_count"] == 1
     assert len(unnamed.json()["items"][0]["faces"]) == 2
-    for response in (named,unnamed):
+    group = unnamed.json()["items"][0]
+    assert group["face_count"] == 2 and group["ordinal"] == 1
+    members = face_client.get(f"/api/faces/unnamed-stacks/{group['group_id']}/members?limit=1")
+    assert members.status_code == 200 and members.headers["cache-control"] == "no-store"
+    assert len(members.json()["items"]) == 1 and members.json()["next_offset"] == 1
+    for response in (named,unnamed,members):
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert "vector" not in response.text and str(photos) not in response.text
     assert face_client.get("/api/faces/unnamed-stacks?limit=101").status_code == 422
     ctx.config.lan_password_hash = hash_password("correct horse battery")
     remote = TestClient(create_app(ctx,lan_enabled=True,allowed_hosts=["atlas.test"]),base_url="https://atlas.test")
     assert remote.post("/api/login",json={"password":"correct horse battery"},headers={"origin":"https://atlas.test"}).status_code == 200
-    for route in ("/api/people/stacks","/api/faces/unnamed-stacks"):
+    for route in ("/api/people/stacks","/api/faces/unnamed-stacks",f"/api/faces/unnamed-stacks/{group['group_id']}/members"):
         assert remote.get(route).status_code == 403
+    candidate = group["faces"][0]["face"]["id"]
+    direct = f"/api/faces/{candidate}/name"
+    assert remote.post(direct,json={"name":"Synthetic"},headers={"origin":"https://atlas.test"}).status_code == 403
+    assert face_client.post(direct,json={"name":"Synthetic"}).json()["person_id"] == p
+    assert face_client.post(direct,json={"name":"No orphan"}).status_code == 409
+    assert len(face_client.get("/api/people").json()["people"]) == 1
+    assert face_client.get("/api/people/stacks").json()["items"][0]["image_count"] == 2
     face_client.put("/api/faces/settings",json={"enabled":False})
     assert face_client.get("/api/faces/unnamed-stacks").status_code == 409
+    assert face_client.post(direct,json={"name":"No orphan"}).status_code == 409
