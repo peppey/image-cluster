@@ -109,11 +109,14 @@ Fallback behandelt.
 Über den Leaf-Clustern erzeugt die Fotoatlas-Übersicht eine abgeleitete, nicht persistierte Themenebene.
 Nur aktuelle automatische Labels, die nach Unicode-NFKC, `casefold` und Whitespace-Normalisierung exakt
 einem bekannten Kandidaten oder einem dokumentierten kombinierten Namen entsprechen, liefern Label-Evidenz.
-Fallbacks wie „Cluster 1“, „Verschiedene Motive“, unbekannte Labels und nicht verfügbare Labels bleiben
-Einzelthemen. Gleiche Labels benötigen mindestens 0,84 Kosinusähnlichkeit der normalisierten Mittelwerte
-der Kernbild-Embeddings; andere Labels derselben gepflegten Kandidatenfamilie benötigen mindestens 0,90.
-Die zwei expliziten Paare aus `semantic_labels.py` benötigen mindestens 0,88. Familien-Tags allein reichen
-nicht aus. Eine Gruppe wird nur gebildet, wenn jedes neue Blatt die jeweilige Schwelle zu allen vorhandenen
+Damit Eltern tatsächlich breitere Themen als die Blattgruppen (DBSCAN-Schwelle 0,72) repräsentieren,
+benötigen gleiche Labels mindestens 0,62 Kosinusähnlichkeit der normalisierten Mittelwerte
+der Kernbild-Embeddings; andere Labels derselben gepflegten Kandidatenfamilie benötigen mindestens 0,68.
+Die zwei expliziten Paare aus `semantic_labels.py` benötigen mindestens 0,65. Familien-Tags allein reichen
+nicht aus; aktuelle Labels unterschiedlicher Familien dürfen nicht zusammengeführt werden.
+Bei fehlenden, unbekannten, generischen oder veralteten Labels ist ein vorsichtiger rein semantischer
+Fallback ab 0,70 möglich; Gruppen mit solchen Blättern heißen neutral „Ähnliche Motive“.
+Ungültige Kernzentren bleiben Einzelthemen. Eine Gruppe wird nur gebildet, wenn jedes neue Blatt die jeweilige Schwelle zu allen vorhandenen
 Blättern erfüllt (Complete Linkage); dadurch werden Ähnlichkeitsketten nicht transitiv zusammengeführt.
 Die Zuordnung, Ordnung und Themen-ID sind deterministisch. Unterfilter ändern nur angezeigte Kinder und
 Bildzahlen, nicht die zugrunde liegende Gruppierung. Leaf-IDs, Leaf-Mitgliedschaften, Ausreißer und

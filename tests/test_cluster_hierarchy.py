@@ -3,6 +3,7 @@ import math
 import numpy as np
 
 from visual_atlas.cluster_hierarchy import build_cluster_hierarchy, theme_layout
+from visual_atlas.clustering import layout_embeddings
 from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
 
 
@@ -50,11 +51,11 @@ def test_semantic_family_requires_its_documented_similarity_gate():
     leaves = [cluster("1", "Essen"), cluster("2", "Kuchen und Backen")]
     rejected = build_cluster_hierarchy(leaves, {
         "1": np.array([1.0, 0.0]),
-        "2": np.array([0.87, np.sqrt(1 - 0.87 ** 2)]),
+        "2": np.array([0.64, np.sqrt(1 - 0.64 ** 2)]),
     })
     accepted = build_cluster_hierarchy(leaves, {
         "1": np.array([1.0, 0.0]),
-        "2": np.array([0.89, np.sqrt(1 - 0.89 ** 2)]),
+        "2": np.array([0.66, np.sqrt(1 - 0.66 ** 2)]),
     })
 
     assert all(theme["cluster_count"] == 1 for theme in rejected)
@@ -74,7 +75,7 @@ def test_complete_linkage_prevents_transitive_theme_chains():
     assert sorted(theme["cluster_count"] for theme in themes) == [1, 2]
 
 
-def test_fallback_unavailable_singleton_and_invalid_centroids_remain_usable():
+def test_fallback_unavailable_labels_use_neutral_names_and_invalid_centroid_stays_singleton():
     leaves = [
         cluster("1", "Cluster 1"),
         cluster("2", "Verschiedene Motive"),
@@ -92,8 +93,11 @@ def test_fallback_unavailable_singleton_and_invalid_centroids_remain_usable():
 
     themes = build_cluster_hierarchy(leaves, centroids)
 
-    assert len(themes) == 5
-    assert all(theme["cluster_count"] == 1 for theme in themes)
+    assert len(themes) == 2
+    fallback = next(theme for theme in themes if theme["name"] == "Ähnliche Motive")
+    assert fallback["cluster_count"] == 4
+    invalid = next(theme for theme in themes if theme["name"] == "Essen")
+    assert invalid["cluster_count"] == 1
     assert {child["id"] for theme in themes for child in theme["children"]} == {
         "1", "2", "3", "4", "5",
     }
@@ -138,3 +142,49 @@ def test_theme_layout_is_deterministic_and_nonoverlapping_with_coincident_center
     assert all(math.dist(a, b) >= 11 - 1e-10 for i, a in enumerate(points)
                for b in points[i + 1:])
     assert len({round(y, 3) for _, y in points}) > 50
+
+
+def test_actual_density_leaves_form_broader_parent_themes():
+    # Four coherent, distinct leaf groups; each neighboring pair is below the
+    # 0.72 density cut. The first pair has compatible current labels and the
+    # second has strong embedding evidence but no usable labels.
+    prototypes = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.66, np.sqrt(1 - 0.66 ** 2), 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.705, np.sqrt(1 - 0.705 ** 2)],
+    ], dtype=np.float32)
+    matrix = np.repeat(prototypes, 5, axis=0)
+    ids = np.arange(1, len(matrix) + 1)
+    leaves = layout_embeddings(ids, matrix, assignment_mode="dbscan")["clusters"]
+    assert len(leaves) == 4
+    centroids = {}
+    original_members = {leaf["id"]: list(leaf["member_ids"]) for leaf in leaves}
+    for i, leaf in enumerate(leaves):
+        leaf.update(name=("Wandern", "Natur und Landschaften", "Cluster 3", "Cluster 4")[i],
+                    label_status="automatic" if i < 2 else "unavailable",
+                    label_version=LABEL_VERSION_KEY)
+        centroids[leaf["id"]] = matrix[np.array(leaf["member_ids"]) - 1].mean(axis=0)
+    themes = build_cluster_hierarchy(leaves, centroids)
+    assert {theme["name"]: theme["cluster_count"] for theme in themes} == {
+        "Draußen und Natur": 2, "Ähnliche Motive": 2,
+    }
+    assert sum(theme["count"] for theme in themes) == len(ids)
+    assert {leaf["id"]: leaf["member_ids"] for leaf in leaves} == original_members
+
+
+def test_unlabelled_leaf_cannot_bridge_contradictory_reliable_families():
+    leaves = [cluster("1", "Essen"), cluster("2", "Cluster 2"),
+              cluster("3", "Dokumente")]
+    vectors = {leaf["id"]: np.array([1.0, 0.0]) for leaf in leaves}
+    themes = build_cluster_hierarchy(leaves, vectors)
+    assert sorted(theme["cluster_count"] for theme in themes) == [1, 2]
+    assert not any({"1", "3"} <= {child["id"] for child in theme["children"]}
+                   for theme in themes)
+
+
+def test_embedding_only_fallback_rejects_moderate_similarity():
+    leaves = [cluster("1", "Cluster 1"), cluster("2", "Cluster 2")]
+    vectors = {"1": np.array([1.0, 0.0]),
+               "2": np.array([0.68, np.sqrt(1 - 0.68 ** 2)])}
+    assert len(build_cluster_hierarchy(leaves, vectors)) == 2

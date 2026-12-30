@@ -330,6 +330,50 @@ def test_api_metaclusters_keep_leaf_memberships_and_filtered_counts_stable(
     assert filtered_child_page["core_count"] == filtered["core_count"]
 
 
+def test_api_real_density_layout_groups_related_leaves_at_parent_level(
+        client, ctx, photos, monkeypatch):
+    from visual_atlas.semantic_labels import LABEL_VERSION, VOCABULARY_VERSION
+
+    for index in range(6):
+        year = 2020 if index < 3 else 2021
+        make_image(photos / f"theme-{index}.jpg", exif_date=f"{year}:05:05 12:00:00")
+    source_id = ctx.add_source(str(photos))
+    ctx.s.sync.start([source_id])
+    ctx.s.sync.wait(30)
+    ids = [int(row["id"]) for year in (2020, 2021)
+           for row in ctx.s.repo.query_images(year=year, limit=10)[0]]
+    model_id = "open_clip:test:real-hierarchy"
+    ctx.config.model = model_id
+    ctx.s.repo.upsert_model(model_id, "Fixture CLIP", "test-v1", "open_clip", 2)
+    vectors = np.array([[1.0, 0.0]] * 3 +
+                       [[0.66, np.sqrt(1 - 0.66 ** 2)]] * 3, dtype=np.float32)
+    ctx.s.repo.store_embeddings(model_id, ids, vectors)
+
+    # Real clustering and centroid computation; only the expensive model-based
+    # zero-shot labeler is replaced with deterministic synthetic labels.
+    def label(groups, *args, **kwargs):
+        assert len(groups) == 2
+        for group in groups:
+            group.update(name="Essen" if ids[0] in group["member_ids"] else "Kuchen und Backen",
+                         label_status="automatic",
+                         label_version=f"{LABEL_VERSION}:{VOCABULARY_VERSION}")
+        return True
+
+    monkeypatch.setattr("visual_atlas.api.label_clusters", label)
+    result = client.get("/api/clusters?limit=1").json()
+    assert result["cluster_total"] == 2
+    assert len(result["metaclusters"]) == 1
+    theme = result["metaclusters"][0]
+    assert theme["name"] == "Essen und Trinken"
+    assert theme["cluster_count"] == 2 and theme["count"] == 6
+    page = client.get(f"/api/clusters?metacluster_id={theme['id']}").json()
+    assert page["cluster_total"] == 2
+    assert all(len(cluster["map_points"]) == 3 for cluster in page["clusters"])
+    filtered = client.get("/api/clusters?year=2020").json()["metaclusters"][0]
+    assert filtered["id"] == theme["id"]
+    assert filtered["cluster_count"] == 1 and filtered["count"] == 3
+
+
 def test_cluster_geometry_paginates_beyond_500_and_can_be_loaded_by_theme(
         client, ctx, monkeypatch):
     model_id = "open_clip:test:large-layout"
