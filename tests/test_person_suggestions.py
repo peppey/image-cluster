@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import subprocess
 import shutil
@@ -63,6 +64,92 @@ def test_reference_pool_rejection_and_manual_override(setup):
     assert backend.calls == calls
 
 
+def test_distinct_confirmed_appearances_support_either_tentative_candidate(setup):
+    repo, store, backend, add_image, _ = setup
+    person = store.create_person("Synthetic person")
+    color = 10
+
+    def new_face(name, vector, quality=0.95, same_color=None):
+        nonlocal color
+        color += 1
+        backend.vectors = [vector]
+        backend.quality = quality
+        image_id = add_image(name + ".png", color=(same_color or color, 60, 90))
+        store.index_image(image_id)
+        return store.faces_for_image(image_id)[0]
+
+    a = new_face("appearance-a", [1, 0, 0])
+    duplicate = new_face("duplicate-a", [1, 0, 0], same_color=11)
+    b = new_face("appearance-b", [0, 1, 0])
+    target_a = new_face("target-a", [.81, 0, math.sqrt(1 - .81**2)])
+    target_b = new_face("target-b", [0, .81, math.sqrt(1 - .81**2)])
+    exact = new_face("strong", [1, 0, 0])
+    weak_quality = new_face("quality-not-enough", [.81, 0, math.sqrt(1 - .81**2)], .76)
+    better_quality_match = new_face("quality-but-stronger-match", [0, .83, math.sqrt(1 - .83**2)], .76)
+    below_quality = new_face("below-quality", [1, 0, 0], .74)
+
+    store.assign(a.id, person)
+    store.assign(duplicate.id, person)
+    assert store.person_suggestions(person)["references"] == 1
+    assert store.suggest(target_a.id) is None
+    assert store.suggest(target_b.id) is None
+    assert store.suggest(exact.id).tier == "strong"
+
+    store.assign(b.id, person)
+    assert store.person_suggestions(person)["references"] == 2
+    for target in (target_a, target_b, better_quality_match):
+        suggestion = store.suggest(target.id)
+        assert suggestion is not None
+        assert (suggestion.person_id, suggestion.tier, suggestion.reference_count) == (
+            person, "tentative", 2)
+        assert store.faces_for_image(target.image_id)[0].state == "unreviewed"
+    assert store.suggest(weak_quality.id) is None
+    assert store.suggest(below_quality.id) is None
+    items = store.person_suggestions(person)["items"]
+    assert {item["face"].id for item in items} == {target_a.id, target_b.id,
+                                                     better_quality_match.id, exact.id}
+    assert [item["tier"] for item in items] == ["strong", "tentative", "tentative", "tentative"]
+    assert items[1]["face"].id == better_quality_match.id
+    assert store.possible_search_ids([person], person_mode="or")["ids"] >= {
+        target_a.image_id, target_b.image_id, better_quality_match.image_id}
+
+    store.decide_suggestion(target_a.id, person, accept=False)
+    assert store.suggest(target_a.id) is None
+    store.mark_unknown(target_b.id)
+    assert store.suggest(target_b.id) is None
+    assert len(store.confirmed_faces(person)) == 3
+
+    # A stale second appearance must not leave the wider tier enabled.
+    with repo.db.tx() as c:
+        c.execute("UPDATE images SET sha256=? WHERE id=?", ("changed", b.image_id))
+    assert store.person_suggestions(person)["references"] == 1
+    assert store.suggest(better_quality_match.id) is None
+    assert store.suggest(exact.id).tier == "strong"
+
+
+def test_tentative_competing_person_and_same_image_do_not_suggest(setup):
+    _, store, backend, add_image, _ = setup
+    person, other = store.create_person("A"), store.create_person("B")
+    def add(name, vectors, color):
+        backend.vectors = vectors
+        i = add_image(name + ".png", color=(color, 60, 90))
+        store.index_image(i)
+        return store.faces_for_image(i)
+    a = add("a", [[1, 0, 0]], 20)[0]
+    b = add("b", [[0, 1, 0]], 30)[0]
+    store.assign(a.id, person)
+    store.assign(b.id, person)
+    target = add("target", [[.81, 0, math.sqrt(1 - .81**2)]], 40)[0]
+    assert store.suggest(target.id).tier == "tentative"
+    rival = add("rival", [[.2, 0, math.sqrt(1 - .2**2)]], 50)[0]
+    store.assign(rival.id, other)
+    assert store.suggest(target.id) is None
+    assert store.person_suggestions(person)["items"] == []
+    same_photo = add("same-image", [[1, 0, 0], [1, 0, 0]], 60)
+    store.assign(same_photo[0].id, person)
+    assert store.suggest(same_photo[1].id) is None
+
+
 def test_pair_rejection_does_not_promote_ambiguous_alternative(setup):
     repo, store, backend, add_image, _ = setup
     p = store.create_person("A")
@@ -96,6 +183,8 @@ def test_api_local_only_review_and_no_vector_or_path(face_client, ctx, photos):
     response = face_client.get(url)
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     assert len(response.json()["items"]) == 2
+    assert all(item["tier"] == "strong" and item["reference_count"] == 1
+               for item in response.json()["items"])
     assert response.json()["confirmed"] == 1
     assert "vector" not in response.text and str(photos) not in response.text
     assert face_client.get(url + "?limit=51").status_code == 422
@@ -131,7 +220,8 @@ console.log(JSON.stringify([
   personSuggestionPageHtml({references:0,items:[]}),
   personSuggestionPageHtml({references:1,items:[],next_after:'next'}),
   personSuggestionPageHtml({references:1,items:[],next_after:null}),
-  personSuggestionPageHtml({references:1,items:[{face:{id:'opaque'},image:{id:3}}]})
+  personSuggestionPageHtml({references:1,items:[{face:{id:'opaque'},image:{id:3}}]}),
+  personSuggestionPageHtml({references:2,items:[{face:{id:'tentative'},image:{id:4},tier:'tentative',reference_count:2}]})
 ]));`);
 """
     result = json.loads(subprocess.check_output(["node", "-e", script, str(js)], text=True))
@@ -139,3 +229,7 @@ console.log(JSON.stringify([
     assert "Weitere Bilder" in result[1]
     assert "Keine weiteren" in result[2]
     assert "Unsicherer Vorschlag" in result[3] and "Bestätigen" in result[3] and "Nicht diese Person" in result[3]
+
+    assert "Zusätzlicher unsicherer Vorschlag" in result[4]
+    assert "einem von 2 bestätigten Beispielfotos" in result[4]
+    assert "Bestätigen" in result[4] and "Nicht diese Person" in result[4]

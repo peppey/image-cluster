@@ -131,6 +131,14 @@ zusichern; nicht-kommerzielle InsightFace-Gewichte sind hierfür nicht vorgesehe
 
 Gesichter können übersehen oder verwechselt werden. Ähnlichkeitsvorschläge sind nicht kalibriert und keine
 Identitätsfeststellung; Personen werden erst durch die Nutzerin oder den Nutzer bestätigt und benannt.
+Für Vorschläge zählt die höchste Ähnlichkeit zu einem einzelnen, aktuellen, ausreichend guten
+bestätigten Beispielfoto, nicht der Durchschnitt unterschiedlicher Aufnahmen. Ab zwei bestätigten
+Beispielfotos mit unterschiedlichem Bildinhalt gibt es zusätzlich einen ausdrücklich unsicheren
+Prüfbereich (Kosinusähnlichkeit mindestens 0,78 bei guter Kandidatenqualität, 0,82 bei leicht
+geringerer Qualität; konkurrierende Personen müssen mindestens 0,15 Abstand haben).
+Der bisherige strengere Bereich (mindestens 0,85/Abstand 0,10) bleibt erhalten. Alle
+Vorschläge erfordern dieselbe ausdrückliche menschliche Entscheidung; sie sind nicht kalibriert,
+kein Identitätsbeweis und keine automatisch bestätigte Zuordnung.
 Unbekannte Gesichter erhalten keine gemeinsame künstliche Identität. Die Verwaltung bleibt auf dem Host.
 Für die optionale Personenähnlichkeit zählen nur bestätigte Zuordnungen; ohne sichere Personeninformation
 bleibt die Bildähnlichkeit semantisch.

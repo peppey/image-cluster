@@ -261,7 +261,8 @@ function personSuggestionPageHtml(page) {
   if (!page.references) return `<p class="muted">Zuerst ein ausreichend gut erkanntes Gesicht dieser Person selbst zuordnen.</p>`;
   return items.map(item => `<section class="person-card" data-suggestion-face="${esc(item.face.id)}">
     ${faceCrop(item.face, item.image) || `<img alt="Bild zur Prüfung" loading="lazy" src="/api/images/${encodeURIComponent(item.image.id)}/thumbnail">`}
-    <p>Unsicherer Vorschlag · Bild ${esc(item.image.id)}</p>
+    <p>${item.tier === "tentative" ? "Zusätzlicher unsicherer Vorschlag" : "Unsicherer Vorschlag"} · Bild ${esc(item.image.id)}</p>
+    ${item.tier === "tentative" ? `<p class="small muted">Ähnlich zu einem von ${esc(item.reference_count)} bestätigten Beispielfotos; bitte besonders sorgfältig prüfen.</p>` : ""}
     <div class="face-actions"><button data-suggestion-action="accept">Bestätigen</button>
       <button class="secondary" data-suggestion-action="reject">Nicht diese Person</button></div></section>`).join("") ||
     `<p class="muted">${page.next_after ? "In diesem Abschnitt keine eindeutigen Vorschläge. Weitere Bilder können geprüft werden." : "Keine weiteren eindeutigen Vorschläge gefunden."}</p>`;
@@ -315,7 +316,7 @@ views.persons = async (el) => {
         <button class="danger" data-person-action="delete">Person löschen</button></div></section>`).join("") ||
       `<div class="panel muted">Noch keine Personen. Namen erst nach eigener Prüfung zuordnen.</div>`}</div></details>
     ${people.length ? `<section class="panel" id="person-suggestions"><h2>Weitere mögliche Gesichter</h2>
-      <p class="small muted">Nur bestätigte Beispiele werden als Referenz verwendet. Prüfe jeden Vorschlag selbst. Abgelehnte Vorschläge dieser Person werden nicht erneut gezeigt. Falsche Zuordnungen kannst du unter „Bilder anzeigen“ im jeweiligen Bild korrigieren.</p>
+      <p class="small muted">Nur bestätigte Beispiele werden als Referenz verwendet. Ab zwei verschiedenen geeigneten Beispielfotos werden auch weitere, ausdrücklich unsichere Ähnlichkeitstreffer zur Prüfung vorgeschlagen. Prüfe jeden Vorschlag selbst. Abgelehnte Vorschläge dieser Person werden nicht erneut gezeigt. Falsche Zuordnungen kannst du unter „Bilder anzeigen“ im jeweiligen Bild korrigieren.</p>
       <div class="row"><label class="grow">Person <select id="suggestion-person">${personOptions(people, lastSuggestionPerson || people[0].id)}</select></label>
         <button class="secondary" id="suggestion-refresh">Neu prüfen</button>
         <button class="secondary" id="suggestion-stop" hidden>Suche stoppen</button></div>
@@ -486,7 +487,7 @@ views.persons = async (el) => {
       queued = queued.catch(() => {}).then(async () => {
         if (!active()) return;
         try {
-          await scanPersonSuggestionPages({cursor, active,
+          await scanPersonSuggestionPages({cursor, active, target: 10,
             load: after => api(`/people/${encodeURIComponent(person)}/suggestions?limit=50&after=${encodeURIComponent(after)}`),
             onPage: (page, next, continuing) => {
               const items = page.items || [];
@@ -495,7 +496,7 @@ views.persons = async (el) => {
                 results.insertAdjacentHTML("beforeend", personSuggestionPageHtml(page));
               }
               examined += page.examined; cursor = next;
-              status.textContent = `${page.confirmed} bestätigte Gesichter · ${page.references} geeignete Beispiele · ${examined} Kandidaten geprüft · ${shown} Vorschläge${continuing ? " · Suche läuft …" : cursor ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
+              status.textContent = `${page.confirmed} bestätigte Gesichter · ${page.references} geeignete Beispielfotos · ${examined} Kandidaten geprüft · ${shown} Vorschläge${continuing ? " · Suche läuft …" : cursor ? " · weitere verfügbar" : " · Suche abgeschlossen"}`;
             }});
           if (active()) more.hidden = !cursor;
         } catch (e) {
@@ -1537,7 +1538,7 @@ async function inspectFaces(image) {
           <p>${assigned ? `Person: ${esc(assigned.name)}` : "Keine bestätigte Person"}</p>
           <p class="small muted">Erkennungsqualität: ${Number.isFinite(face.quality) ? Number(face.quality).toFixed(2) : "unbekannt"} ·
             Unsicherheit: ${Number.isFinite(face.uncertainty) ? Number(face.uncertainty).toFixed(2) : "unbekannt"}</p>
-          ${suggested ? `<p class="face-notice">Unsicherer Vorschlag: <b>${esc(suggested.name)}</b><br>
+          ${suggested ? `<p class="face-notice">${suggestion.tier === "tentative" ? "Zusätzlicher unsicherer Vorschlag" : "Unsicherer Vorschlag"}: <b>${esc(suggested.name)}</b><br>
             <span class="small muted">Ähnlichkeit ${Number.isFinite(suggestion.similarity) ? Number(suggestion.similarity).toFixed(2) : "unbekannt"} – keine Identitätswahrscheinlichkeit.</span></p>
             <button data-face-action="confirm" data-suggested="${esc(suggested.id)}">Vorschlag bestätigen</button>
             <button class="secondary" data-face-action="reject" data-suggested="${esc(suggested.id)}">Nicht diese Person</button>` :
