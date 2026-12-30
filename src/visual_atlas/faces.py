@@ -57,7 +57,7 @@ import PIL
 from PIL import Image
 
 from .db import Repository
-from .errors import FaceImageError
+from .errors import ConflictError, FaceImageError
 from .imaging import to_rgb
 
 _SCHEMA = (
@@ -96,6 +96,8 @@ _SCHEMA = (
            ON CONFLICT(image_id) DO UPDATE SET revision=revision+1;
        END""",
 )
+_MAX_UNNAMED_FACES = 4000
+_MAX_UNNAMED_DOT_WORK = 2_500_000_000  # approximate scalar multiply-add budget
 _MAX_FILE_BYTES = 128 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
 _MAX_TRUST_RECORDS = 256
@@ -1321,46 +1323,116 @@ class FaceStore:
                           "image_ids": [r["image_id"] for r in sample]})
         return {"items": items, "next_offset": offset + limit if len(people) > limit else None}
 
-    def unnamed_stacks(self, *, after: str = "", limit: int = 100) -> dict:
-        """Tentative complete-link groups within a bounded local window, never assignments.
+    def _global_unnamed_groups(self) -> dict:
+        """Group the complete current index, within explicit resource limits.
 
-        Only sufficiently clear, unreviewed faces from different photos may
-        join a group. Explicitly unknown and lower-quality faces remain single
-        review items. Grouping is not calibrated and may split across pages.
+        Membership is temporary, conservative complete-link similarity, not
+        a person identity. Page boundaries apply only to finished groups.
         """
         self._check_model()
+        c = self.repo.db.conn()
+        clause = """FROM face_detections d JOIN face_scans s ON s.image_id=d.image_id
+            JOIN images i ON i.id=s.image_id WHERE d.state IN ('unreviewed', 'unknown')
+            AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?"""
+        total = c.execute("SELECT COUNT(*) " + clause, (self.model_hash,)).fetchone()[0]
+        if total > _MAX_UNNAMED_FACES:
+            self._unnamed_groups_cache = None
+            return {"status": "limit", "total_faces": total, "groups": [],
+                    "message": f"{total} Gesichter übersteigen die Grenze von {_MAX_UNNAMED_FACES} für eine vollständige lokale Gruppierung. Bitte die einzelnen Bilder zur Prüfung öffnen."}
+        rows = c.execute("""SELECT d.id,d.image_id,d.x,d.y,d.w,d.h,d.confidence,d.quality,d.dim,
+            d.state,d.person_id,i.width,i.height,
+            CASE WHEN length(d.vector) BETWEEN 4 AND 16384 THEN d.vector ELSE NULL END AS vector """
+            + clause + " ORDER BY d.id LIMIT ?", (self.model_hash, _MAX_UNNAMED_FACES + 1)).fetchall()
+        if len(rows) != total:
+            self._unnamed_groups_cache = None
+            return {"status": "changed", "total_faces": total, "groups": [],
+                    "message": "Der Gesichtsindex hat sich geändert. Bitte erneut laden."}
+        # Fingerprint includes vector bytes and current metadata. No grouping,
+        # vector or inferred identity is persisted; cache is process-local.
+        digest = hashlib.sha256()
+        for row in rows:
+            digest.update(repr(tuple(row)[:-1]).encode("utf-8"))
+            digest.update(row["vector"] or b"")
+        key = digest.digest()
+        cached = getattr(self, "_unnamed_groups_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        self._unnamed_groups_cache = None
+        by_dim: dict[int, list[tuple[sqlite3.Row, np.ndarray]]] = {}
+        groups: list[list[sqlite3.Row]] = []
+        for row in rows:
+            vector = None
+            blob = row["vector"]
+            if row["state"] == "unreviewed" and row["quality"] >= 0.8 and blob and len(blob) % 4 == 0:
+                v = np.frombuffer(blob, dtype="<f4")
+                if v.size == row["dim"] and np.isfinite(v).all():
+                    norm = float(np.linalg.norm(v.astype(np.float64)))
+                    if 0.99 <= norm <= 1.01:
+                        vector = np.asarray(v / norm, dtype=np.float32)
+            if vector is None:
+                groups.append([row])
+            else:
+                by_dim.setdefault(vector.size, []).append((row, vector))
+        work = sum(len(entries) ** 2 * dim for dim, entries in by_dim.items())
+        if work > _MAX_UNNAMED_DOT_WORK:
+            return {"status": "limit", "total_faces": total, "groups": [],
+                    "message": "Der vollständige Vergleich aller Gesichtsvektoren überschreitet das lokale Rechenlimit. Es werden keine unvollständigen Stapel als vollständige Personen angezeigt. Bitte die einzelnen Bilder zur Prüfung öffnen."}
+        for entries in by_dim.values():
+            vectors = np.stack([v for _, v in entries])
+            similarity = vectors @ vectors.T
+            image_ids = np.array([row["image_id"] for row, _ in entries], dtype=np.int64)
+            remaining = np.ones(len(entries), dtype=bool)
+            while remaining.any():
+                seed = int(np.flatnonzero(remaining)[0])
+                remaining[seed] = False
+                members = [seed]
+                eligible = remaining & (similarity[seed] >= 0.85) & (image_ids != image_ids[seed])
+                while eligible.any():
+                    idx = int(np.flatnonzero(eligible)[0])
+                    remaining[idx] = False
+                    members.append(idx)
+                    # Complete-link: every new member must match every prior
+                    # member and must be from a different image.
+                    eligible &= remaining & (similarity[idx] >= 0.85) & (image_ids != image_ids[idx])
+                groups.append([entries[idx][0] for idx in members])
+            del similarity
+        groups.sort(key=lambda group: group[0]["id"])
+        items = []
+        ordinal = 0
+        for members in groups:
+            unknown = members[0]["state"] == "unknown"
+            if not unknown:
+                ordinal += 1
+            items.append({"group_id": members[0]["id"], "kind": "unknown" if unknown else "tentative",
+                          "ordinal": None if unknown else ordinal,
+                          "faces": [{"face": _face(r), "image": {"id": r["image_id"],
+                                     "width": r["width"], "height": r["height"]}} for r in members]})
+        result = {"status": "ok", "total_faces": total, "groups": items, "message": None}
+        self._unnamed_groups_cache = (key, result)
+        return result
+
+    def unnamed_stacks(self, *, after: str = "", limit: int = 100) -> dict:
+        """Page groups after the full collection has been grouped; preview at most three faces."""
         if len(after) > 64 or not 1 <= limit <= 100:
             raise ValueError("Ungültiger Seitenbereich")
-        c = self.repo.db.conn()
-        rows = c.execute("""SELECT d.*, i.width, i.height FROM face_detections d
-            JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
-            WHERE d.id>? AND d.state IN ('unreviewed', 'unknown')
-            AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
-            ORDER BY d.id LIMIT ?""", (after, self.model_hash, limit + 1)).fetchall()
-        groups: list[list[tuple[sqlite3.Row, np.ndarray | None]]] = []
-        for row in rows[:limit]:
-            vector = None
-            if row["state"] == "unreviewed" and row["quality"] >= 0.8:
-                v = np.frombuffer(row["vector"], dtype="<f4")
-                if v.size == row["dim"] and np.isfinite(v).all():
-                    vector = v
-            group = next((g for g in groups if vector is not None and
-                          all(ref is not None and ref.size == vector.size
-                              and r["image_id"] != row["image_id"]
-                              and float(np.dot(vector, ref)) >= 0.85 for r, ref in g)), None)
-            if group is None:
-                groups.append([(row, vector)])
-            else:
-                group.append((row, vector))
-        items = []
-        for members in groups:
-            # Never include vectors or paths in the response; group IDs are
-            # not persistent identity labels and do not write to the index.
-            items.append({"kind": "unknown" if members[0][0]["state"] == "unknown" else "tentative",
-                          "faces": [{"face": _face(r), "image": {"id": r["image_id"],
-                                     "width": r["width"], "height": r["height"]}} for r, _ in members]})
-        return {"items": items, "examined": min(len(rows), limit),
-                "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
+        result = self._global_unnamed_groups()
+        groups = [g for g in result["groups"] if g["group_id"] > after]
+        page = [{**g, "face_count": len(g["faces"]), "faces": g["faces"][:3]} for g in groups[:limit]]
+        return {"items": page, "status": result["status"], "message": result["message"],
+                "examined": result["total_faces"], "total_groups": len(result["groups"]),
+                "next_after": page[-1]["group_id"] if len(groups) > limit else None}
+
+    def unnamed_stack_members(self, group_id: str, *, offset: int = 0, limit: int = 30) -> dict:
+        if not group_id or len(group_id) > 64 or offset < 0 or not 1 <= limit <= 50:
+            raise ValueError("Ungültiger Seitenbereich")
+        result = self._global_unnamed_groups()
+        group = next((g for g in result["groups"] if g["group_id"] == group_id), None)
+        if group is None:
+            return {"status": "changed", "items": [], "total": 0, "next_offset": None,
+                    "message": result["message"] or "Der Stapel hat sich geändert. Bitte erneut laden."}
+        members = group["faces"]
+        return {"status": "ok", "items": members[offset:offset+limit], "total": len(members),
+                "next_offset": offset + limit if offset + limit < len(members) else None, "message": None}
 
     def possible_search_ids(self, person_ids: list[str], *, person_mode: str,
                             after: int = 0, limit: int = 50) -> dict:
@@ -1395,6 +1467,29 @@ class FaceStore:
                 possible.add(image_id)
         return {"ids": possible, "examined": min(len(images), limit),
                 "next_after": images[limit - 1]["image_id"] if len(images) > limit else None}
+
+    def name_unnamed_face(self, face_id: str, name: str) -> str:
+        """Explicitly name exactly one current unassigned face, atomically."""
+        name = _name(name)
+        with self.repo.db.tx() as c:
+            try:
+                face = self._require_current(c, face_id)
+            except ValueError:
+                raise ConflictError("Das Gesicht ist nicht mehr aktuell. Bitte die Übersicht neu laden.") from None
+            if face["state"] not in ("unreviewed", "unknown"):
+                raise ConflictError("Dieses Gesicht wurde bereits zugeordnet. Bitte im Bild überprüfen.")
+            matches = [r["id"] for r in c.execute("SELECT id,name FROM face_people")
+                       if r["name"].strip().casefold() == name.casefold()]
+            if len(matches) > 1:
+                raise ConflictError("Mehrere Personen haben diesen Namen. Bitte das Bild öffnen und die richtige Person auswählen.")
+            person_id = matches[0] if matches else uuid.uuid4().hex
+            if not matches:
+                c.execute("INSERT INTO face_people VALUES (?, ?)", (person_id, name))
+            c.execute("UPDATE face_detections SET person_id=?, state='assigned' WHERE id=?",
+                      (person_id, face_id))
+            c.execute("DELETE FROM face_suggestion_rejections WHERE face_id=? AND person_id=?",
+                      (face_id, person_id))
+        return person_id
 
     def decide_suggestion(self, face_id: str, person_id: str, *, accept: bool) -> None:
         """Explicit decision on a still-current suggestion; never overwrite another assignment."""
