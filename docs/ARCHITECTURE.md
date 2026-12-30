@@ -79,11 +79,23 @@ unangetastet, bei Fehler wird nur Neu-Angelegtes entfernt und die App läuft am 
 berechnet blockweise die Kosinus-Nachbarschaften und führt deterministisches DBSCAN aus (Ähnlichkeit ≥ 0,72;
 mindestens drei Bilder inklusive des Bildes selbst, bei höchstens vier Bildern zwei). Zur Begrenzung des
 Graphspeichers werden bei mehr als 64 Schwellen-Nachbarn pro Bild die 64 ähnlichsten Kanten behalten. Kleine
-Gruppen erhalten damit einen definierten Fallback. Nach dem unveränderten DBSCAN werden ursprüngliche
-Ausreißer einmalig anhand der normalisierten Mittelwert-Prototypen der Kernmitglieder bewertet. Die Prototypen
-bleiben eingefroren; bei mehreren Clustern muss der beste Treffer den zweitbesten um mindestens 0,03
-übertreffen. Standardmäßig gilt eine Mindest-Kosinusähnlichkeit von 0,92; die lokale Clusterseite erlaubt eine
-persistierte Anpassung zwischen 0,80 und 0,98 sowie „Nur DBSCAN“. Ohne Kerncluster findet keine Zuordnung statt.
+Gruppen erhalten damit einen definierten Fallback. Da Dichte-Nachbarschaften transitiv verbinden,
+werden große Blätter ab 16 Bildern nur bei nachweisbar heterogenen Vektorgruppen vorsichtig aufgeteilt:
+Ein niedriger 10%-Quantilwert der Paarähnlichkeiten und zwei ausreichend große, kompakte Teilgruppen
+mit klarer gegenseitiger Trennung sind nötig. Bei langen Ketten sind Zwischenteilungen nur bei besonders
+starker Trennung und deutlich besserer mittlerer innerer Ähnlichkeit zulässig. Die Entscheidung verwendet höchstens 64 repräsentative
+Punkte pro Prüfung und maximal fünf Teilungsebenen. Homogene Cluster bleiben unabhängig von ihrer
+Größe unverändert; die Themenhierarchie kann verwandte Blätter weiterhin zusammenfassen. Die
+Blatt-ID des bisherigen kleinsten Bildes bleibt erhalten. Bei Personengewichtung gilt die bereits
+verwendete Mischung aus Motivähnlichkeit und bestätigten Personenpaaren; unbekannte Personen
+werden nicht als negatives Signal gewertet.
+
+Anschließend werden ursprüngliche Ausreißer einmalig anhand der eingefrorenen Kernmitglieder
+zugeordnet. Die adaptive Zuordnung kalibriert die Mindestähnlichkeit aus den Referenzen jedes
+verfeinerten Blatts; bei neu geteilten Blättern benötigt sie zusätzlich breite Referenzähnlichkeit.
+Bei mehreren Clustern muss der beste Treffer den zweitbesten um mindestens 0,03 übertreffen.
+Die manuelle Mindestähnlichkeit und „Nur DBSCAN“ bleiben verfügbar. Ohne Kerncluster findet keine
+Zuordnung statt.
 Innerhalb einer Gruppe werden die ersten beiden PCA-Achsen mit deterministischem Vorzeichen genutzt und die Punkte auf eine
 kompakte Kreisregion skaliert. Die Kerncluster-Prototypen (normalisierte Mittelvektoren) werden bis zu 512 Inseln
 per klassischem MDS, darüber per PCA in 2D projiziert; Inselkreise werden anschließend deterministisch und ohne
