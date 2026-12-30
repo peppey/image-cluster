@@ -893,6 +893,19 @@ def create_app(ctx: AppContext | None = None, *, lan_enabled: bool = False,
         with face_access() as store:
             return {"faces": [asdict(face) for face in store.confirmed_faces(person_id)]}
 
+    @app.get("/api/people/stacks")
+    def named_person_stacks(offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=30)):
+        with face_access() as store:
+            return store.named_stacks(offset=offset, limit=limit)
+
+    @app.get("/api/faces/unnamed-stacks")
+    def unnamed_face_stacks(after: str = Query("", max_length=64), limit: int = Query(100, ge=1, le=100)):
+        with face_access() as store:
+            page = store.unnamed_stacks(after=after, limit=limit)
+            for group in page["items"]:
+                group["faces"] = [{**item, "face": asdict(item["face"])} for item in group["faces"]]
+            return page
+
     @app.get("/api/people/{person_id}/suggestions")
     def person_suggestions(person_id: str, after: str = Query("", max_length=64),
                            limit: int = Query(50, ge=1, le=50)):
