@@ -7,7 +7,7 @@ import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 from PIL import __version__ as pillow_version
@@ -149,7 +149,8 @@ class EmbeddingPipeline:
     def pending_count(self) -> int:
         return self.repo.count_pending_embeddings(self.embedder.info.id)
 
-    def run(self, should_stop: Callable[[], bool], on_progress: Callable[[int, int, int], None]) -> tuple[int, int]:
+    def run(self, should_stop: Callable[[], bool], on_progress: Callable[[int, int, int], None],
+            source_ids: Sequence[int] | None = None) -> tuple[int, int]:
         """Erzeugt fehlende Embeddings batchweise. Gibt (erzeugt, fehlerhaft) zurück.
 
         Jeder Batch wird sofort committed → Abbruch/Absturz verliert höchstens einen Batch.
@@ -162,13 +163,13 @@ class EmbeddingPipeline:
                 # A backend whose identity cannot be established must never
                 # participate in cross-device reuse.
                 self._cache_identity = None
-        self.repo.reuse_embeddings(model_id)
-        total = self.repo.count_pending_embeddings(model_id)
+        self.repo.reuse_embeddings(model_id, source_ids)
+        total = self.repo.count_pending_embeddings(model_id, source_ids)
         done = failed = 0
         on_progress(0, total, 0)
         with ThreadPoolExecutor(self.workers) as pool:
             while not should_stop():
-                rows = self.repo.pending_embeddings(model_id, self.batch_size)
+                rows = self.repo.pending_embeddings(model_id, self.batch_size, source_ids)
                 if not rows:
                     break
                 # Inhaltsgleiche Bilder innerhalb des Batches nur einmal einbetten
@@ -212,7 +213,7 @@ class EmbeddingPipeline:
                                 self._publish_vector(
                                     row, vecs[n], self.shared_cache, self._cache_identity)
                     done += len(ids)
-                self.repo.reuse_embeddings(model_id)
+                self.repo.reuse_embeddings(model_id, source_ids)
                 on_progress(min(total, done + failed), total, failed)
         return done, failed
 

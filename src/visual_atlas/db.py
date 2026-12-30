@@ -94,6 +94,16 @@ CREATE TABLE IF NOT EXISTS sync_runs (
 """
 
 
+def image_source_filter(source_ids: Sequence[int] | None) -> tuple[str, tuple[int, ...]]:
+    """SQL predicate for alias i; None means all sources, empty means no sources."""
+    if source_ids is None:
+        return "", ()
+    ids = tuple(source_ids)
+    if not ids:
+        return " AND 0", ()
+    return " AND i.source_id IN (" + ",".join("?" for _ in ids) + ")", ids
+
+
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 
@@ -306,10 +316,11 @@ class Repository:
         c.executemany("UPDATE images SET status=?, error=?, updated_at=? WHERE id=?",
                       [(status, error, now_iso(), i) for i in image_ids])
 
-    def find_missing_by_sha(self, sha: str) -> ImageRow | None:
+    def find_missing_by_sha(self, sha: str, source_ids: Sequence[int] | None = None) -> ImageRow | None:
+        scope, args = image_source_filter(source_ids)
         r = self.db.conn().execute(
-            "SELECT id, source_id, path, size, mtime_ns, sha256, status FROM images "
-            "WHERE sha256=? AND status='missing' LIMIT 1", (sha,)).fetchone()
+            "SELECT id, source_id, path, size, mtime_ns, sha256, status FROM images i "
+            "WHERE sha256=? AND status='missing'" + scope + " LIMIT 1", (sha, *args)).fetchone()
         return ImageRow(**dict(r)) if r else None
 
     def find_available_by_sha(self, sha: str) -> int | None:
@@ -430,8 +441,9 @@ class Repository:
                             WHERE e.model_id=m.id AND i.status='available') AS embedding_count
                FROM models m ORDER BY m.created_at""").fetchall()
 
-    def reuse_embeddings(self, model_id: str) -> int:
+    def reuse_embeddings(self, model_id: str, source_ids: Sequence[int] | None = None) -> int:
         """Kopiert vorhandene Embeddings auf inhaltsgleiche Bilder (gleicher SHA-256) ohne Neuberechnung."""
+        scope, args = image_source_filter(source_ids)
         with self.db.tx() as c:
             return c.execute(
                 """INSERT OR IGNORE INTO embeddings(image_id, model_id, dim, vector, created_at)
@@ -441,20 +453,25 @@ class Repository:
                    JOIN embeddings e ON e.image_id = j.id AND e.model_id = ?
                    WHERE i.status='available' AND i.sha256 IS NOT NULL
                      AND NOT EXISTS (SELECT 1 FROM embeddings x WHERE x.image_id=i.id AND x.model_id=?)
-                   GROUP BY i.id""", (model_id, model_id)).rowcount
+                   """ + scope + " GROUP BY i.id", (model_id, model_id, *args)).rowcount
 
-    def pending_embeddings(self, model_id: str, limit: int | None = None) -> list[sqlite3.Row]:
+    def pending_embeddings(self, model_id: str, limit: int | None = None,
+                           source_ids: Sequence[int] | None = None) -> list[sqlite3.Row]:
+        scope, source_args = image_source_filter(source_ids)
         sql = ("SELECT i.id, i.path, i.sha256 FROM images i WHERE i.status='available' AND NOT EXISTS "
-               "(SELECT 1 FROM embeddings e WHERE e.image_id=i.id AND e.model_id=?) ORDER BY i.id")
-        args: list = [model_id]
+               "(SELECT 1 FROM embeddings e WHERE e.image_id=i.id AND e.model_id=?)"
+               + scope + " ORDER BY i.id")
+        args: list = [model_id, *source_args]
         if limit:
             sql += " LIMIT ?"; args.append(limit)
         return self.db.conn().execute(sql, args).fetchall()
 
-    def count_pending_embeddings(self, model_id: str) -> int:
+    def count_pending_embeddings(self, model_id: str, source_ids: Sequence[int] | None = None) -> int:
+        scope, args = image_source_filter(source_ids)
         return self.db.conn().execute(
             "SELECT COUNT(*) FROM images i WHERE i.status='available' AND NOT EXISTS "
-            "(SELECT 1 FROM embeddings e WHERE e.image_id=i.id AND e.model_id=?)", (model_id,)
+            "(SELECT 1 FROM embeddings e WHERE e.image_id=i.id AND e.model_id=?)" + scope,
+            (model_id, *args)
         ).fetchone()[0]
 
     def store_embeddings(self, model_id: str, ids: Sequence[int], vectors: np.ndarray) -> None:

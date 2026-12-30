@@ -594,13 +594,20 @@ views.dashboard = async (el) => {
 };
 
 views.sources = async (el) => {
+  const generation = routeGeneration;
+  const isActive = () => generation === routeGeneration;
+  let busy = false;
   const draw = async () => {
     const [list, j] = await Promise.all([api("/sources"), api("/sync/status")]);
+    if (!isActive()) return;
     el.innerHTML = `<div class="row"><h1 class="grow">Bildquellen</h1>
       <button id="sync-all" data-sync-all ${!list.length || j.running ? "disabled" : ""}>Alle synchronisieren</button></div>
       <div class="panel"><div class="row"><input class="grow" type="text" id="p" placeholder="/pfad/zu/bildern">
         <label class="small">Art <select id="source-kind"><option value="local">Lokale Bilder auf diesem Gerät</option><option value="shared">NAS / geteilt (nur lesen)</option></select></label>
-        <button class="secondary" id="pick">Ordner wählen …</button><button id="add">Hinzufügen</button></div>
+        <button class="secondary" id="pick">Ordner wählen …</button></div>
+        <div class="row"><button id="add-sync" type="button" ${j.running ? "disabled" : ""}>Hinzufügen und synchronisieren</button>
+          <button class="secondary" id="add" type="button" ${j.running ? "disabled" : ""}>Nur hinzufügen</button></div>
+        <p id="add-status" role="status" aria-live="polite" class="small muted">${j.running ? "Eine Synchronisation läuft bereits. Danach kannst du weitere Ordner hinzufügen." : "Synchronisieren durchsucht nur den neu hinzugefügten Ordner."}</p>
         <label id="source-id-label" class="small" hidden>Gemeinsame Quellen-ID (optional, vom anderen Gerät übernehmen)
           <input type="text" id="source-id" maxlength="64" autocomplete="off" placeholder="Leer lassen: neue ID erzeugen"></label>
         <p class="small muted" style="margin:8px 0 0">Unterordner werden rekursiv durchsucht. Originale werden nie verändert, verschoben oder gelöscht.</p></div>
@@ -612,18 +619,51 @@ views.sources = async (el) => {
           <td style="text-align:right"><button class="secondary" data-sync="${s.id}" ${j.running ? "disabled" : ""}>Synchronisieren</button>
           <button class="danger" data-rm="${s.id}" data-path="${esc(s.path)}">Entfernen</button></td></tr>`).join("")}</table>`
         : `<div class="empty">Noch keine Bildquellen.</div>`}</div>`;
-    const add = guard(async () => {
+    const setBusy = value => {
+      busy = value;
+      if (!isActive()) return;
+      for (const node of el.querySelectorAll("button[data-sync], button[data-sync-all], button[data-rm], #add, #add-sync, #pick")) {
+        node.disabled = value || j.running;
+      }
+    };
+    const add = synchronize => guard(async () => {
+      if (!isActive() || busy || j.running || !sessionInfo.local || !sessionInfo.admin) return;
+      const path = $("#p").value.trim();
+      if (!path) return toast("Bitte zuerst einen Bilderordner wählen.", true);
       const source_type = $("#source-kind").value;
       const source_id = source_type === "shared" ? $("#source-id").value.trim() : "";
       if (source_id && !/^[A-Za-z0-9_-]{1,64}$/.test(source_id)) return toast("Quellen-ID: nur ASCII-Buchstaben, Ziffern, _ und - (maximal 64).", true);
-      await api("/sources", { method: "POST", body: { path: $("#p").value.trim(), source_type, source_id: source_id || null } });
-      toast("Quelle hinzugefügt – jetzt synchronisieren."); await draw();
+      setBusy(true);
+      $("#add-status").textContent = "Ordner wird hinzugefügt …";
+      let added = false;
+      try {
+        const created = await api("/sources", { method: "POST", body: { path, source_type, source_id: source_id || null } });
+        added = true;
+        if (synchronize) {
+          if (!Number.isInteger(created.id) || created.id <= 0) throw new Error("Die neue Quelle konnte nicht eindeutig erkannt werden.");
+          if (isActive()) $("#add-status").textContent = "Synchronisation des neuen Ordners wird gestartet …";
+          await api("/sync", { method: "POST", body: { source_ids: [created.id] } });
+          toast("Neuer Ordner hinzugefügt und Synchronisation gestartet.");
+        } else toast("Ordner hinzugefügt. Du kannst ihn später synchronisieren.");
+      } catch (e) {
+        if (added) toast("Ordner hinzugefügt, Synchronisation nicht bestätigt: " + e.message + " Prüfe den Fortschritt oder synchronisiere den Ordner später.", true);
+        else {
+          toast(e.message, true);
+          if (isActive()) $("#add-status").textContent = "Ordner konnte nicht hinzugefügt werden.";
+        }
+      } finally {
+        if (isActive() && added) {
+          try { await draw(); busy = false; }
+          catch (e) { setBusy(false); toast("Ordner hinzugefügt. Bitte öffne Bildquellen erneut, um den Status zu sehen.", true); }
+        } else setBusy(false);
+      }
     });
-    $("#add").onclick = add;
+    $("#add").onclick = add(false);
+    $("#add-sync").onclick = add(true);
     $("#source-kind").onchange = () => { $("#source-id-label").hidden = $("#source-kind").value !== "shared"; };
     $("#pick").onclick = async () => { const p = await pickFolder("Bildordner wählen"); if (p) $("#p").value = p; };
     el.onclick = guard(async e => {
-      const b = e.target.closest("button"); if (!b) return;
+      const b = e.target.closest("button"); if (!b || busy || !isActive()) return;
       if (b.dataset.syncAll !== undefined) await startSync(null, j => $("#prog").innerHTML = progressHtml(j), () => draw());
       if (b.dataset.sync) await startSync([+b.dataset.sync], j => $("#prog").innerHTML = progressHtml(j), () => draw());
       if (b.dataset.rm && confirm(`Quelle entfernen?\n${b.dataset.path}\n\nDie Bilddateien bleiben unangetastet; nur Index-Einträge und Thumbnails werden gelöscht.`)) {
@@ -631,7 +671,7 @@ views.sources = async (el) => {
       }
       if (b.dataset.act === "cancel") await api("/sync/cancel", { method: "POST" });
     });
-    if (j.running) watchSync(x => $("#prog") && ($("#prog").innerHTML = progressHtml(x)), () => draw());
+    if (j.running) watchSync(x => isActive() && $("#prog") && ($("#prog").innerHTML = progressHtml(x)), () => isActive() && draw());
   };
   await draw();
 };
