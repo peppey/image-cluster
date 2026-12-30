@@ -39,9 +39,9 @@ def setup(tmp_path: Path):
     backend = SyntheticBackend()
     store = FaceStore(repo, backend)
 
-    def add_image(name: str) -> int:
+    def add_image(name: str, color=(30, 60, 90)) -> int:
         path = tmp_path / name
-        Image.new("RGB", (80, 60), (30, 60, 90)).save(path)
+        Image.new("RGB", (80, 60), color).save(path)
         stat = path.stat()
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         with db.tx() as c:

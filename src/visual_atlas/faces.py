@@ -940,6 +940,34 @@ class Suggestion:
     person_id: str
     similarity: float
     margin: float | None
+    tier: str = "strong"
+    reference_count: int = 1
+
+
+# These are conservative local review heuristics, not calibrated face-match
+# probabilities. Keep the existing high-confidence band unchanged. The wider
+# band requires multiple explicitly confirmed reference images and separation
+# from competing people; it never creates an assignment.
+_REFERENCE_QUALITY = 0.80
+_MIN_SUGGESTION_QUALITY = 0.75
+_STRONG_SIMILARITY = 0.85
+_STRONG_MARGIN = 0.10
+_TENTATIVE_SIMILARITY = 0.78
+_TENTATIVE_LOWER_QUALITY_SIMILARITY = 0.82
+_TENTATIVE_MARGIN = 0.15
+
+
+def _stored_face_vector(row: sqlite3.Row) -> np.ndarray | None:
+    raw = row["vector"]
+    if not raw or len(raw) % 4 or len(raw) > 16384:
+        return None
+    vector = np.frombuffer(raw, dtype="<f4")
+    if vector.size != row["dim"] or not np.isfinite(vector).all():
+        return None
+    norm = float(np.linalg.norm(vector.astype(np.float64)))
+    if not 0.99 <= norm <= 1.01:
+        return None
+    return np.asarray(vector / norm, dtype=np.float32)
 
 
 class FaceBackend(Protocol):
@@ -1230,44 +1258,64 @@ class FaceStore:
         return row
 
     def suggest(self, face_id: str) -> Suggestion | None:
-        """Konservative Heuristik, keine Identitätsfeststellung oder Wahrscheinlichkeit.
+        """Local review proposals from the best confirmed example, never an identity inference.
 
-        Nur explizit bestätigte, qualitativ ausreichende Referenzen im selben
-        Modellraum; Mindestähnlichkeit 0,85, Abstand 0,10. Nicht kalibriert:
-        Auch ein Vorschlag muss immer von Menschen geprüft werden.
+        The original strong band remains unchanged. Two distinct, current,
+        good-quality reference photos unlock a more cautious tentative review
+        band. Matching either reference suffices; averaging appearances would
+        erase variation in pose or lighting.
         """
         c = self.repo.db.conn()
         candidate = self._require_current(c, face_id)
-        if candidate["state"] != "unreviewed" or candidate["quality"] < 0.8:
+        if candidate["state"] != "unreviewed" or candidate["quality"] < _MIN_SUGGESTION_QUALITY:
             return None
-        vector = np.frombuffer(candidate["vector"], dtype="<f4")
+        vector = _stored_face_vector(candidate)
+        if vector is None:
+            return None
         scores: dict[str, float] = {}
+        reference_hashes: dict[str, set[str]] = {}
         rows = c.execute(
-            """SELECT d.person_id,d.dim,d.vector FROM face_detections d
+            """SELECT d.person_id,d.dim,d.vector,s.image_sha FROM face_detections d
                JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
-               WHERE d.state='assigned' AND d.quality>=0.8 AND d.image_id<>?
+               WHERE d.state='assigned' AND d.quality>=? AND d.image_id<>?
                  AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?""",
-            (candidate["image_id"], self.model_hash),
+            (_REFERENCE_QUALITY, candidate["image_id"], self.model_hash),
         )
         for row in rows:
-            if row["dim"] != vector.size:
+            reference = _stored_face_vector(row)
+            if reference is None or reference.size != vector.size:
                 continue
-            reference = np.frombuffer(row["vector"], dtype="<f4")
-            if reference.size != vector.size:
-                continue
-            score = float(np.dot(vector, reference))
-            scores[row["person_id"]] = max(scores.get(row["person_id"], -1.0), score)
+            person = row["person_id"]
+            score = float(np.clip(np.dot(vector, reference), -1.0, 1.0))
+            scores[person] = max(scores.get(person, -1.0), score)
+            # Duplicate copies of a photo do not provide independent evidence.
+            reference_hashes.setdefault(person, set()).add(row["image_sha"])
         ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
         if not ranked:
             return None
-        margin = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None
-        if ranked[0][1] < 0.85 or (margin is not None and margin < 0.10):
+        person, similarity = ranked[0]
+        margin = similarity - ranked[1][1] if len(ranked) > 1 else None
+        references = len(reference_hashes[person])
+        strong = (candidate["quality"] >= _REFERENCE_QUALITY
+                  and similarity >= _STRONG_SIMILARITY
+                  and (margin is None or margin >= _STRONG_MARGIN))
+        tentative_threshold = (_TENTATIVE_SIMILARITY if candidate["quality"] >= _REFERENCE_QUALITY
+                               else _TENTATIVE_LOWER_QUALITY_SIMILARITY)
+        tentative = (references >= 2 and similarity >= tentative_threshold
+                     and (margin is None or margin >= _TENTATIVE_MARGIN))
+        if not strong and not tentative:
             return None
         # A rejected winner must not promote a weaker, ambiguous runner-up.
         if c.execute("SELECT 1 FROM face_suggestion_rejections WHERE face_id=? AND person_id=?",
-                     (face_id, ranked[0][0])).fetchone():
+                     (face_id, person)).fetchone():
             return None
-        return Suggestion(ranked[0][0], ranked[0][1], margin)
+        # A face of the winning person was already explicitly assigned in
+        # this same photo: do not propose that person for a second face.
+        if c.execute("""SELECT 1 FROM face_detections
+                     WHERE image_id=? AND person_id=? AND state='assigned'""",
+                     (candidate["image_id"], person)).fetchone():
+            return None
+        return Suggestion(person, similarity, margin, "strong" if strong else "tentative", references)
 
     def person_suggestions(self, person_id: str, *, after: str = "", limit: int = 50) -> dict:
         """Review a bounded window of current, unreviewed candidates (not a complete ranking)."""
@@ -1277,29 +1325,32 @@ class FaceStore:
         c = self.repo.db.conn()
         if not c.execute("SELECT 1 FROM face_people WHERE id=?", (person_id,)).fetchone():
             raise ValueError("Person nicht gefunden")
-        counts = c.execute("""SELECT COUNT(*) AS confirmed, SUM(CASE WHEN d.quality>=0.8 THEN 1 ELSE 0 END) AS references_count FROM face_detections d
+        counts = c.execute("""SELECT COUNT(*) AS confirmed, COUNT(DISTINCT CASE WHEN d.quality>=? THEN s.image_sha END) AS references_count FROM face_detections d
             JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
             WHERE d.person_id=? AND d.state='assigned'
               AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?""",
-            (person_id, self.model_hash)).fetchone()
+            (_REFERENCE_QUALITY, person_id, self.model_hash)).fetchone()
         references = counts["references_count"] or 0
         confirmed = counts["confirmed"]
         if not references:
             return {"items": [], "references": 0, "confirmed": confirmed, "examined": 0, "next_after": None}
         rows = c.execute("""SELECT d.*, i.width, i.height FROM face_detections d
             JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
-            WHERE d.id>? AND d.state='unreviewed' AND d.quality>=0.8
+            WHERE d.id>? AND d.state='unreviewed' AND d.quality>=?
               AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
               AND NOT EXISTS (SELECT 1 FROM face_suggestion_rejections r
                               WHERE r.face_id=d.id AND r.person_id=?)
-            ORDER BY d.id LIMIT ?""", (after, self.model_hash, person_id, limit + 1)).fetchall()
+            ORDER BY d.id LIMIT ?""", (after, _MIN_SUGGESTION_QUALITY, self.model_hash, person_id, limit + 1)).fetchall()
         items = []
         for row in rows[:limit]:
             suggestion = self.suggest(row["id"])
             if suggestion is not None and suggestion.person_id == person_id:
                 items.append({"face": _face(row), "image": {"id": row["image_id"],
                               "width": row["width"], "height": row["height"]},
-                              "similarity": suggestion.similarity})
+                              "similarity": suggestion.similarity, "tier": suggestion.tier,
+                              "reference_count": suggestion.reference_count})
+        # Rank the bounded page without changing its cursor or skipping candidates.
+        items.sort(key=lambda item: (item["tier"] != "strong", -item["similarity"], item["face"].id))
         return {"items": items, "references": references, "confirmed": confirmed, "examined": min(len(rows), limit),
                 "next_after": rows[limit - 1]["id"] if len(rows) > limit else None}
 
@@ -1446,9 +1497,9 @@ class FaceStore:
             raise ValueError("Person nicht gefunden")
         images = c.execute("""SELECT DISTINCT d.image_id FROM face_detections d
             JOIN face_scans s ON s.image_id=d.image_id JOIN images i ON i.id=s.image_id
-            WHERE d.image_id>? AND d.state='unreviewed' AND d.quality>=0.8
+            WHERE d.image_id>? AND d.state='unreviewed' AND d.quality>=?
               AND i.status='available' AND i.sha256=s.image_sha AND s.model_hash=?
-            ORDER BY d.image_id LIMIT ?""", (after, self.model_hash, limit + 1)).fetchall()
+            ORDER BY d.image_id LIMIT ?""", (after, _MIN_SUGGESTION_QUALITY, self.model_hash, limit + 1)).fetchall()
         possible = set()
         for row in images[:limit]:
             image_id = row["image_id"]
@@ -1459,7 +1510,7 @@ class FaceStore:
                 continue
             tentative = set()
             for f in faces:
-                if f.state == "unreviewed" and f.quality >= 0.8:
+                if f.state == "unreviewed" and f.quality >= _MIN_SUGGESTION_QUALITY:
                     suggestion = self.suggest(f.id)
                     if suggestion and suggestion.person_id in selected:
                         tentative.add(suggestion.person_id)
