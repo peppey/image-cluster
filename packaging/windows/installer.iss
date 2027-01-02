@@ -10,7 +10,7 @@ AppPublisher=peppey
 DefaultDirName={autopf}\Fotoatlas
 DefaultGroupName=Fotoatlas
 OutputDir=..\..\dist
-OutputBaseFilename=VisualAtlas-{#AppVersion}-windows-setup
+OutputBaseFilename=Fotoatlas-{#AppVersion}-windows-setup
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest
@@ -28,5 +28,5 @@ Name: "{autodesktop}\Fotoatlas"; Filename: "{app}\VisualAtlas.exe"; Tasks: deskt
 Name: "desktopicon"; Description: "Desktop-Verknüpfung erstellen"; Flags: unchecked
 
 [Run]
-Filename: "{app}\VisualAtlas.exe"; Description: "Visual Atlas starten"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\VisualAtlas.exe"; Description: "Fotoatlas starten"; Flags: nowait postinstall skipifsilent
 ; Benutzerdaten (Datenordner, Konfiguration) liegen außerhalb und bleiben bei Deinstallation erhalten.

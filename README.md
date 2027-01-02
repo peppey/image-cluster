@@ -24,23 +24,48 @@ Nur CPU, spart Platz: vorab `pip install torch --index-url https://download.pyto
 Für GPU (CUDA/Apple MPS) die passende torch-Variante installieren und in den Einstellungen „Gerät“ wählen
 (`auto` erkennt CUDA/MPS, sonst CPU).
 
-## Installer (Windows, macOS, Linux)
+## Desktop-Pakete: nur Test, keine Freigabe
 
-Fertige Installer baut der Workflow [`release.yml`](.github/workflows/release.yml) (GitHub Actions):
-ein Tag `v*` pushen (`git tag v0.1.0 && git push --tags`) oder den Workflow manuell starten. Ergebnisse
-(als Artefakte bzw. Release-Dateien):
+**Keine Endnutzer-Distribution:** Der Dependency-Audit in [#21](https://github.com/peppey/image-cluster/pull/21)
+meldet für Pillow 13.0.0 CVE-2026-137940 ohne verfügbaren Fix. Die Testpakete dürfen nicht verteilt werden.
+Eine Freigabe erfordert einen behobenen und erneut geprüften Sicherheitsblocker sowie erfolgreiche Plattformtests.
 
-| System | Datei | Installation |
-|---|---|---|
-| Windows | `VisualAtlas-<v>-windows-setup.exe` | Doppelklick (Installation pro Benutzer, kein Admin nötig) |
-| macOS | `VisualAtlas-<v>-macos.dmg` | App in „Programme“ ziehen; nicht signiert → beim ersten Start Rechtsklick → Öffnen |
-| Linux | `VisualAtlas-<v>-linux.tar.gz` | entpacken, `./install.sh` (Benutzerinstallation, Startmenü-Eintrag); für den Ordnerdialog `python3-tk` |
+[`release.yml`](.github/workflows/release.yml) ist ausschließlich ein manuell gestarteter Test-Build:
+kein Tag-Trigger, Release oder Artefakt-Upload. Ein manueller Lauf kann kostenpflichtige Runner-Minuten verbrauchen.
+Er baut `Fotoatlas-<Version>-windows-setup.exe` und `Fotoatlas-<Version>-macos.dmg`, ermittelt die Version
+aus `pyproject.toml` und schreibt die SHA-256-Prüfsumme ins jeweilige Job-Log. Die Dateien verbleiben auf dem
+flüchtigen Runner. Version 0.1.0 ist der aktuelle Projektstand, keine Freigabe. Die Abhängigkeiten sind nicht
+festgeschrieben; bitreproduzierbare Builds und feste Paket-Prüfsummen sind noch nicht nachgewiesen.
 
-Die Installer enthalten Python, die UI und (Standard in CI) CLIP mit CPU-PyTorch → groß (mehrere hundert MB).
-Die CLIP-Gewichte werden beim ersten Gebrauch einmalig geladen. Die App startet ein natives Fenster
-(Windows/macOS; Linux öffnet den Standardbrowser). Daten und Konfiguration liegen außerhalb der App und bleiben
-bei Deinstallation/Update erhalten. Lokal bauen: `pip install -e '.[build,desktop]' && pyinstaller packaging/visual_atlas.spec`.
-Nicht enthalten: Code-Signierung/Notarisierung (Windows SmartScreen und macOS Gatekeeper zeigen Warnungen).
+Die Testpakete enthalten Python und die lokale Oberfläche, aber weder CLIP-Laufzeit noch Modellgewichte.
+`builtin-color` ermöglicht einen Offline-Start, ist aber **nicht semantisch**. Ein reproduzierbarer,
+lizenzrechtlich freigegebener Bereitstellungsweg für semantische Modelle und ein Modellimport für Desktop-Pakete
+sind noch offen; keine Gewichte für diesen Test herunterladen oder bündeln. Die bestehenden optionalen
+Gesichtsmodell-Funktionen sind damit ebenfalls nicht als Bestandteil des Testpakets zugesichert.
+
+Windows SmartScreen und macOS Gatekeeper können nicht signierte bzw. nicht notarisierte Pakete blockieren.
+Warnungen nicht pauschal umgehen: erst Herkunft und Prüfsumme über einen vertrauenswürdigen Kanal verifizieren
+und nach Freigabe die Sicherheitsrichtlinien des jeweiligen Systems beachten. Signierung und Notarisierung
+sind nicht eingerichtet. Das SVG-App-Symbol ist vorhanden, aber noch nicht als Windows-/macOS-Icon eingebunden.
+
+### Offene synthetische Installationsprüfung
+
+Der automatisierte `--packaging-smoke` prüft mit einem temporären Konfigurationsordner lokalen HTTP-Start,
+UI, Status und Farbmodell-Fingerprint. Er prüft **keine** Installation, Fensterdarstellung oder Updates.
+Linux-PyInstaller-Smoke wurde lokal ausgeführt; Windows und macOS wurden noch nicht ausgeführt.
+Für jede Plattform nach Sicherheitsfreigabe in einer isolierten Test-VM ohne Privatdaten:
+
+1. Version, Prüfsumme und Build-Abhängigkeiten festhalten, Paket auf unerwartete Gewichte, Benutzerpfade
+   und Secrets untersuchen; Internet nach dem Build für den Starttest deaktivieren.
+2. Unter Windows Installer per Doppelklick ausführen; unter macOS DMG öffnen und `Fotoatlas.app` nach
+   „Programme“ ziehen. App per Doppelklick starten und sichtbares Fenster, Icon und lokale Oberfläche prüfen.
+3. Einen neuen temporären Datenordner und ein selbst erzeugtes Testbild wählen, synchronisieren und eine
+   erkennbare Einstellung ändern. App beenden und neu starten; Bild und Einstellung prüfen.
+4. Dieselbe Version erneut installieren bzw. die App ersetzen, erneut starten und Daten sowie Einstellung
+   vergleichen. Dies ist ein Wiederinstallations-Smoke, kein Nachweis eines Updates zwischen Versionen.
+   Für ein echtes Update zusätzlich mit zwei freigegebenen Versionen wiederholen.
+5. Deinstallieren bzw. App entfernen und prüfen, dass der separate Datenordner und die Konfiguration erhalten
+   bleiben. Ergebnisse, Betriebssystemversion und Abweichungen protokollieren; Testdaten danach löschen.
 
 ## Start
 
